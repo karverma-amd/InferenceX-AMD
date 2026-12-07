@@ -1,0 +1,110 @@
+diff --git a/aiter/ops/flydsl/kernels/moe_contiguous_psum.py b/aiter/ops/flydsl/kernels/moe_contiguous_psum.py
+index 542839ec66e..fb56b853142 100644
+--- a/aiter/ops/flydsl/kernels/moe_contiguous_psum.py
++++ b/aiter/ops/flydsl/kernels/moe_contiguous_psum.py
+@@ -659,13 +659,17 @@ def route_psum_fused_kernel(
+ 
+         # Phase B: route + workgroup-scope LDS atomic -> masked-layout rows.
+         # The allocator's typed pointer keeps the counter in shared memory.
++        # A route to expert -1 (a pad row the router left unrouted) claims no
++        # slot and gets DROPPED_ROUTE_ROW, as in the split-kernel route.
+         numel_i32 = fx.Uint32(numel)
+         for route_i32 in range(tid, numel_i32, MAX_EXPERTS_PER_BLOCK):
+-            e = topk_p[route_i32]
+-            ptr = lds_cnt + e
+-            slot = fx.atomic_add(ptr, fx.Int32(1), syncscope="workgroup")
+-            row = fx.Uint32(slot) + fx.Uint32(e) * fx.Uint32(max_m)
+-            rows_p[route_i32] = row
++            rows_p[route_i32] = fx.Int32(DROPPED_ROUTE_ROW)
++            e = fx.Int32(topk_p[route_i32])
++            if (e >= fx.Int32(0)) & (e < experts):
++                ptr = lds_cnt + e
++                slot = fx.atomic_add(ptr, fx.Int32(1), syncscope="workgroup")
++                row = fx.Uint32(slot) + fx.Uint32(e) * fx.Uint32(max_m)
++                rows_p[route_i32] = row
+         gpu.barrier()
+ 
+         # Phase C: tile-aligned inclusive scan of per-expert counts.
+@@ -702,12 +706,14 @@ def route_psum_fused_kernel(
+ 
+         # Phase D: in-place masked -> contiguous row remap.
+         for route_i32 in range(tid, numel_i32, MAX_EXPERTS_PER_BLOCK):
+-            row = fx.Uint32(rows_p[route_i32])
+-            m = fx.Uint32(max_m)
+-            expert = row // m
+-            slot = row - expert * m
+-            start = fx.Uint32(s_p[expert])
+-            rows_p[route_i32] = start + slot
++            row_raw = rows_p[route_i32]
++            if fx.Int32(row_raw) >= 0:
++                row = fx.Uint32(row_raw)
++                m = fx.Uint32(max_m)
++                expert = row // m
++                slot = row - expert * m
++                start = fx.Uint32(s_p[expert])
++                rows_p[route_i32] = start + slot
+ 
+     @flyc.jit
+     def launch_route_psum_fused(
+diff --git a/op_tests/flydsl_tests/test_route_psum_fused.py b/op_tests/flydsl_tests/test_route_psum_fused.py
+new file mode 100644
+index 00000000000..47edab21869
+--- /dev/null
++++ b/op_tests/flydsl_tests/test_route_psum_fused.py
+@@ -0,0 +1,56 @@
++# SPDX-License-Identifier: MIT
++"""Fused TP route/psum must drop expert -1 pad routes like the split-kernel route."""
++
++import pytest
++import torch
++
++from aiter.jit.utils.chip_info import get_gfx
++from aiter.ops.flydsl.grouped_moe_gfx1250 import (
++    _tdm_align_up,
++    fused_route_psum_remap,
++)
++from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or get_gfx() != "gfx1250",
++    reason="Requires gfx1250",
++)
++@pytest.mark.parametrize("experts,topk", [(384, 6), (128, 3)])
++@pytest.mark.parametrize("token_num", [1, 5, 26, 64, 341])
++@pytest.mark.parametrize("pad_frac", [0.0, 0.5, 1.0])
++def test_route_psum_fused_pad_routes(experts, topk, token_num, pad_frac):
++    torch.manual_seed(token_num)
++    align = 64
++    if token_num * topk > 2048:
++        pytest.skip("beyond the fused route's single-workgroup bound")
++    ids = torch.stack([torch.randperm(experts)[:topk] for _ in range(token_num)])
++    n_pad = int(token_num * pad_frac)
++    if n_pad:
++        # The router leaves unrouted pad rows at expert -1.
++        ids[token_num - n_pad :] = -1
++    ids = ids.to("cuda", torch.int32)
++    numel = token_num * topk
++    max_m = max(align, _tdm_align_up(numel, align))
++    contiguous_m = max(align, _tdm_align_up(numel + experts * align - topk, align))
++
++    masked_m, rows, psum = fused_route_psum_remap(ids, experts, max_m, align)
++    torch.cuda.synchronize()
++
++    ids = ids.reshape(-1).cpu().long()
++    rows = rows.reshape(-1).cpu().long()
++    kept = ids >= 0
++    counts = torch.bincount(ids[kept], minlength=experts)
++    starts = torch.cumsum((counts + align - 1) // align * align, 0) - (
++        (counts + align - 1) // align * align
++    )
++
++    assert (rows[~kept] == DROPPED_ROUTE_ROW).all()
++    assert torch.equal(masked_m.cpu().long(), counts)
++    assert torch.equal(psum.cpu().long(), starts + counts)
++    if kept.any():
++        kept_rows = rows[kept]
++        base = starts[ids[kept]]
++        assert ((kept_rows >= base) & (kept_rows < base + counts[ids[kept]])).all()
++        assert kept_rows.unique().numel() == kept_rows.numel()
++        assert int(kept_rows.max()) < contiguous_m

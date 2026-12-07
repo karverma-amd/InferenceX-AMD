@@ -1,0 +1,312 @@
+diff --git a/atom/model_ops/embed_head.py b/atom/model_ops/embed_head.py
+index 0d8bfec8b..e66f48d03 100644
+--- a/atom/model_ops/embed_head.py
++++ b/atom/model_ops/embed_head.py
+@@ -252,6 +252,57 @@ class ParallelLMHead(VocabParallelEmbedding):
+             self.bias.weight_loader = self.weight_loader
+         else:
+             self.register_parameter("bias", None)
++        # MXFP8 logits prototype (ATOM_DSV41_MXFP8_LM_HEAD). Opt-in per model via
++        # `enable_mxfp8_logits`; the weight is quantized in
++        # `process_weights_after_loading`. `None` leaves the bf16 tgemm path.
++        self._mxfp8_head = None
++        self._mxfp8_enabled = False
++        self._mxfp8_max_rows = 0
++        # Per-(rank, world) MXFP8 copy of this DP rank's vocab slice, for the
++        # DEP4 decode path (`_vocab_shard_logits`); built lazily on first call.
++        self._mxfp8_shard_head = None
++        self._mxfp8_shard_key = None
++
++    def enable_mxfp8_logits(self) -> None:
++        """Arm the per-1x32 MXFP8 vocab GEMM for this head if the env opts in and
++        the head has no bias (the GEMM carries none). The weight is quantized at
++        `process_weights_after_loading`."""
++        if not envs.ATOM_DSV41_MXFP8_LM_HEAD or self.bias is not None:
++            return
++        self._mxfp8_enabled = True
++        self._mxfp8_max_rows = envs.ATOM_DSV41_MXFP8_LM_HEAD_MAX_ROWS
++
++    def process_weights_after_loading(self) -> None:
++        if not self._mxfp8_enabled or self.weight.numel() == 0:
++            return
++        from atom.model_ops.mxfp8_lm_head import MXFP8Head
++
++        self._mxfp8_head = MXFP8Head.from_weight(self.weight.data)
++
++    def _logits_gemm(self, x: torch.Tensor) -> torch.Tensor:
++        """This rank's vocab-shard logits for `x` [N, dim]: the MXFP8 GEMM when
++        armed and the row count is under the cap, else the bf16 `tgemm.mm`.
++
++        Never under CUDA-graph capture: the mxscale bpreshuffle kernel selects
++        its launch config from the row count at call time, which a capture
++        cannot bake (the DSpark draft runs `get_logits` inside a captured graph
++        and the picked config raised `invalid configuration argument`). The
++        target's own sampling logits run eager, so the head still takes this
++        path there."""
++        head = self._mxfp8_head
++        if (
++            head is not None
++            and not head.unsupported
++            and self.bias is None
++            and 0 < x.shape[0] <= self._mxfp8_max_rows
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            try:
++                return head.logits(x)
++            except RuntimeError:
++                # No tuned mxscale kernel for this shape: stay on bf16 for good.
++                head.unsupported = True
++        return tgemm.mm(x, self.weight, self.bias)
+ 
+     def forward(self, x: torch.Tensor):
+         if not is_plugin_mode():
+@@ -270,7 +321,7 @@ class ParallelLMHead(VocabParallelEmbedding):
+                 return self._dp_sharded_logits(x, envs.ATOM_DP_LM_HEAD_MODE)
+             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
+                 return self._sp_sharded_logits(x)
+-        logits = tgemm.mm(x, self.weight, self.bias)
++        logits = self._logits_gemm(x)
+         if self.tp_size > 1:
+             use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+             logits = tensor_model_parallel_all_gather(logits, use_custom=use_custom)
+@@ -328,7 +379,7 @@ class ParallelLMHead(VocabParallelEmbedding):
+             and self._can_use_dp_sharded_argmax(get_forward_context().context)
+         ):
+             return out.copy_(self._dp_sharded_logits(x, "argmax"))
+-        logits = tgemm.mm(x, self.weight, self.bias)  # [N, vocab/tp]
++        logits = self._logits_gemm(x)  # [N, vocab/tp]
+         if self.tp_size <= 1:
+             # `output_idx=out` rather than a returned tensor: a draft pass is
+             # recorded, and a capture bakes the address the answer lands at.
+@@ -357,6 +408,32 @@ class ParallelLMHead(VocabParallelEmbedding):
+         vshard = self.num_embeddings // world
+         vocab = slice(rank * vshard, (rank + 1) * vshard)
+         bias = None if self.bias is None else self.bias[vocab]
++        # DEP4 decode logits land here (the DP-sharded head projects the gathered
++        # hidden onto this rank's V/world slice). Route the slice GEMM through
++        # MXFP8 under the same gates as the full head: armed, no bias, row count
++        # under the cap, and eager (the draft argmax reuses this path inside a
++        # captured graph, where the mxscale launch config is not bakeable).
++        if (
++            self._mxfp8_enabled
++            and bias is None
++            and 0 < x.shape[0] <= self._mxfp8_max_rows
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            if self._mxfp8_shard_key != (rank, world):
++                from atom.model_ops.mxfp8_lm_head import MXFP8Head
++
++                self._mxfp8_shard_head = MXFP8Head.from_weight(
++                    self.weight[vocab].contiguous()
++                )
++                self._mxfp8_shard_key = (rank, world)
++            head = self._mxfp8_shard_head
++            if not head.unsupported:
++                try:
++                    return head.logits(x)
++                except RuntimeError:
++                    # The gfx1250 batched mxfp8_32 table has no kernel for this
++                    # V/world slice; fall back to bf16 and do not retry.
++                    head.unsupported = True
+         return tgemm.mm(x, self.weight[vocab], bias)
+ 
+     def _sp_sharded_logits(self, x: torch.Tensor) -> torch.Tensor:
+diff --git a/atom/model_ops/mxfp8_lm_head.py b/atom/model_ops/mxfp8_lm_head.py
+new file mode 100644
+index 000000000..fea8cf06e
+--- /dev/null
++++ b/atom/model_ops/mxfp8_lm_head.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""An MXFP8 copy of the DeepSeek-V4.1 Flash LM head weight, and the GEMM that
++reads it, for ``ATOM_DSV41_MXFP8_LM_HEAD`` (idea: SGLang #51347).
++
++The head's vocab projection is a bf16 a16w16 ``tgemm.mm`` over a 129280-row
++weight. At a decode/verify step's row count (tens to a few hundred) that GEMM is
++bound by streaming the weight, not by the MFMA, so halving the weight bytes with
++an E4M3 copy -- activations quantized per row, group-32, the same per-1x32 pair
++``wo_a`` already runs -- is close to a 2x on the head's time there. The win fades
++as rows grow and the head turns compute-bound, so ``ParallelLMHead`` applies a
++row cap (``ATOM_DSV41_MXFP8_LM_HEAD_MAX_ROWS``) around the call.
++
++This is a prototype:
++
++* It keeps the bf16 weight resident, so VRAM is not reclaimed. A real landing
++  would drop ``self.weight`` (or load straight to MXFP8) once the accuracy and
++  the speedup hold.
++* The GPU GEMM reuses the exact entry and layouts ``DeepseekV41Attention`` runs
++  for ``wo_a`` (``batched_gemm_a8w8_mxscale_bpreshuffle`` with one group), so the
++  brittle scale/weight shuffle is inherited from a path already in production
++  rather than hand-rolled here.
++* Off GPU (or without aiter) the quant is the reference torch MXFP8 and the GEMM
++  is a plain dequantized matmul, so the numerics -- and the accuracy test in
++  ``tests`` -- run on CPU. The dequantized reference is bit-for-bit the values the
++  MFMA pipe reads, so the CPU logits equal the kernel's up to the MFMA's own
++  fp32 accumulation order.
++"""
++
++from __future__ import annotations
++
++import torch
++
++GROUP = 32
++
++
++def _torch_quantize_mxfp8(x: torch.Tensor):
++    """Reference per-1x32 MXFP8 quant of ``x`` [..., K] -> (E4M3 [..., K],
++    E8M0 codes uint8 [..., K/32]). Mirrors ``mono/hi/weights/mx.quantize_mxfp8``
++    but carries no aiter/device dependency so it runs anywhere."""
++    from atom.models.deepseek_v41.mono.hi.weights.mx import quantize_mxfp8
++
++    return quantize_mxfp8(x)
++
++
++def _torch_dequantize_mxfp8(values: torch.Tensor, codes: torch.Tensor):
++    from atom.models.deepseek_v41.mono.hi.weights.mx import dequantize_mxfp8
++
++    return dequantize_mxfp8(values, codes)
++
++
++class MXFP8Head:
++    """A quantized LM head: an E4M3 weight and its per-1x32 E8M0 scales, ready
++    for the mxscale bpreshuffle GEMM, plus (CPU only) a dequantized reference."""
++
++    def __init__(self, w_fp8, w_scale, *, preshuffled: bool, ref=None):
++        self.w_fp8 = w_fp8  # [N, K] e4m3  (preshuffled into (16,16) frags on GPU)
++        self.w_scale = w_scale  # [N, K/32] e8m0  (n32k4-shuffled on gfx1250)
++        self.preshuffled = preshuffled
++        self._ref = ref  # [N, K] dequantized weight; set on the torch path only
++        # Set once the mxscale GEMM reports no tuned kernel for this N (the
++        # gfx1250 batched mxfp8_32 table covers the full vocab and the expert
++        # shapes, not every V/dp slice). The caller then stays on bf16 for good.
++        self.unsupported = False
++
++    @property
++    def shape(self):
++        return tuple(self.w_fp8.shape)
++
++    # ------------------------------------------------------------------ build
++    @classmethod
++    def from_weight(cls, weight: torch.Tensor) -> "MXFP8Head":
++        """Quantize a bf16 ``[N, K]`` LM head weight. Uses aiter's quant +
++        shuffles when they import (the GPU path); otherwise the reference torch
++        quant with no preshuffle (CPU / tests)."""
++        try:
++            return cls._from_weight_aiter(weight)
++        except Exception:  # noqa: BLE001 -- aiter absent or non-GPU: fall back
++            w_fp8, w_scale = _torch_quantize_mxfp8(weight)
++            return cls(
++                w_fp8,
++                w_scale,
++                preshuffled=False,
++                ref=_torch_dequantize_mxfp8(w_fp8, w_scale).to(weight.dtype),
++            )
++
++    @classmethod
++    def _from_weight_aiter(cls, weight: torch.Tensor) -> "MXFP8Head":
++        from aiter import QuantType, dtypes, get_hip_quant
++        from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_weight
++
++        # Same per-1x32 E4M3 / E8M0 pair the activations below are quantized to,
++        # so the two operands meet in the layout the kernel assumes. `scale_type`
++        # must be e8m0: the default fp32 scale is not what the mxscale GEMM reads.
++        w_fp8, w_scale = get_hip_quant(QuantType.per_1x32)(
++            weight, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
++        )
++        # Both operands are pre-shuffled the way `LinearBase` feeds a group32
++        # (native_a8_group_rows == 1) weight to this entry: the weight into
++        # (16, 16) MFMA frags, the 1x32 E8M0 scale into the arch's bpreshuffle
++        # layout (shape-preserving [N, K/32], the gfx1250 32x4 bytes).
++        w_fp8 = shuffle_weight(w_fp8, layout=(16, 16))
++        w_scale = shuffle_mxfp8_bpreshuffle_scale(w_scale)
++        return cls(w_fp8, w_scale, preshuffled=True, ref=None)
++
++    # ----------------------------------------------------------------- logits
++    def logits(self, x: torch.Tensor) -> torch.Tensor:
++        """``x`` [M, K] -> logits [M, N] over this (possibly TP-sharded) head."""
++        if self.preshuffled and self._ref is None:
++            return self._logits_aiter(x)
++        return self._logits_ref(x)
++
++    def _logits_aiter(self, x: torch.Tensor) -> torch.Tensor:
++        from aiter import QuantType, dtypes, get_hip_quant
++        from aiter.ops.batched_gemm_op_a8w8 import (
++            batched_gemm_a8w8_mxscale_bpreshuffle,
++        )
++
++        m, k = x.shape
++        n = self.w_fp8.shape[0]
++        x8, x_scale = get_hip_quant(QuantType.per_1x32)(
++            x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
++        )
++        # One group: [M, 1, K] activation against [1, N, K] weight. The weight
++        # scale is the n32k4 buffer from `shuffle_scale_n32k4`, passed as is; the
++        # activation scale stays row-major [M, 1, K/32].
++        y = batched_gemm_a8w8_mxscale_bpreshuffle(
++            x8.view(m, 1, k),
++            self.w_fp8.view(1, n, k),
++            x_scale.view(m, 1, k // GROUP),
++            self.w_scale.view(1, n, k // GROUP),
++            dtype=x.dtype,
++        )
++        return y.view(m, n)
++
++    def _logits_ref(self, x: torch.Tensor) -> torch.Tensor:
++        """CPU/no-aiter path: quantize the activation to MXFP8, dequantize both
++        operands and matmul. Equals the kernel's math up to accumulation order,
++        which is what the accuracy test checks."""
++        ref = self._ref
++        if ref is None:
++            ref = _torch_dequantize_mxfp8(self.w_fp8, self.w_scale).to(x.dtype)
++        xq, xs = _torch_quantize_mxfp8(x)
++        xd = _torch_dequantize_mxfp8(xq, xs).to(x.dtype)
++        return xd @ ref.to(x.dtype).t()
++
++    def to(self, device) -> "MXFP8Head":
++        return MXFP8Head(
++            self.w_fp8.to(device),
++            self.w_scale.to(device),
++            preshuffled=self.preshuffled,
++            ref=None if self._ref is None else self._ref.to(device),
++        )
+diff --git a/atom/models/deepseek_v41/model.py b/atom/models/deepseek_v41/model.py
+index f6a4554a8..2a3936efa 100644
+--- a/atom/models/deepseek_v41/model.py
++++ b/atom/models/deepseek_v41/model.py
+@@ -308,6 +308,10 @@ class DeepseekV41ForCausalLM(nn.Module):
+         )
+         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+         self.head = ParallelHead(config.vocab_size, config.hidden_size)
++        # gfx1250 prototype: run the vocab projection as a per-1x32 MXFP8 GEMM
++        # at small row counts (ATOM_DSV41_MXFP8_LM_HEAD). No-op when the env is
++        # off; the weight is quantized in `process_weights_after_loading`.
++        self.head.enable_mxfp8_logits()
+         self.window_rope = RotaryEmbedding(
+             config.qk_rope_head_dim, max_length, base=config.rope_theta
+         )
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index ba6c53037..0d684b980 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -1105,6 +1105,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_DP_DRAFT_ARGMAX_MAX_ROWS": lambda: int(
+         os.getenv("ATOM_DP_DRAFT_ARGMAX_MAX_ROWS", "256")
+     ),
++    # gfx1250 DSV4.1 Flash LM head: run the final vocab projection as a
++    # per-1x32 MXFP8 GEMM (an E4M3 copy of the bf16 head, activations quantized
++    # per row) instead of the bf16 a16w16 tgemm. The MFMA MXFP8 pipe moves twice
++    # the K per issue, so at the small row counts a decode/verify step has the
++    # head is memory-bound on the weight and the MXFP8 copy halves that traffic
++    # (idea: SGLang #51347, a -42% head time at 240 rows). Off by default; the
++    # prototype keeps the bf16 weight resident too, so VRAM is not reclaimed yet.
++    "ATOM_DSV41_MXFP8_LM_HEAD": lambda: _flag_env("ATOM_DSV41_MXFP8_LM_HEAD", "0"),
++    # Row count above which the LM head falls back to the bf16 GEMM: the MXFP8
++    # win is a weight-traffic one, so it fades once M is large enough to make the
++    # head compute-bound. ~512 brackets the online recipes' decode+verify widths.
++    "ATOM_DSV41_MXFP8_LM_HEAD_MAX_ROWS": lambda: int(
++        os.getenv("ATOM_DSV41_MXFP8_LM_HEAD_MAX_ROWS", "2048")
++    ),
+     "ATOM_USE_FLYDSL_GDR": lambda: os.getenv("ATOM_USE_FLYDSL_GDR", "0").lower() == "1",
+     # Capture each declared draft pass into a per-captured-size CUDAGraph as it is
+     # warmed, so the draft replays instead of relaunching every kernel. 0 drafts

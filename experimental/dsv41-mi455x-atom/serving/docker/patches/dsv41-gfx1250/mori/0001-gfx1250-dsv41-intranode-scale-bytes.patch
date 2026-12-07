@@ -1,0 +1,39 @@
+diff --git a/python/mori/ops/dispatch_combine.py b/python/mori/ops/dispatch_combine.py
+index 2a60b456..d7c4752d 100644
+--- a/python/mori/ops/dispatch_combine.py
++++ b/python/mori/ops/dispatch_combine.py
+@@ -422,6 +422,17 @@ def _load_hip_modules(kernel_type, init_shmem=True):
+ class EpDispatchCombineOp:
+     def __init__(self, config):
+         self.config = config
++        # Must match CUSPLIT_MAX_SCALE_BYTES in intranode_1250x.hpp.
++        # Reject unsupported scale rows before allocating collective buffers.
++        if (
++            config.kernel_type.value == EpDispatchCombineKernelType.IntraNode.value
++            and _is_gfx125x()
++            and config.scale_dim * config.scale_type_size > 256
++        ):
++            raise ValueError(
++                "gfx125x IntraNode dispatch supports at most 256 scale bytes "
++                f"per token, got {config.scale_dim * config.scale_type_size}"
++            )
+         # Wavefront size of THIS device (32 on gfx1250, 64 on gfx9xx). Used for
+         # every kernel launch's block dim; keep consistent with the device-side
+         # warpNum = blockDim.x / warpSize so combine LDS sizing stays in bounds.
+diff --git a/src/ops/dispatch_combine/intranode_1250x.hpp b/src/ops/dispatch_combine/intranode_1250x.hpp
+index 2ed6832c..71eb6f14 100644
+--- a/src/ops/dispatch_combine/intranode_1250x.hpp
++++ b/src/ops/dispatch_combine/intranode_1250x.hpp
+@@ -328,7 +328,11 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 TdmSplitShape(const TdmSplit128& s
+ // ordered SoA arrays (sequential reads of tokenIndices/weights/scales by srcTok, sequential writes
+ // by destTokId).
+ #define CUSPLIT_MAX_TOPK 16
+-#define CUSPLIT_MAX_SCALE_BYTES 128
++// DSV4.1 MXFP8 dispatch carries 5120 / 32 = 160 scale bytes per token.
++// Each peer owns this many bytes per slot; a smaller reservation overlaps
++// adjacent peer regions and overruns the final region at full receive capacity.
++// Keep the Python constructor capacity check in sync.
++#define CUSPLIT_MAX_SCALE_BYTES 256
+ 
+ inline __host__ __device__ index_t CusplitSlotsPerPeer(const EpDispatchCombineConfig& config) {
+   const int ws = (config.worldSize > 0) ? config.worldSize : 1;

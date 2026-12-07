@@ -1,0 +1,36 @@
+From 22499f08ad4b93e964d264a1dde44d74ce3212a8 Mon Sep 17 00:00:00 2001
+From: zanzhang <zanzhang@amd.com>
+Date: Tue, 3 Nov 2026 01:21:25 +0000
+Subject: [PATCH 6/6] [Config] [Perf] Preshuffle A for the DSv4.1 EP4 a4w4
+ 1024-token grouped MoE row
+
+Turn on a_preshuffle for the key-4096 (1024 tokens, random routing) row.
+A arrives packed for the TDM copy, so the A LDS rows lose their pad and each
+A tile lands as one contiguous run.
+
+1024 tokens, kernel bench, 3 rounds: gemm1 76.7 -> 75.8 us,
+gemm2 40.5 -> 40.0 us. End-to-end fused_moe GPU time (sum of kernels):
+161.5 -> 159.3 us, now that the A-preshuffle quant no longer idles most of
+the grid. Accuracy is unchanged (rel_l2 2.65e-3).
+
+(cherry picked from commit 510f3893798da188c53769696e929a846dd6fe7c)
+---
+ aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv b/aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv
+index a8a59ba05..99f5bdce7 100644
+--- a/aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv
++++ b/aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv
+@@ -9,7 +9,7 @@ gfx1250,256,256,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_
+ gfx1250,256,512,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,32,256,256,32,512,128,1,4,1,4,2,2,1,1,0,-1,-1,-1,-1,-1,-1,0,1,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,98.4,0,0
+ gfx1250,256,1024,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,32,256,256,32,512,128,1,4,1,4,2,2,1,1,0,-1,-1,-1,-1,-1,-1,0,1,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,99.3,0,0
+ gfx1250,256,2048,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,64,256,128,64,512,128,1,4,1,4,2,2,1,1,1,-1,-1,-1,-1,-1,-1,0,1,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,104.4,0,0
+-gfx1250,256,4096,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,96,256,256,96,256,256,1,4,1,4,3,3,1,1,1,-1,-1,-1,-1,-1,-1,0,1,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,117.4,0,0
++gfx1250,256,4096,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,96,256,256,96,256,256,1,4,1,4,3,3,1,1,1,-1,-1,-1,-1,-1,-1,0,1,0,0,0,0,1,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,115.8,0,0
+ gfx1250,256,8192,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,128,256,256,128,256,256,1,4,1,4,3,3,1,1,0,-1,-1,-1,-1,-1,-1,0,0,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,232.1740,0,0
+ gfx1250,256,16384,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,128,256,256,128,256,256,1,4,1,4,3,3,1,1,0,-1,-1,-1,-1,-1,-1,0,0,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,363.8510,0,0
+ gfx1250,256,32768,5120,2304,96,-1,ActivationType.Silu,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,,QuantType.per_1x32,1,0,128,256,256,128,256,256,1,4,1,4,3,3,1,1,0,-1,-1,-1,-1,-1,-1,0,0,0,0,0,0,0,grouped_gemm1_fp4_gugu,grouped_gemm2_fp4,637.2760,0,0
+-- 
+2.43.0
+

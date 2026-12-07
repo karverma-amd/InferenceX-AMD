@@ -1,0 +1,163 @@
+base:
+  schema: 2
+  name: dsv41flash-fp4-mi455x-atom-agentic
+  resources:
+    gpu_type: mi455x
+    gpus_per_node: 4
+  frontend:
+    type: atomesh
+    container_image: rocm/amd-mlperf:dsv41_endpoints-20261125-gfx1250
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine: atom
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+        tool-call-parser: dsml_v41
+        trust-remote-code: true
+        attn-prefill-chunk-size: 16384
+        host: 0.0.0.0
+        num-speculative-tokens: 5
+        method: dspark
+        max-num-batched-tokens: 16384
+        level: 0
+        gpu-memory-utilization: 0.9
+        block-size: 16
+      env:
+        PYTHONFAULTHANDLER: '1'
+        HF_HUB_OFFLINE: '1'
+        AITER_CUSTOM_AR_MAX_SIZE: '8388608'
+        ATOM_GC_THRESHOLD: 20000,50,50
+        OMP_NUM_THREADS: '4'
+        HIP_FORCE_DEV_KERNARG: '1'
+        MORI_AMD_SMI_PATH: /opt/rocm/lib/libamd_smi.so.27
+        AITER_LOG_LEVEL: WARNING
+        HSA_ENABLE_SDMA: '1'
+        HSA_XNACK: '1'
+        AITER_CUSTOM_AR_MIN_SIZE: '131072'
+        HSA_USE_SVM: '1'
+        FLYDSL_GPU_ARCH: gfx1250
+        AITER_REUSE_IDENTICAL_COMM_GROUPS: '1'
+        ATOM_DISABLE_MMAP: 'true'
+        MORI_GPU_ARCHS: gfx1250
+  benchmark:
+    env:
+      AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+      AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT: '300'
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'atom:'
+
+override_tp4_c8:
+  roles:
+    agg:
+      args:
+        kv_cache_dtype: bf16
+        index-cache-dtype: fp8
+        max-num-seqs: 64
+        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]'
+      env:
+        HSA_ENABLE_SCRATCH_ASYNC_RECLAIM: '1'
+        ATOM_MONO_ENABLE: '1'
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp4_c16:
+  roles:
+    agg:
+      args:
+        kv_cache_dtype: fp8
+        index-cache-dtype: fp4
+        max-num-seqs: 64
+        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]'
+      env:
+        HSA_ENABLE_SCRATCH_ASYNC_RECLAIM: '1'
+        ATOM_MONO_ENABLE: '0'
+        ATOM_DECODER_GRAPH_SIZES: 1,2,3,4,5,6,7,8,12,16
+  benchmark:
+    env:
+      CONC: '16'
+
+override_dep4_c32:
+  roles:
+    agg:
+      args: &dep4_args
+        kv_cache_dtype: fp4
+        index-cache-dtype: fp4
+        max-num-seqs: 128
+        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64,80,96,112,128]'
+        enable-expert-parallel: true
+        enable-dp-attention: true
+        all2all-backend: high-throughput
+        disable-uvicorn-access-log: true
+        api-server-count: 4
+      env: &dep4_env
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
+        HSA_ENABLE_SCRATCH_ASYNC_RECLAIM: '0'
+        MORI_SHMEM_HEAP_SIZE: '17179869184'
+        ATOM_DP_SESSION_AFFINITY: '1'
+        ATOM_ENGRAM_UVA: '1'
+        ATOM_ENGRAM_UVA_COPY: '0'
+        ATOM_PREFILL_DECODE_INTERVAL: '24'
+        ATOM_MORI_V2: '1'
+        MEGA_DISPATCH_WIRE: fp4
+        ATOM_DP_LM_HEAD_MODE: allgather
+        ATOM_STEP_TIMER: '1'
+        ATOM_STEP_TIMER_EVERY: '500'
+        MAX_JOBS: '16'
+        ATOM_DSV41_ROPE_HEAD_BLOCK: '1'
+        ATOM_DECODER_GRAPH_SIZES: 1,2,3,4,8,16
+        ATOM_TOKEN_GRAPH_SIZES: 256,512,1024,2048,3072,4096,5120,6144
+        AITER_CONFIG_GEMM_BF16: /app/aiter/aiter/configs/bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/dsr1_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/dsv3_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/dsv41_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/dsv4_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/flux2_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/glm47_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/glm53_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/glm53_flash_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/glm5_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/gptoss_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/inkling_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/kimi_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/kimik2_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/kimik3_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/llama405B_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/llama70B_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/minimax_m3_eagle_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/minimax_m3_mxfp4_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/muse_glimmer_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/q3vl_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen32B_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen38_flash_next_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen3_5_397b_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen3_8_27b_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen3_8_2p4t_a95b_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/qwen3_8b_bf16_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/wan22_bf16_tuned_gemm.csv:/app/endpoints-recipe-dsv41/configs/dsv41_bf16_all_tuned.csv
+        AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: /app/aiter/aiter/configs/a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/endpoints-recipe-dsv41/configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.minus_recipe9.csv:/app/aiter/aiter/configs/model_configs/dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/minimax_m3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/aiter/aiter/configs/model_configs/kimik3_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv:/app/endpoints-recipe-dsv41/configs/dsv41_dep4_dense_mx32_tuned.csv
+        AITER_CONFIG_BATCHED_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: /app/aiter/aiter/configs/batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv:/app/aiter/aiter/configs/model_configs/dsv4_batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv:/app/endpoints-recipe-dsv41/configs/dsv41_dep4_bmm_mx32_tuned.csv
+        AITER_MEGA_S1F: '1'
+        AITER_S1F_BLOCK_RUNS: 4,2,8,8
+        AITER_S1F_ANY_TILE: '1'
+        AITER_TDM_COMPACT_ROUTE_UPTO: '1024'
+        AITER_TDM_COMPACT_ROUTE_SPEC: 384,16
+        ATOM_PREFILL_ADMIT: adaptive
+        ATOM_PREFILL_ADMIT_VERSION: '2'
+        ATOM_ENGRAM_MLOCK: '1'
+        ATOM_HYI_TPL_EXECUTOR: '1'
+        ATOM_HYI_DROP_FINISHED_SEQS: '1'
+        ATOM_HYI_ENC_MEMO: '1'
+        ATOM_DP_LOGITS_PEER_EXCHANGE: '1'
+        AITER_S1F_MAX_RECV: '0'
+        AITER_MOE_LOC: '1'
+  benchmark:
+    env:
+      CONC: '32'
+      AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID: 'true'
+
+override_dep4_c64:
+  roles:
+    agg:
+      args:
+        <<: *dep4_args
+        max-num-seqs: 64
+        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]'
+      env:
+        <<: *dep4_env
+  benchmark:
+    env:
+      CONC: '64'
+      AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID: 'true'
+
+override_dep4_c128:
+  roles:
+    agg:
+      args:
+        <<: *dep4_args
+        max-num-seqs: 64
+        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]'
+      env:
+        <<: *dep4_env
+  benchmark:
+    env:
+      CONC: '128'
+      AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID: 'true'

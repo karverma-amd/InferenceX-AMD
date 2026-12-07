@@ -1,0 +1,178 @@
+diff --git a/aiter/ops/triton/_triton_kernels/rope/q_rope_mxfp4_quant.py b/aiter/ops/triton/_triton_kernels/rope/q_rope_mxfp4_quant.py
+index e96303159..20a5d5071 100644
+--- a/aiter/ops/triton/_triton_kernels/rope/q_rope_mxfp4_quant.py
++++ b/aiter/ops/triton/_triton_kernels/rope/q_rope_mxfp4_quant.py
+@@ -12,7 +12,7 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+ 
+ _q_rope_mxfp4_quant_repr = make_kernel_repr(
+     "_q_rope_mxfp4_quant_kernel",
+-    ["HEAD_SIZE", "ROPE_DIM", "BLOCK_H", "HAS_WEIGHTS"],
++    ["HEAD_SIZE", "ROPE_DIM", "BLOCK_H", "HAS_WEIGHTS", "PROJECT"],
+ )
+ 
+ 
+@@ -35,11 +35,18 @@ def _q_rope_mxfp4_quant_kernel(
+     weights_scale,
+     weights_out_ptr,  # f32 [T, H]
+     weights_out_stride,
++    hidden_ptr,  # [T, PROJ_IN] bf16/fp16, PROJECT input
++    hidden_stride,
++    wproj_ptr,  # [H, PROJ_IN] bf16/fp16, head-major
++    wproj_stride_h,
+     num_heads,
+     HEAD_SIZE: tl.constexpr,
+     ROPE_DIM: tl.constexpr,
+     BLOCK_H: tl.constexpr,
+     HAS_WEIGHTS: tl.constexpr,
++    PROJECT: tl.constexpr,
++    PROJ_IN: tl.constexpr,
++    BLOCK_K: tl.constexpr,
+ ):
+     """One program per (token, BLOCK_H heads)."""
+     NUM_PAIRS: tl.constexpr = HEAD_SIZE // 2
+@@ -94,7 +101,27 @@ def _q_rope_mxfp4_quant_kernel(
+         mask=head_mask[:, None],
+     )
+ 
+-    if HAS_WEIGHTS:
++    if PROJECT:
++        # Head weights projected here (hidden @ wproj.T) so the per-layer
++        # weights_proj GEMM is not its own launch. Summed in fp32, then rounded
++        # through bf16 like a standalone bf16 GEMM's accumulation.
++        acc = tl.zeros((BLOCK_H,), tl.float32)
++        for k0 in range(0, PROJ_IN, BLOCK_K):
++            ks = k0 + tl.arange(0, BLOCK_K)
++            hvec = tl.load(hidden_ptr + tok * hidden_stride + ks).to(tl.float32)
++            wmat = tl.load(
++                wproj_ptr + heads[:, None] * wproj_stride_h + ks[None, :],
++                mask=head_mask[:, None],
++                other=0.0,
++            ).to(tl.float32)
++            acc += tl.sum(wmat * hvec[None, :], axis=1)
++        w = acc.to(tl.bfloat16).to(tl.float32)
++        tl.store(
++            weights_out_ptr + tok * weights_out_stride + heads,
++            w * weights_scale,
++            mask=head_mask,
++        )
++    elif HAS_WEIGHTS:
+         w = tl.load(weights_ptr + tok * weights_stride + heads, mask=head_mask)
+         tl.store(
+             weights_out_ptr + tok * weights_out_stride + heads,
+diff --git a/aiter/ops/triton/rope/q_rope_mxfp4_quant.py b/aiter/ops/triton/rope/q_rope_mxfp4_quant.py
+index 870a3d918..65330cad0 100644
+--- a/aiter/ops/triton/rope/q_rope_mxfp4_quant.py
++++ b/aiter/ops/triton/rope/q_rope_mxfp4_quant.py
+@@ -33,29 +33,42 @@ def q_rope_mxfp4_quant(
+     cos_sin_cache: torch.Tensor,
+     weights: torch.Tensor | None = None,
+     weights_scale: float = 1.0,
++    hidden: torch.Tensor | None = None,
++    weights_proj: torch.Tensor | None = None,
++    proj_block_k: int = 256,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+     """GPT-J RoPE on the last rope_dim dims -> MXFP4 query, plus scaled weights.
+ 
+     MXFP4 is e2m1 values, two per byte (low nibble first), with one e8m0 scale
+     per 32 values chosen as 2^ceil(log2(amax / 6)), so no value saturates.
+ 
++    The head weights are either taken pre-projected (`weights`) or projected
++    inside this launch from `hidden @ weights_proj.T` (pass both `hidden` and
++    `weights_proj`, not `weights`), so the standalone weights_proj GEMM is not
++    its own launch. Either way the result is `weights_scale`-scaled.
++
+     Args:
+         q: [T, H, head_size] bf16/fp16 (strided is fine, the last dim must be
+             unit-stride).
+         positions: [T] token positions.
+         cos_sin_cache: [max_pos, rope_dim], the cos half then the sin half.
+-        weights: optional [T, H] per-head weights.
++        weights: optional pre-projected [T, H] per-head weights.
+         weights_scale: multiplied into the weights.
++        hidden: optional [T, K] projection input, unit last stride.
++        weights_proj: optional [H, K] head-major projection, unit last stride.
++        proj_block_k: K tile of the in-kernel projection; must divide K.
+ 
+     Returns:
+         (q_fp4 u8 [T, H, head_size // 2], q_scale u8 e8m0
+         [T, H, head_size // 32], weights f32 [T, H] or None).
+     """
++    project = hidden is not None or weights_proj is not None
+     _LOGGER.info(
+-        "Q_ROPE_MXFP4_QUANT: q=%s rope_dim=%d weights=%s",
++        "Q_ROPE_MXFP4_QUANT: q=%s rope_dim=%d weights=%s project=%s",
+         tuple(q.shape),
+         cos_sin_cache.shape[-1],
+         None if weights is None else tuple(weights.shape),
++        project,
+     )
+     if q.ndim != 3 or q.stride(2) != 1:
+         raise ValueError(
+@@ -73,6 +86,10 @@ def q_rope_mxfp4_quant(
+         raise ValueError(
+             f"positions {tuple(positions.shape)} must cover q's T={num_tokens}"
+         )
++    if project and weights is not None:
++        raise ValueError("pass pre-projected weights OR (hidden, weights_proj)")
++    if project and (hidden is None or weights_proj is None):
++        raise ValueError("projection needs both hidden and weights_proj")
+     if weights is not None and (
+         tuple(weights.shape) != (num_tokens, num_heads) or weights.stride(1) != 1
+     ):
+@@ -80,6 +97,28 @@ def q_rope_mxfp4_quant(
+             f"weights {tuple(weights.shape)} must be q's [T={num_tokens}, "
+             f"H={num_heads}] with unit head stride"
+         )
++    proj_in = 0
++    if project:
++        proj_in = hidden.shape[-1]
++        if hidden.ndim != 2 or hidden.shape[0] != num_tokens or hidden.stride(1) != 1:
++            raise ValueError(
++                f"hidden {tuple(hidden.shape)} must be [T={num_tokens}, K] with "
++                f"unit last stride"
++            )
++        if (
++            weights_proj.ndim != 2
++            or tuple(weights_proj.shape) != (num_heads, proj_in)
++            or weights_proj.stride(1) != 1
++        ):
++            raise ValueError(
++                f"weights_proj {tuple(weights_proj.shape)} must be [H={num_heads}, "
++                f"K={proj_in}] head-major with unit last stride"
++            )
++        if proj_in % proj_block_k:
++            raise ValueError(
++                f"hidden width K={proj_in} must be a multiple of "
++                f"proj_block_k={proj_block_k}"
++            )
+     q_fp4 = torch.empty(
+         (num_tokens, num_heads, head_size // 2), dtype=torch.uint8, device=q.device
+     )
+@@ -89,7 +128,7 @@ def q_rope_mxfp4_quant(
+         device=q.device,
+     )
+     weights_out = None
+-    if weights is not None:
++    if weights is not None or project:
+         weights_out = torch.empty(
+             (num_tokens, num_heads), dtype=torch.float32, device=q.device
+         )
+@@ -115,11 +154,18 @@ def q_rope_mxfp4_quant(
+         weights_scale,
+         weights_out,
+         0 if weights_out is None else weights_out.stride(0),
++        hidden,
++        0 if hidden is None else hidden.stride(0),
++        weights_proj,
++        0 if weights_proj is None else weights_proj.stride(0),
+         num_heads,
+         HEAD_SIZE=head_size,
+         ROPE_DIM=rope_dim,
+         BLOCK_H=block_h,
+         HAS_WEIGHTS=weights is not None,
++        PROJECT=project,
++        PROJ_IN=proj_in,
++        BLOCK_K=proj_block_k,
+         num_warps=num_warps,
+     )
+     return q_fp4, q_scale, weights_out

@@ -1,0 +1,15 @@
+aiter/0001-aiter-7365-drop-negative-pad-routes.patch aiter/ops/flydsl/kernels/moe_contiguous_psum.py negative DROPPED_ROUTE_ROW sentinel is already left untouched
+aiter/0001-aiter-7365-drop-negative-pad-routes.patch op_tests/flydsl_tests/test_route_psum_fused.py later test in the 1110 tree
+aiter/0006-Config-Perf-Preshuffle-A-for-the-DSv4.1-EP4-a4w4-102.patch aiter/configs/model_configs/dsv41_tuned_grouped_fmoe.csv 4096-token row already has a_preshuffle on
+atom/0001-vsplit-vocab-split-probabilistic-verify-dspark_prob_.patch atom/model_ops/dspark_prob_sample.py vocab-split verify is in hyi1109-full
+atom/0002-gfx1250-Add-opt-in-peer-exchange-for-DP4-target-logi.patch atom/distributed/dp_logits_exchange.py later form in hyi1109-full
+atom/0002-gfx1250-Add-opt-in-peer-exchange-for-DP4-target-logi.patch atom/model_ops/embed_head.py peer exchange is wired in hyi1109-full
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch atom/model_ops/dspark_prob_markov_chain.py later form in hyi1109-full
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch tests/model_ops/test_dspark_prob_markov_chain.py later tests in hyi1109-full
+atom/0002-gfx1250-Add-opt-in-peer-exchange-for-DP4-target-logi.patch tests/test_dp_logits_peer_exchange.py later test already in the 1111 tree
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch atom/model_ops/dspark_prob_sample.py target module removed by ROCm/ATOM#2877 (image tree 950cbf581); the DSpark draft path is now atom/models/deepseek_v41/dspark.py + mono/gfx1250/kernels/markov.py, which does not read ATOM_DSPARK_PROB_FUSED_CHAIN
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch atom/utils/envs.py ATOM_DSPARK_PROB_FUSED_CHAIN is NOT defined in the image; the rewrite uses ATOM_DSPARK_FUSED_MARKOV_SAMPLE (default on) instead
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch docs/environment_variables.md no ATOM_DSPARK_PROB_FUSED_CHAIN row in the image; the flag does not exist in this ATOM tree
+atom/0001-atom-2933-native-mx-fused-clamp-act.patch atom/models/deepseek_v4/__init__.py kernel stack rewrote Expert; fused_clamp stays off unless ATOM_V4_USE_TRITON_FUSION=1 and the native-MX scale hunk no longer matches
+atom/0001-atom-2933-native-mx-fused-clamp-act.patch docs/environment_variables.md ATOM_V4_USE_TRITON_FUSION row is already in the 20261119 image, shifted below the old context
+atom/0003-perf-dspark-fuse-probabilistic-Markov-chain-reductio.patch atom/models/deepseek_v41/dspark.py 20261119 rewrote block sampling onto markov.sample_block / dspark_markov_argmax_tp; the fused-chain hunk no longer matches

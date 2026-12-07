@@ -1,0 +1,38 @@
+From 9085ad5718c421ae9dc9ec65c9b1194b1b67501e Mon Sep 17 00:00:00 2001
+From: "Verma, Karan" <Karan.Verma+amdeng@amd.com>
+Date: Tue, 3 Nov 2026 00:26:44 +0000
+Subject: [PATCH] Size the custom all-reduce input pool from
+ AITER_CAR_POOL_BYTES
+
+The registered pool caps the largest custom all-gather. On gfx1250 the copy-in path stages the whole input into it and throws when it does not fit, which a DP-attention allgather LM head hits at large decode batches. The default stays 1 GiB.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+(cherry picked from commit 46b42957f00d7b19856556c3631eba2ef8330cdf)
+---
+ aiter/dist/device_communicators/communicator_cuda.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/aiter/dist/device_communicators/communicator_cuda.py b/aiter/dist/device_communicators/communicator_cuda.py
+index e26301758..7ee31fd2b 100644
+--- a/aiter/dist/device_communicators/communicator_cuda.py
++++ b/aiter/dist/device_communicators/communicator_cuda.py
+@@ -125,9 +125,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
+ 
+         if self.use_custom_allreduce and self.world_size > 1:
+             # Initialize a custom fast all-reduce implementation.
++            # The registered input pool caps the largest custom all-gather.
++            # gfx1250's copy-in path stages the whole input into it and fails
++            # if it does not fit, and a DP-attention allgather LM head gathers
++            # [dp * rows, vocab] logits, which passes 1 GiB at large decode
++            # batches. AITER_CAR_POOL_BYTES raises it; the default is unchanged.
++            pool_bytes = int(os.environ.get("AITER_CAR_POOL_BYTES", str(1 << 30)))
+             self.ca_comm = CustomAllreduce(
+                 group=self.cpu_group,
+                 device=self.device,
++                max_size=pool_bytes,
+                 # symm_mem_enabled=(
+                 #     self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
+                 # ),
+-- 
+2.43.0
+

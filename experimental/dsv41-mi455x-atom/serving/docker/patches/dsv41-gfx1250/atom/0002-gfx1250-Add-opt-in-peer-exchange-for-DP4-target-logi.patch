@@ -1,0 +1,559 @@
+From 332aa2a762b6c11d9ff146468f4cdfb08159a6ff Mon Sep 17 00:00:00 2001
+From: JiaoliangYu <280584560+JiaoliangYu@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 18:28:35 +0800
+Subject: [PATCH 2/3] [gfx1250] Add opt-in peer exchange for DP4 target logits
+
+(cherry picked from commit 7f0011eeaa8e731eb4e3c12873e4ecbdd4101e83)
+---
+ atom/distributed/dp_logits_exchange.py | 174 +++++++++++++++++++++++++
+ atom/model_engine/model_runner.py      |  18 +++
+ atom/model_ops/embed_head.py           |  85 ++++++++++++
+ atom/utils/envs.py                     |   5 +
+ docs/environment_variables.md          |  21 +++
+ tests/test_dp_logits_peer_exchange.py  | 162 +++++++++++++++++++++++
+ 6 files changed, 465 insertions(+)
+ create mode 100644 atom/distributed/dp_logits_exchange.py
+ create mode 100644 tests/test_dp_logits_peer_exchange.py
+
+diff --git a/atom/distributed/dp_logits_exchange.py b/atom/distributed/dp_logits_exchange.py
+new file mode 100644
+index 000000000..de78a6d71
+--- /dev/null
++++ b/atom/distributed/dp_logits_exchange.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Same-node, four-GPU logits exchange through AITER's gfx1250 VMM transport."""
++
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++from aiter.dist.device_communicators.vmm_allocator import VMMBuffer, vmm_exchange
++
++
++@triton.jit
++def _stage(Input, Peers, Rank: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
++    target = tl.multiple_of(tl.load(Peers + Rank), 16).to(
++        tl.pointer_type(Input.dtype.element_ty)
++    )
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    values = tl.load(Input + offsets, offsets < N, other=0)
++    tl.store(target + offsets, values, offsets < N)
++
++
++@triton.jit
++def _gather(
++    Peers,
++    Output,
++    Rank: tl.constexpr,
++    Rows: tl.constexpr,
++    LocalRows: tl.constexpr,
++    Vocab: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    source = tl.program_id(1)
++    peer = tl.multiple_of(tl.load(Peers + source), 16).to(
++        tl.pointer_type(Output.dtype.element_ty)
++    )
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    values = tl.load(
++        peer + Rank * Rows * Vocab + offsets,
++        offsets < LocalRows * Vocab,
++        other=0,
++        cache_modifier=".cg",
++    )
++    row = offsets // Vocab
++    column = offsets % Vocab
++    output_offsets = row * (4 * Vocab) + source * Vocab + column
++    # Vocab is a multiple of eight words, so each aligned group stays in a row.
++    output_offsets = tl.max_contiguous(tl.multiple_of(output_offsets, 8), 8)
++    tl.store(Output + output_offsets, values, offsets < LocalRows * Vocab)
++
++
++class PeerLogitsExchange:
++    def __init__(
++        self,
++        group,
++        device,
++        max_rows,
++        vocab_shard,
++        dtype=torch.bfloat16,
++        *,
++        barrier_group=None,
++        barrier_communicator=None,
++        namespace="dp_logits_input_v1",
++    ):
++        if dist.get_world_size(group) != 4:
++            raise ValueError("Peer logits exchange requires four available local GPUs")
++        if vocab_shard % 32 or dtype not in (torch.bfloat16, torch.float16):
++            raise ValueError(
++                "Expected 16-bit logits with shards aligned to 32 elements"
++            )
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError("Initialize the peer pool before graph capture")
++        self.rank = dist.get_rank(group)
++        self.device = torch.device(device)
++        self.barrier_group = barrier_group
++        self.barrier_communicator = barrier_communicator
++        if barrier_communicator is not None:
++            if (
++                barrier_communicator.disabled
++                or barrier_communicator.rank != self.rank
++                or barrier_communicator.world_size != 4
++                or barrier_communicator.device != self.device
++            ):
++                raise ValueError("Barrier communicator does not match the peer pool")
++        elif barrier_group is None:
++            raise ValueError("A stream-ordered barrier communicator is required")
++        self.max_rows = max_rows
++        self.vocab = vocab_shard
++        self.dtype = dtype
++        width = torch.empty((), dtype=dtype).element_size()
++        self.buffer = VMMBuffer(4 * max_rows * vocab_shard * width, self.device.index)
++        devices = [None] * 4
++        dist.all_gather_object(devices, self.device.index, group=group)
++        ranks = dist.get_process_group_ranks(group)
++        tag = "_".join(map(str, ranks))
++        pointers, self.imports = vmm_exchange(
++            self.rank,
++            4,
++            namespace,
++            self.buffer,
++            dist.distributed_c10d._get_default_store(),
++            tag,
++            devices,
++        )
++        if len(pointers) != 4 or not all(pointers):
++            raise RuntimeError("Every peer must map the logits pool")
++        self.peers = torch.tensor(pointers, dtype=torch.int64, device=self.device)
++        self.token = torch.zeros(4, dtype=torch.float32, device=self.device)
++        self.barrier_output = torch.empty_like(self.token)
++        torch.cuda.synchronize()
++
++    def _barrier(self):
++        # Stream-ordered all-reduce: all peers finish the preceding
++        # reads before reuse, then publish their input copies before peer reads.
++        if self.barrier_communicator is not None:
++            self.barrier_communicator.all_reduce(
++                self.token,
++                out=self.barrier_output,
++                registered_input=False,
++            )
++        else:
++            dist.all_reduce(self.token, group=self.barrier_group)
++
++    def __call__(self, x, local_rows):
++        if (
++            x.ndim != 2
++            or x.shape[0] % 4
++            or x.shape[1] != self.vocab
++            or x.device != self.device
++            or x.dtype != self.dtype
++        ):
++            raise ValueError("Input does not match the peer pool geometry")
++        rows = x.shape[0] // 4
++        if rows > self.max_rows or not 0 <= local_rows <= rows:
++            raise ValueError("Input rows exceed the peer pool capacity")
++        x = x.contiguous()
++        output = torch.empty(
++            (local_rows, 4 * self.vocab), device=x.device, dtype=x.dtype
++        )
++        # Copy raw 64-bit words. An integer pointer obtained from the peer table
++        # can lose alignment metadata in lowering; word-sized transport avoids
++        # scalar 16-bit XGMI transactions without changing any logits bits.
++        words = x.view(torch.int64)
++        output_words = output.view(torch.int64)
++        vocab_words = self.vocab // 4
++        self._barrier()
++        _stage[(triton.cdiv(words.numel(), 8192),)](
++            words,
++            self.peers,
++            self.rank,
++            words.numel(),
++            8192,
++            num_warps=8,
++        )
++        self._barrier()
++        if local_rows:
++            _gather[(triton.cdiv(local_rows * vocab_words, 4096), 4)](
++                self.peers,
++                output_words,
++                self.rank,
++                rows,
++                local_rows,
++                vocab_words,
++                4096,
++                num_warps=4,
++            )
++        return output
++
++    def close(self):
++        torch.cuda.synchronize()
++        for imported in self.imports:
++            imported.close()
++        self.imports.clear()
++        self.buffer.close()
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index 0935ae5fe..332507dfe 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -4063,6 +4063,24 @@ class ModelRunner:
+             f"--max-num-batched-tokens."
+         )
+ 
++        if envs.ATOM_DP_LOGITS_PEER_EXCHANGE:
++            if self.config.enable_tbo_decode:
++                raise ValueError(
++                    "DP logits peer exchange requires serial decode streams"
++                )
++            import hashlib
++
++            from atom.model_ops.embed_head import ParallelLMHead
++
++            for name, module in self.model.named_modules():
++                if isinstance(module, ParallelLMHead):
++                    channel = (
++                        "dp_logits_" + hashlib.sha256(name.encode()).hexdigest()[:12]
++                    )
++                    module.prepare_dp_logits_exchange(
++                        [size * full_q_len for size in self.capture_sizes], channel
++                    )
++
+         if "kv_indptr" in self.forward_vars:
+             self.forward_vars["kv_indptr"].gpu.zero_()
+         # Present exactly when the model has an indexer -- the builder makes it
+diff --git a/atom/model_ops/embed_head.py b/atom/model_ops/embed_head.py
+index 0477b696d..99e7d4040 100644
+--- a/atom/model_ops/embed_head.py
++++ b/atom/model_ops/embed_head.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+ 
++import logging
++
+ import torch
+ import torch.nn.functional as F
+ import triton
+@@ -19,6 +21,8 @@ from atom.utils import envs
+ from atom.utils.decorators import mark_trace
+ from atom.utils.forward_context import ForwardContext, get_forward_context
+ 
++logger = logging.getLogger("atom")
++
+ 
+ @triton.jit
+ def _masked_embedding_kernel(
+@@ -386,6 +390,75 @@ class ParallelLMHead(VocabParallelEmbedding):
+             return False
+         return get_forward_context().dp_metadata is not None
+ 
++    def prepare_dp_logits_exchange(self, row_sizes: list[int], namespace: str):
++        """Allocate the fixed peer pool before any request graph is captured."""
++        dp = get_dp_group()
++        comm = getattr(dp.device_communicator, "ca_comm", None)
++        if (
++            envs.ATOM_DP_LM_HEAD_MODE != "allgather"
++            or self.tp_size != 1
++            or dp.world_size != 4
++            or self.weight.dtype != torch.bfloat16
++            or self.num_embeddings % (4 * 32)
++            or comm is None
++            or comm.disabled
++            or not comm._is_gfx1250
++            or not comm._same_node
++        ):
++            logger.warning(
++                "DP logits peer exchange unavailable: mode=%s tp=%d dp=%d "
++                "dtype=%s vocab=%d communicator=%s; retaining native head",
++                envs.ATOM_DP_LM_HEAD_MODE,
++                self.tp_size,
++                dp.world_size,
++                self.weight.dtype,
++                self.num_embeddings,
++                (
++                    None
++                    if comm is None
++                    else {
++                        key: getattr(comm, key, None)
++                        for key in ("disabled", "_is_gfx1250", "_same_node")
++                    }
++                ),
++            )
++            return
++        if self.__dict__.get("_dp_logits_exchange") is not None:
++            raise RuntimeError("DP logits peer pool is already initialized")
++        from atom.distributed.dp_logits_exchange import PeerLogitsExchange
++
++        # The exchange owns its VMM allocation. The reused communicator only
++        # supplies barriers, and may itself use either IPC or VMM transport.
++        max_rows = max(row_sizes)
++        self._dp_logits_exchange = PeerLogitsExchange(
++            dp.cpu_group,
++            self.weight.device,
++            max_rows,
++            self.num_embeddings // dp.world_size,
++            dtype=self.weight.dtype,
++            barrier_communicator=comm,
++            namespace=namespace,
++        )
++        # Compile reachable row buckets at startup, before benchmark requests.
++        # These are transport-only buffers; no model or request state is changed.
++        scratch = torch.zeros(
++            (4 * max_rows, self.num_embeddings // 4),
++            dtype=self.weight.dtype,
++            device=self.weight.device,
++        )
++        for rows in sorted(set(row_sizes), reverse=True):
++            self._dp_logits_exchange(scratch[: 4 * rows], rows)
++        torch.cuda.synchronize()
++        logger.info(
++            "DP logits peer exchange ready: rank=%d max_rows=%d vocab=%d "
++            "barrier_transport=%s source=%s",
++            dp.rank_in_group,
++            max_rows,
++            self.num_embeddings,
++            "VMM" if comm._use_vmm else "IPC",
++            __file__,
++        )
++
+     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
+         """This rank's own rows out of a DP-vocab-sharded lm_head.
+ 
+@@ -437,6 +510,18 @@ class ParallelLMHead(VocabParallelEmbedding):
+             token = gathered_packed[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
+             return token[start : start + local_rows]  # keep own rows
+ 
++        peer = self.__dict__.get("_dp_logits_exchange")
++        if mode == "allgather" and peer is not None and max_rows <= peer.max_rows:
++            if not self.__dict__.get("_dp_logits_peer_logged", False):
++                logger.info(
++                    "DP logits peer exchange active: rank=%d padded_rows=%d local_rows=%d",
++                    dp_rank,
++                    max_rows,
++                    local_rows,
++                )
++                self._dp_logits_peer_logged = True
++            return peer(logits_shard, local_rows)
++
+         if mode == "all2all":
+             # Send each destination rank only the rows it owns; receive this
+             # rank's rows on every peer's vocab shard.
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 097a014e9..fec6abcd1 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -926,6 +926,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_USE_CUSTOM_ALL_GATHER": lambda: (
+         os.getenv("ATOM_USE_CUSTOM_ALL_GATHER", "1").lower() == "1"
+     ),
++    # Opt-in VMM exchange for a same-node gfx1250 DP4 BF16 decode head.
++    # The runner allocates the pool before capture; unsupported heads fall back.
++    "ATOM_DP_LOGITS_PEER_EXCHANGE": lambda: (
++        os.getenv("ATOM_DP_LOGITS_PEER_EXCHANGE", "0") == "1"
++    ),
+     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
+     # the DP group is size > 1, i.e. pure DP attention on decode; every other
+     # case — TP>1, DP off, prefill, ragged/draft rows — auto-falls back to the
+diff --git a/docs/environment_variables.md b/docs/environment_variables.md
+index 362004516..59712a345 100644
+--- a/docs/environment_variables.md
++++ b/docs/environment_variables.md
+@@ -635,3 +635,24 @@ Set on the decode side; the prefill side follows what each write request offers
+ | **ATOM_MORIIO_VERIFY** | bool | 0 | Debugging. Digest each layer's destination blocks before and after every receive and log, per request, the layers the transfer left unchanged. Costs a device sync per request, and allocates an int64 weight per destination byte (about 150 MB for a 32k-token MLA fp8 prompt) on the worker loop, so it is not meant for runs under load. |
+ 
+ A failed receive, in either mode, holds its blocks `ATOM_PD_FAILED_WRITE_HOLD_S` before the failure is reported: MoRI marks a batch failed on its first failed work request while the rest of it may still be in flight.
++
++### DP logits peer exchange
++
++`ATOM_DP_LOGITS_PEER_EXCHANGE=1` enables an experimental, same-node gfx1250
++DP4 BF16 decode-head exchange with `ATOM_DP_LM_HEAD_MODE=allgather`.
++The default is `0`. Each rank reads only its own request rows from the four
++vocabulary shards, writing directly to the sampler layout. The GEMM and
++sampling rules are unchanged; logits are transported as raw 64-bit words.
++
++The runner allocates a fixed VMM pool before graph capture and reuses the
++existing AITER communicator for stream-ordered publish and reuse barriers.
++The communicator itself may use either IPC or VMM transport. Every rank must
++use the same setting. TBO decode is rejected because concurrent streams cannot
++share this pool. Unsupported heads and rows outside the reserved capacity
++retain the original exchange. Prefill and draft heads retain their existing
++paths. Eager-only runs do not prepare the pool.
++
++The pool reserves `4 * max_rows * vocab_shard * 2` bytes per rank, where
++`max_rows` is the largest reachable decode graph batch times the maximum
++verification query length. For 384 rows and a 32,320-column vocabulary shard,
++this is approximately 94.7 MiB per rank, excluding output buffers.
+diff --git a/tests/test_dp_logits_peer_exchange.py b/tests/test_dp_logits_peer_exchange.py
+new file mode 100644
+index 000000000..b5db89606
+--- /dev/null
++++ b/tests/test_dp_logits_peer_exchange.py
+@@ -0,0 +1,162 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Four-rank GPU regression test for the DP logits transport.
++
++Run on four same-node gfx1250 GPUs with the ATOM/AITER runtime installed::
++
++    PYTHONPATH=. torchrun --standalone --nproc-per-node=4 \
++        tests/test_dp_logits_peer_exchange.py
++
++Ordinary single-process pytest skips this test. EXCHANGE_TEST_OUT optionally
++selects a directory for all-rank JSON receipts. Reference collectives stay
++eager; only the candidate exchange is captured.
++"""
++
++import datetime
++import json
++import os
++from pathlib import Path
++
++import pytest
++import torch
++import torch.distributed as dist
++
++
++def _capture(fn, stream):
++    dist.barrier()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        for _ in range(3):
++            output = fn()
++    torch.cuda.current_stream().wait_stream(stream)
++    torch.cuda.synchronize()
++    dist.barrier()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=stream):
++        output = fn()
++    dist.barrier()
++    return graph, output
++
++
++def _validate_peer_exchange():
++    from aiter.dist.device_communicators.communicator_pynccl import (
++        PyNcclCommunicator,
++    )
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++
++    from atom.distributed.dp_logits_exchange import PeerLogitsExchange
++
++    rank = int(os.environ["RANK"])
++    local_rank = int(os.environ.get("LOCAL_RANK", rank))
++    assert int(os.environ["WORLD_SIZE"]) == 4
++    torch.cuda.set_device(local_rank)
++    device = torch.device("cuda", local_rank)
++    dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=120))
++    comm = PyNcclCommunicator(dist.group.WORLD, device)
++    assert comm.available and not comm.disabled
++    barriers = CustomAllreduce(dist.group.WORLD, device)
++    assert not barriers.disabled and barriers._is_gfx1250 and barriers._same_node
++    exchange = PeerLogitsExchange(
++        dist.group.WORLD,
++        device,
++        384,
++        32320,
++        barrier_communicator=barriers,
++    )
++    stream = torch.cuda.Stream()
++    generator = torch.Generator(device=device).manual_seed(91973 + rank)
++    report = {"rank": rank, "tests": []}
++    cases = []
++
++    def fill(x):
++        # Compare raw bits, including signed zero and NaN payloads. A floating
++        # point equality check would reject identical transported NaNs.
++        x.view(torch.int16).random_(-32768, 32768, generator=generator)
++
++    def reference(x, local_rows):
++        rows = x.shape[0] // 4
++        received = torch.empty((4, *x.shape), device=device, dtype=x.dtype)
++        comm.all_gather(received, x.contiguous())
++        return (
++            received[:, rank * rows : rank * rows + local_rows, :]
++            .permute(1, 0, 2)
++            .reshape(local_rows, 129280)
++        )
++
++    for rows in (384, 192, 144, 96, 6):
++        local_rows = (
++            rows if rows in (192, 144, 96) else (0 if rank == 0 else rows - rank)
++        )
++        storage = torch.empty(
++            (4 * rows, 32320 + (16 if rows == 6 else 0)),
++            dtype=torch.bfloat16,
++            device=device,
++        )
++        x = storage[:, :32320]
++        fill(x)
++        expected = reference(x, local_rows)
++        actual = exchange(x, local_rows)
++        torch.cuda.synchronize()
++        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
++        graph, actual = _capture(
++            lambda x=x, local_rows=local_rows: exchange(x, local_rows), stream
++        )
++        for iteration in range(7):
++            fill(x)
++            expected = reference(x, local_rows)
++            graph.replay()
++            torch.cuda.synchronize()
++            assert torch.equal(expected.view(torch.int16), actual.view(torch.int16)), (
++                rank,
++                rows,
++                iteration,
++            )
++        report["tests"].append(
++            {
++                "rows": rows,
++                "local_rows": local_rows,
++                "changed_input_replays_bitwise_exact": 7,
++            }
++        )
++        cases.append((graph, actual, x, local_rows))
++
++    # Different graphs reuse the same fixed peer pool in a different order.
++    for index in (1, 2, 4, 0, 2, 3, 1, 0, 4):
++        graph, actual, x, local_rows = cases[index]
++        fill(x)
++        expected = reference(x, local_rows)
++        graph.replay()
++        torch.cuda.synchronize()
++        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16)), (
++            "interleaved_pool_reuse",
++            rank,
++            index,
++        )
++    report["interleaved_pool_replays_bitwise_exact"] = 9
++    reports = [None] * 4
++    dist.all_gather_object(reports, report)
++    if rank == 0:
++        if output_dir := os.environ.get("EXCHANGE_TEST_OUT"):
++            root = Path(output_dir)
++            root.mkdir(parents=True, exist_ok=True)
++            (root / "results.json").write_text(json.dumps(reports, indent=2))
++        print("DP_LOGITS_PEER_EXCHANGE_ALL_RANKS_EXACT", flush=True)
++    dist.barrier()
++    torch.cuda.synchronize()
++    for graph, *_ in cases:
++        graph.reset()
++    exchange.close()
++    dist.destroy_process_group()
++
++
++def test_dp_logits_peer_exchange():
++    if int(os.environ.get("WORLD_SIZE", "1")) != 4:
++        pytest.skip("Run under a four-rank, same-node gfx1250 torchrun launcher")
++    if not torch.cuda.is_available():
++        pytest.skip("Peer logits exchange requires gfx1250 GPUs")
++    _validate_peer_exchange()
++
++
++if __name__ == "__main__":
++    _validate_peer_exchange()
+-- 
+2.43.0
+
