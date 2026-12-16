@@ -1,0 +1,69 @@
+#!/bin/bash
+# DeepSeek-V4.1-Flash AgentX concurrency-1 server on MI455X (gfx1250), vLLM, in Docker.
+#
+# Serves inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi455x-fp4-mtp/agentic.yaml
+# (point override_tp4_c1) with the golden synthetic acceptance InferenceX substitutes for
+# throughput runs (infx/golden_al_distribution/deepseek-v4.1-flash__dspark__native__probabilistic-block.yaml,
+# thinking_on, 5 drafts: 3.51). Set SYNTHETIC=0 for real block rejection (accuracy runs).
+#
+# Every patches/*.patch (paths relative to the vLLM repo root, as `git format-patch` writes them)
+# is applied in name order to the image's installed vLLM before serving. MONO=1 adds --monokernel,
+# which needs the gfx1250 mono decode patches.
+#
+#   ./serve.sh                  # TP4 C1 stock-path baseline
+#   MONO=1 ./serve.sh           # TP4 C1 with mono decode
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
+MODEL=${MODEL:-/data/DeepSeek-V4.1-Flash}
+TP=${TP:-4}
+GPUS=${GPUS:-0,1,2,3}
+PORT=${PORT:-8000}
+MONO=${MONO:-0}
+SYNTHETIC=${SYNTHETIC:-1}
+NAME=${NAME:-dsv41f_mi455x_vllm_agentx_tp${TP}_c1}
+OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
+MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
+BLOCK_SIZE=${BLOCK_SIZE:-128}
+# The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' is refused on gfx1250.
+ATTN_CONFIG=${ATTN_CONFIG:-}
+
+if [ "$SYNTHETIC" = 1 ]; then
+  SPEC='{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51,"enable_adaptive_verification":false}'
+else
+  SPEC='{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+fi
+EXTRA=""
+[ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
+[ "$MONO" = 1 ] && EXTRA+=" --monokernel"
+
+mkdir -p "$OUT"
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run -d --name "$NAME" \
+  --device=/dev/kfd --device=/dev/dri --group-add video \
+  --ipc=host --network=host --security-opt seccomp=unconfined --cap-add SYS_PTRACE --cap-add SYS_NICE \
+  --shm-size 64g -v /data:/data -v "$OUT":/out -v "$HERE/patches":/patches:ro \
+  -e HIP_VISIBLE_DEVICES="$GPUS" -e HF_HUB_OFFLINE=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+  -e VLLM_ROCM_USE_AITER=1 -e VLLM_ROCM_USE_AITER_MOE=1 -e VLLM_ROCM_USE_AITER_LINEAR=0 \
+  -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE -e AITER_TRITON_LOG_LEVEL=ERROR \
+  -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
+  -e VLLM_USE_RUST_FRONTEND=1 -e OMP_NUM_THREADS=1 -e PYTHONUNBUFFERED=1 -e VLLM_PORT=20000 \
+  --entrypoint bash "$IMAGE" -lc "
+    set -eo pipefail
+    SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
+    for p in \$(ls /patches/*.patch 2>/dev/null | sort); do
+      echo \"applying \$p\"; patch -d \"\$SITE\" -p1 --forward --batch < \"\$p\"
+    done 2>&1 | tee /out/patches.log
+    vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
+      --host 0.0.0.0 --port $PORT --tensor-parallel-size $TP \
+      --language-model-only --tokenizer-mode deepseek_v41 \
+      --tool-call-parser deepseek_v41 --enable-auto-tool-choice --reasoning-parser deepseek_v41 \
+      --moe-backend $MOE_BACKEND --gpu-memory-utilization 0.9 --block-size $BLOCK_SIZE \
+      --speculative-config '$SPEC' --max-model-len 1048576 \
+      --kernel-config '{\"amd_kernels\":{\"enabled\":false}}' \
+      --engram-config '{\"cpu_offload\":false}' \
+      --max-cudagraph-capture-size 8 --max-num-batched-tokens 32768 --max-num-seqs 1 \
+      --disable-uvicorn-access-log $EXTRA \
+      2>&1 | tee /out/server.log
+  "
+echo "started $NAME; log: $OUT/server.log"

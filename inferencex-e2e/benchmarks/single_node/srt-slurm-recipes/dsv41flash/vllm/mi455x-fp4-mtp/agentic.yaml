@@ -1,0 +1,85 @@
+base:
+  schema: 2
+  name: dsv41flash-fp4-mi455x-vllm-agentic
+  resources:
+    gpu_type: mi455x
+    gpus_per_node: 4
+  frontend:
+    type: vllm
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine:
+    type: vllm
+    connector: null
+  # The engine may take the full VLLM_ENGINE_READY_TIMEOUT_S to become ready.
+  health_check:
+    interval_seconds: 10
+    max_attempts: 360
+  # MI455X (gfx1250) port of dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml, concurrency-1 points.
+  # Differences from the MI355X recipe, each forced by the gfx1250 image
+  # (rocm/vllm-dev:nightly_455_wip__torch__1216_b499, vLLM 7203c6da0, AITER v0.1.31.post1):
+  # - moe-backend aiter_triton_mxfp4_mxfp4, the image's own DSv4.1-Flash recipe
+  #   (/app/vllm_benchserve.sh); the MI355X "aiter" name selects the CK a8w4 kernel built for gfx950.
+  # - default fp8 indexer cache: indexer_kv_dtype mxfp4 is refused at startup
+  #   ("indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)").
+  # - monokernel unset: mono decode refuses CDNA5. These points are the stock-path baseline
+  #   that the gfx1250 mono decode work is measured against.
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+        language-model-only: true
+        tokenizer-mode: deepseek_v41
+        tool-call-parser: deepseek_v41
+        enable-auto-tool-choice: true
+        reasoning-parser: deepseek_v41
+        moe-backend: aiter_triton_mxfp4_mxfp4
+        gpu-memory-utilization: 0.9
+        # Auto-resolution picks 64 (min across backends); force 128, which
+        # the indexer and SparseMLA prefer.
+        block-size: 128
+        # Five-token DSpark with probabilistic drafting. Throughput runs replace
+        # block rejection with the golden acceptance length. Adaptive
+        # verification trims requests on device, which the ROCm DeepSeek-V4
+        # indexer does not support.
+        speculative-config: '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+        max-model-len: 1048576
+        kernel-config: '{"amd_kernels":{"enabled":false}}'
+        disable-uvicorn-access-log: true
+      env:
+        VLLM_ROCM_USE_AITER: '1'
+        VLLM_ROCM_USE_AITER_MOE: '1'
+        # The image's DSv4.1-Flash recipe keeps dense linears off AITER on gfx1250.
+        VLLM_ROCM_USE_AITER_LINEAR: '0'
+        VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+        AITER_TRITON_LOG_LEVEL: ERROR
+        VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: 'True'
+        # DeepseekV41ForCausalLM is not torch-compiled upstream; breakable
+        # graphs keep FULL_AND_PIECEWISE capture working.
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        OMP_NUM_THREADS: '1'
+        VLLM_USE_RUST_FRONTEND: '1'
+        PYTHONUNBUFFERED: '1'
+  benchmark:
+    env:
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
+
+# One sequence at a time with 32768-token prefill chunks and the Engram tables in HBM, as the
+# MI355X TP4 concurrency-1 point. Graph capture is max-num-seqs x (1 + 5 drafts) rounded up to
+# vLLM's capture grid (8). TP8 spans two 4-GPU trays and needs a multi-node recipe.
+override_tp4_c1:
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        engram-config: '{"cpu_offload":false}'
+        max-cudagraph-capture-size: 8
+        max-num-batched-tokens: 32768
+        max-num-seqs: 1
+  benchmark:
+    env:
+      CONC: '1'
