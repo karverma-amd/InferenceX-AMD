@@ -1,11 +1,10 @@
 # gfx1250 (MI455X) mono decode for DeepSeek-V4.1-Flash in vLLM: port design
 
-Status: rebased onto ATOM's C1 kernels (draft pull request 4542, `c7217c23f`), because ATOM `main`
-stops at 64K tokens of context and AgentX inputs here run 150K-480K. On the new base, patches
-0001-0004 are written and pass their host-only tests (`./run_tests.sh`, 100 passing): the kernels
-are vendored and compile, and the refusals and the host cache arithmetic are carried over. The
-kernel changes for vLLM's caches and for synthetic acceptance are NOT yet redone on this base, the
-host binding and the runner seam are not written, and nothing has been launched on a GPU.
+Status: on ATOM's C1 kernels (draft pull request 4542), patches 0001-0007 are written and pass
+their host-only tests (`./run_tests.sh`, 115 passing): the kernels are vendored, read and write
+vLLM's caches in two formats (fp8 records, and the FP4 family), and take synthetic acceptance.
+vLLM's regular gfx1250 path cannot yet write or read the FP4 family, the host binding and the
+runner seam are not written, and nothing has been launched on a GPU.
 
 Goal: `--monokernel` at TP4, concurrency 1, on 4x MI455X in vLLM, by porting ATOM's gfx1250
 single-launch step (ATOM `cb55b491b`, `atom/models/deepseek_v41/mono/gfx1250/`) and applying the
@@ -115,15 +114,38 @@ for redoing those changes on the new kernels.
 | 0002 | `config.py` (deployment, device, admission refusals), `device_query.py`, `code_objects.py`, `poll_watch.py` | every refusal one at a time; the checkpoint's config accepted |
 | 0003 | One request a step and 512-thread CTAs in the refusals; the build test | code objects are gfx1250, wave32; scratch recorded |
 | 0004 | `records.py`: vLLM's cache arithmetic on the host | held to the formulas of vLLM's writers |
+| 0005 | `kv_rec="fp8"`: the kernel reads and writes vLLM's `fp8_ds_mla` caches (records staged in LDS and decoded there, window keys through the block table, vLLM's index tiles, 8-row state ring, fp32 RoPE table) | compiles; ATOM's bf16 and FP4 builds still compile |
+| 0006 | Synthetic acceptance: vLLM's rates mapped to the verify stage's forced acceptance (an acceptance length is exactly the shape it takes) | mapping tested; other curves refused |
+| 0007 | `kv_rec="fp4"`: the kernel reads and writes vLLM's `nvfp4_ds_mla` family (528-byte V4.1 window records, 288-byte NVFP4 compressed records) | compiles; a different build from the fp8 one |
 
 What "verified" means here: the kernels compile and the host arithmetic matches vLLM's formulas.
 No device stage has run.
 
-Finding from the build test: the target launch spills 179 VGPRs to scratch (664 bytes a lane)
-under the image's FlyDSL 0.5.5, and 158 (632 bytes) under FlyDSL 0.5.3 in ATOM's own MI455X
-image, so the spill belongs to the draft kernel, not to this toolchain. The draft launch spills
-one register here and none there. The image's LLVM also ignores the `unroll-threshold` option the
-kernel pins. vLLM's gfx950 mono refuses any build with scratch; the cost here is a GPU measurement.
+## FP4
+
+| | KV cache | Indexer cache |
+|---|---|---|
+| ATOM pull request 4542 | FP4 main rows + MXFP8 window rows (two planes each) | FP4 |
+| vLLM, MI355X | fp8 (`fp8_ds_mla`, `fp8_e4m3`) | MXFP4 |
+| vLLM, NVIDIA SM100 | `nvfp4_ds_mla`: NVFP4 compressed records + V4.1 MXFP8 window records | MXFP4 |
+| vLLM, MI455X today | fp8 (`fp8_ds_mla`) only | fp8 only |
+
+vLLM's `nvfp4_ds_mla` records carry the same encodings as ATOM's FP4 KV (E2M1 with an E4M3 scale a
+16 dims; E4M3 with a UE8M0 code a 32 dims), with a record's values and scales adjacent. So the FP4
+target for MI455X is vLLM's own `--kv-cache-dtype nvfp4_ds_mla`, and the kernel side is patch 0007.
+
+What vLLM's regular gfx1250 path still needs before FP4 can be served (prefill and refused steps
+share the cache):
+
+1. Accept `nvfp4_ds_mla` and the V4.1 window record on gfx1250 (they are gated to SM100 / Ampere).
+2. A portable E2M1 packer: the NVFP4 writer packs nibbles with NVIDIA PTX inline assembly.
+3. The ROCm Triton sparse attention (decode and prefill) decoding 528- and 288-byte records; it
+   decodes only the 584-byte record today.
+4. FP4 indexer cache, separately: the image's AITER scores MXFP4 index rows on gfx950 only.
+
+Accuracy is not established: ATOM validated fp8 KV against bf16 on GSM8K, lists FP4 KV as
+accepted without a result, and lists the gfx1250 FP4 index as unvalidated. FP4 becomes the default
+only after GSM8K with real block verification and the draft acceptance length hold against fp8.
 
 ## Tuned for MI455X, not MI355X
 
@@ -137,12 +159,11 @@ tiling or two-launches-a-layer structure is carried over. From MI355X come only 
 
 | Patch | Content | Notes |
 |---|---|---|
-| 0005 | The kernel reads and writes vLLM's caches, redone on the new kernels | `fp8_ds_mla` records as a third KV format beside the kernel's FP4 one (raw rows staged in LDS by async copies, then decoded: the FP4 path's shape); paged window keys through the block table; vLLM's index tiles and fp32 scales in the 1M-token scorer; the 8-row state ring; vLLM's fp32 RoPE table |
-| 0006 | Synthetic acceptance in the verify stage, redone | the kernel's verify moved to output slots |
-| 0007 | Engram: vLLM's GPU-resident FP8 table instead of ATOM's host shards | either re-address the in-kernel lookup, or feed vLLM's gathered rows as `main` did |
-| 0008 | Host binding: weight tables against vLLM's module tree (derived-weight registry), step tables, prep launch | the kernel's table names are the contract; refuse cache bases or strides that are not 16-byte aligned, non-power-of-two records a block |
-| 0009 | Fine-grained HIP-IPC peer buffers, runner (build, admission, graph of prep + target launch, draft launch, STOP word) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained |
-| 0010 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
+| 0008 | vLLM's regular gfx1250 path serves `nvfp4_ds_mla` (the four items under FP4) | Triton only; its readers are checked against `records.py` on the host where possible |
+| 0009 | Engram: vLLM's GPU-resident FP8 table instead of ATOM's host shards | either re-address the in-kernel lookup, or feed vLLM's gathered rows as `main` did |
+| 0010 | Host binding: weight tables against vLLM's module tree (derived-weight registry), step tables, prep launch | the kernel's table names are the contract; refuse cache bases or strides that are not 16-byte aligned, non-power-of-two records a block |
+| 0011 | Fine-grained HIP-IPC peer buffers, runner (build, admission, graph of prep + target launch, draft launch, STOP word) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained |
+| 0012 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
 | later | TP8 | needs the second tray |
 
 Facts settled while reading vLLM for the binding:
