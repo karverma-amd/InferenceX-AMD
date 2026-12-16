@@ -1,0 +1,135 @@
+From d52f7f27014b3f1d7b9d4568a5efe5c2b4315f92 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:10:03 +0000
+Subject: [PATCH 3/4] [ROCm][DeepSeek-V4.1] gfx1250 step refusals: one request
+ a step, 512-thread CTAs
+
+The C1 kernels serve one request of 6 rows a step and launch 512-thread
+CTAs (8 step waves, 8 helper waves), which is what admission asks the
+device to keep resident. The build test records the launches' scratch under
+the image's FlyDSL.
+---
+ .../amd/test_gfx1250_step_build.py             | 18 +++++++++---------
+ .../amd/test_gfx1250_step_config.py            |  6 +++---
+ .../deepseek_v41/amd/mono/gfx1250/config.py    | 13 ++++++++-----
+ 3 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index f9efb97..4199929 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Every width of the gfx1250 single-launch step compiles (no launch, no GPU:
++"""The gfx1250 single-request step compiles (no launch, no GPU:
+ FlyDSL's compile-only switch with `FLYDSL_GPU_ARCH=gfx1250`), and its code
+ objects are what admission expects: gfx1250, wave32, no scratch."""
+ 
+@@ -20,7 +20,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa:
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import step  # noqa: E402
+ 
+ WIDTHS = range(C.ROWS_PER_REQ, C.MAX_ROWS + 1, C.ROWS_PER_REQ)
+-SCRATCH_BOUND = 128  # bytes a lane
++SCRATCH_BOUND = {"target": 704, "draft": 8}  # bytes a lane
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -39,25 +39,25 @@ def build(rows, part, rank=0):
+         ndr=C.NDR,
+         trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
+     )
+-    launch(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
++    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+     return launch, info
+ 
+ 
+ @pytest.mark.parametrize("rows", WIDTHS)
+ @pytest.mark.parametrize("part", ["target", "draft"])
+-def test_a_width_builds_for_gfx1250_wave32_without_scratch(rows, part):
++def test_the_step_builds_for_gfx1250_wave32(rows, part):
+     launch, info = build(rows, part)
+     elfs = launcher_code_objects(launch)
+     assert len(elfs) == 1
+     (elf,) = elfs
+     assert Q.code_object_target(elf) == (C.ARCH, 32)
+     assert Q.entry_symbol(elf)
+-    # The draft launch keeps every VGPR in registers. The target launch spills
+-    # a few under FlyDSL 0.5.5 (8 B a lane at 6 and 12 rows, up to 92 B at 48);
+-    # a build that spills more than that has regressed.
+-    assert Q.scratch_bytes(elf) <= (0 if part == "draft" else SCRATCH_BOUND)
++    # The launches spill VGPRs under FlyDSL 0.5.5: the target 664 B a lane (179
++    # registers; 632 B under ATOM's FlyDSL 0.5.3), the draft 8 B. A build that
++    # spills more has regressed.
++    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
+     # admission with these code objects on a device that keeps a CTA a CU
+-    binaries = [(elf, Q.entry_symbol(elf), D.CTAS, D.THREADS, info["SMEM"], D.CL)]
++    binaries = [(elf, Q.entry_symbol(elf), D.CTAS, step.BLOCK, info["SMEM"], D.CL)]
+     one = lambda *a: 1  # noqa: E731
+     assert (
+         C.admission_refusal(binaries, "gfx1250", 32, 256, one, Q.code_object_target)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+index f731a86..2d997a5 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+@@ -143,7 +143,7 @@ def test_a_cu_mask_in_the_environment_refuses(mask, refused):
+     assert C.device_refusal({}) is None
+ 
+ 
+-BIN = (b"elf", "step", 256, 256, 315904, 16)
++BIN = (b"elf", "step", 256, 512, 315920, 16)
+ 
+ 
+ def admit(per_cu=1, cus=256, isa="gfx1250", wave=32, device="gfx1250:sramecc+", fail=None):
+@@ -180,10 +180,10 @@ def test_admission(kwargs, why):
+ 
+ @pytest.mark.parametrize(
+     "rows, reqs, served",
+-    [(6, 1, True), (48, 8, True), (54, 9, False), (5, 1, False), (8, 1, False),
++    [(6, 1, True), (12, 2, False), (48, 8, False), (5, 1, False), (8, 1, False),
+      (12, 1, False), (0, 0, False), (6, 2, False)],
+ )
+-def test_only_whole_requests_of_six_rows_are_served(rows, reqs, served):
++def test_only_one_request_of_six_rows_is_served(rows, reqs, served):
+     assert C.step_rows_served(rows, reqs) is served
+ 
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+index 80ad573..67bfa2b 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+@@ -1,14 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at cb55b491b, MIT License,
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License,
+ # Copyright (C) 2026, Advanced Micro Devices, Inc.:
+ # atom/models/deepseek_v41/mono/gfx1250/config.py
+ # atom/mono/runtime/deployment.py
+ """The one deployment the gfx1250 single-launch step is built for, and why a
+ deployment cannot run it.
+ 
+-DeepSeek-V4.1-Flash at TP4 with DSpark and 5 draft tokens (a verify of 6 rows a
+-request), the `fp8_ds_mla` KV cache, the FP8 indexer cache and the FlyDSL MXFP4
++DeepSeek-V4.1-Flash at TP4, one request a step, with DSpark and 5 draft tokens
++(a verify of 6 rows), contexts up to 1M tokens, the `fp8_ds_mla` KV cache, the FP8 indexer cache and the FlyDSL MXFP4
+ routed experts. Three refusals, each None or the first reason:
+ 
+ - `config_refusal`: the serving configuration and the checkpoint's dimensions,
+@@ -29,8 +30,10 @@ from .kernels import dims as D
+ TP = D.TP
+ SPEC_TOKENS = D.DSPARK_W
+ ROWS_PER_REQ = D.ROWS_PER_REQ
+-MAX_REQUESTS = D.MAX_REQ
+-MAX_ROWS = D.T_MAX
++MAX_REQUESTS = 1
++"""Requests a step: the kernels are built for concurrency 1 (their buffers'
++capacity, `dims.MAX_REQ`, is wider)."""
++MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
+ NL, NDR = D.LAYERS, D.DRAFT_LAYERS
+ 
+ ARCH = "gfx1250"
+-- 
+2.43.0
+

@@ -1,4 +1,4 @@
-From 8f91f80ba2ebe07c82b719b9d09525e4a2f2ad37 Mon Sep 17 00:00:00 2001
+From 44a6a172f00859b90cde69126a30a89359ce415f Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 22:21:11 +0000
 Subject: [PATCH 2/4] [ROCm][DeepSeek-V4.1] gfx1250 step: deployment, device
@@ -15,6 +15,8 @@ being handed out.
 Tests are host-only: every refusal one at a time, the checkpoint's config,
 and a compile-only build of all eight widths whose code objects are gfx1250,
 wave32 and within the scratch bound.
+
+(cherry picked from commit 8f91f80ba2ebe07c82b719b9d09525e4a2f2ad37)
 ---
  .../amd/test_gfx1250_step_build.py            |  89 ++++++
  .../amd/test_gfx1250_step_config.py           | 288 ++++++++++++++++++

@@ -1,8 +1,11 @@
 # gfx1250 (MI455X) mono decode for DeepSeek-V4.1-Flash in vLLM: port design
 
-Status: patches 0001-0004 (kernels, refusals, vLLM cache formats, synthetic acceptance) are written
-and pass their host-only tests (`./run_tests.sh`, 118 passing). The host binding and the runner
-seam are not written, so the step cannot serve yet, and nothing has been launched on a GPU.
+Status: rebased onto ATOM's C1 kernels (draft pull request 4542, `c7217c23f`), because ATOM `main`
+stops at 64K tokens of context and AgentX inputs here run 150K-480K. On the new base, patches
+0001-0004 are written and pass their host-only tests (`./run_tests.sh`, 100 passing): the kernels
+are vendored and compile, and the refusals and the host cache arithmetic are carried over. The
+kernel changes for vLLM's caches and for synthetic acceptance are NOT yet redone on this base, the
+host binding and the runner seam are not written, and nothing has been launched on a GPU.
 
 Goal: `--monokernel` at TP4, concurrency 1, on 4x MI455X in vLLM, by porting ATOM's gfx1250
 single-launch step (ATOM `cb55b491b`, `atom/models/deepseek_v41/mono/gfx1250/`) and applying the
@@ -89,53 +92,71 @@ TP8 spans two trays and needs ATOM's cross-tray fabric work (#4542, still a draf
 AgentX TP4 C1, 3600 s, synthetic acceptance 3.51: interactivity p50 228.0 tok/s/user, ITL p50
 4.39 ms, TTFT p50 0.15 s, 4,026 total tokens/s per GPU, 0 failed of 240 requests.
 
-## Patches so far (`patches/`, against the image's vLLM)
+## Kernel base
+
+| | ATOM `main` (`cb55b491b`) | ATOM pull request 4542 (`c7217c23f`, draft) |
+|---|---|---|
+| Context | 64K tokens (131K with larger buffers) | 1M tokens (3-level selection tree) |
+| Requests a step | up to 8 | 1 |
+| CTA | 256 threads | 512 threads (8 step waves, 8 helpers) |
+| KV formats | bf16 | bf16, or FP4 main rows with MXFP8 window rows |
+| Engram | host-staged embedding rows | in-kernel lookup against ATOM's host shards |
+| Kernels | 5.8K lines | 12.5K lines |
+
+AgentX at concurrency 1 needs the right-hand column. `patches_main_base/` keeps the series written
+on `main` first: its 0003 (vLLM cache formats) and 0004 (synthetic acceptance) are the template
+for redoing those changes on the new kernels.
+
+## Patches so far (`patches/`, against the image's vLLM, on the pull request 4542 base)
 
 | Patch | Content | Verified (no GPU) |
 |---|---|---|
-| 0001 | ATOM's gfx1250 step kernels, vendored unchanged under `amd/mono/gfx1250/kernels/` | all 8 widths x 2 launches compile under FlyDSL 0.5.5 |
-| 0002 | `config.py` (deployment, device, admission refusals), `device_query.py`, `code_objects.py`, `poll_watch.py` | every refusal one at a time; the checkpoint's config accepted; code objects are gfx1250, wave32 |
-| 0003 | The kernel reads and writes vLLM's caches: `fp8_ds_mla` records, paged window keys through the block table, vLLM's index tiles, the 8-row compressor ring, vLLM's fp32 RoPE table; `records.py` is the same arithmetic on the host | all widths still compile; `records.py` held to the formulas of vLLM's writers (record bytes, scale codes, addresses, windows) |
-| 0004 | Synthetic acceptance in the verify stage | compiles; gate accepts `block` and `synthetic` |
+| 0001 | ATOM's C1 step kernels, vendored under `amd/mono/gfx1250/kernels/`; TP size from vLLM's TP group | both launches compile under FlyDSL 0.5.5 |
+| 0002 | `config.py` (deployment, device, admission refusals), `device_query.py`, `code_objects.py`, `poll_watch.py` | every refusal one at a time; the checkpoint's config accepted |
+| 0003 | One request a step and 512-thread CTAs in the refusals; the build test | code objects are gfx1250, wave32; scratch recorded |
+| 0004 | `records.py`: vLLM's cache arithmetic on the host | held to the formulas of vLLM's writers |
 
 What "verified" means here: the kernels compile and the host arithmetic matches vLLM's formulas.
-The device stages themselves have not run; their first proof is check mode on the GPU.
+No device stage has run.
 
-Finding from the build test: the target launch spills VGPRs to scratch under this toolchain (8
-bytes a lane at 6 and 12 rows, up to 92 at 48 rows); the draft launch spills none. vLLM's gfx950
-mono refuses any build with scratch. To settle on the GPU: whether the spill costs time at 6 rows.
+Finding from the build test: the target launch spills 179 VGPRs to scratch (664 bytes a lane)
+under the image's FlyDSL 0.5.5, and 158 (632 bytes) under FlyDSL 0.5.3 in ATOM's own MI455X
+image, so the spill belongs to the draft kernel, not to this toolchain. The draft launch spills
+one register here and none there. The image's LLVM also ignores the `unroll-threshold` option the
+kernel pins. vLLM's gfx950 mono refuses any build with scratch; the cost here is a GPU measurement.
 
 ## Tuned for MI455X, not MI355X
 
 The launch structure, tiling and scheduling are ATOM's gfx1250 kernel's, unchanged: one persistent
-launch of 256 CTAs x 256 threads (8 wave32 waves), 16-CTA hardware clusters, WMMA 16x16x128
-f8f6f4 GEMV tiles, LDS-kept residual streams, device-scope hand-offs. Nothing of the gfx950 path's
-wave64 MFMA tiling, 512-thread CTAs or two-launches-a-layer structure is carried over. From MI355X
-come only the cache formats (so the step shares vLLM's caches) and the runner seam.
-
-One MI455X-specific consequence of the format change: a key is now 584 bytes of memory traffic
-instead of 1024, and the attention decodes it in registers instead of an async global-to-LDS copy.
-Whether that is a net gain at 6 rows is a GPU measurement.
+launch of 256 CTAs of wave32 waves, 16-CTA hardware clusters, WMMA 16x16x128 f8f6f4 GEMV tiles,
+LDS-kept residual streams, device-scope hand-offs. Nothing of the gfx950 path's wave64 MFMA
+tiling or two-launches-a-layer structure is carried over. From MI355X come only the cache formats
+(so the step shares vLLM's caches) and the runner seam.
 
 ## Remaining patches
 
 | Patch | Content | Notes |
 |---|---|---|
-| 0005 | Host binding: weight tables against vLLM's module tree, step tables (`kmeta`, positions, request rows, `ibat`, `ibound`, block tables, state blocks, `srate`), scratch catalog | the kernel's table names (`step.FPTRS` / `ATAB` / `LKEYS`, `tail.TPTRS`, `draft_ctx.CTPTRS`) are the contract; refuse cache bases or strides that are not 16-byte aligned, non-power-of-two records a block, a block-table address that moves |
-| 0006 | Fine-grained HIP-IPC peer buffers, runner (builds, admission, graph of prep + target launch, draft launch), Engram rows from vLLM's gathered embeddings | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained |
-| 0007 | Runner seam: `--monokernel` on CDNA5 in `mono_decode.py`, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, `VLLM_DSV41_MONO_CHECK` / `_TIMELINE` | every refusal leaves vLLM's path untouched |
-| later | TP8 | needs the second tray and ATOM's cross-tray work |
+| 0005 | The kernel reads and writes vLLM's caches, redone on the new kernels | `fp8_ds_mla` records as a third KV format beside the kernel's FP4 one (raw rows staged in LDS by async copies, then decoded: the FP4 path's shape); paged window keys through the block table; vLLM's index tiles and fp32 scales in the 1M-token scorer; the 8-row state ring; vLLM's fp32 RoPE table |
+| 0006 | Synthetic acceptance in the verify stage, redone | the kernel's verify moved to output slots |
+| 0007 | Engram: vLLM's GPU-resident FP8 table instead of ATOM's host shards | either re-address the in-kernel lookup, or feed vLLM's gathered rows as `main` did |
+| 0008 | Host binding: weight tables against vLLM's module tree (derived-weight registry), step tables, prep launch | the kernel's table names are the contract; refuse cache bases or strides that are not 16-byte aligned, non-power-of-two records a block |
+| 0009 | Fine-grained HIP-IPC peer buffers, runner (build, admission, graph of prep + target launch, draft launch, STOP word) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained |
+| 0010 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
+| later | TP8 | needs the second tray |
 
-Open points to settle with the binding or in check mode:
+Facts settled while reading vLLM for the binding:
 
-- The candidate indexer: the checkpoint enables it and ATOM's kernel implements it; vLLM's ROCm
-  path scores densely. Build the step dense (no `lflags` candidate bits) to match the stock path.
-- The ratio-1 compressor value: ATOM rounds the GEMM output to bf16; confirm against vLLM's.
-- A scale code can differ from vLLM's by one when a block's maximum sits within a float of a
-  power of two times 448 (vLLM takes `log2`, the kernel an exact quotient). The record stays
-  self-describing, so both paths read either.
-- Vendored `sample.build` / `sample_common.build` are ATOM's standalone sampler fixtures; the
-  step does not use them. Drop them or keep them for a kernel-level test.
+- Routed experts: `--moe-backend aiter_flydsl_mxfp4_bf16` runs the same aiter shuffles as ATOM
+  (gate/up row interleave, 16x16 tile shuffle, n32k4 scales) and pads the rank's 576 columns to 640.
+- The final hidden state has no learned head mix in V4.1; both models collapse with the carried
+  pre-mix and apply the final norm.
+- The compressor has no position embedding in V4.1 (ATOM's is a zero buffer).
+- The Engram gate weight is `q_weight * k_weight`; `wkv` is TP-sharded in vLLM and whole in ATOM,
+  so the binding gathers it once at load.
+- Keep the candidate indexer on in the step (layer 20 selects blocks for layers 24-36): at
+  400K tokens dense scoring at five more layers is the cost it exists to avoid. vLLM's regular
+  ROCm path scores densely; the two paths then select differently but share every cache byte.
 
 ## Switches and environment
 
