@@ -8,6 +8,6 @@ IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
 S=/opt/venv/lib/python3.14/site-packages/vllm
 docker run --rm \
   -v "$V/vllm/models/deepseek_v41/amd/mono/gfx1250:$S/models/deepseek_v41/amd/mono/gfx1250:ro" \
-  -v "$V/tests:/t:ro" -v /data/DeepSeek-V4.1-Flash/config.json:/data/DeepSeek-V4.1-Flash/config.json:ro \
+  -v "$V/tests:/t:ro" -v "$V/vllm/models/deepseek_v41/amd/ops/v41_records.py:$S/models/deepseek_v41/amd/ops/v41_records.py:ro" -v /data/DeepSeek-V4.1-Flash/config.json:/data/DeepSeek-V4.1-Flash/config.json:ro \
   -e FLYDSL_GPU_ARCH=gfx1250 --entrypoint bash "$IMAGE" -lc \
   "cd /tmp && python3 -m pytest -q -p no:cacheprovider --show-capture=no ${*:-/t/models/deepseek_v41/amd} 2>&1 | tail -${TAIL:-8}"
