@@ -23,7 +23,7 @@ base:
   # (rocm/vllm-dev:nightly_455_wip__torch__1216_b499, vLLM 7203c6da0, AITER v0.1.31.post1):
   # - moe-backend aiter_triton_mxfp4_mxfp4, the image's own DSv4.1-Flash recipe
   #   (/app/vllm_benchserve.sh); the MI355X "aiter" name selects the CK a8w4 kernel built for gfx950.
-  # - default fp8 indexer cache: indexer_kv_dtype mxfp4 is refused at startup
+  # - default fp8 indexer cache and block size 64: indexer_kv_dtype mxfp4 is refused at startup
   #   ("indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)").
   # - monokernel unset: mono decode refuses CDNA5. These points are the stock-path baseline
   #   that the gfx1250 mono decode work is measured against.
@@ -39,9 +39,9 @@ base:
         reasoning-parser: deepseek_v41
         moe-backend: aiter_triton_mxfp4_mxfp4
         gpu-memory-utilization: 0.9
-        # Auto-resolution picks 64 (min across backends); force 128, which
-        # the indexer and SparseMLA prefer.
-        block-size: 128
+        # 64, not the MI355X recipe's 128: the fp8 indexer needs 64-token kernel blocks
+        # ("DEEPSEEK_V41_INDEXER needs 64-token kernel blocks"); 128 goes with the mxfp4 indexer.
+        block-size: 64
         # Five-token DSpark with probabilistic drafting. Throughput runs replace
         # block rejection with the golden acceptance length. Adaptive
         # verification trims requests on device, which the ROCm DeepSeek-V4

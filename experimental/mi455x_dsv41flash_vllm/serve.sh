@@ -24,8 +24,9 @@ SYNTHETIC=${SYNTHETIC:-1}
 NAME=${NAME:-dsv41f_mi455x_vllm_agentx_tp${TP}_c1}
 OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
 MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
-BLOCK_SIZE=${BLOCK_SIZE:-128}
-# The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' is refused on gfx1250.
+# The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' with block size 128 is
+# refused on gfx1250; the fp8 indexer needs 64-token blocks.
+BLOCK_SIZE=${BLOCK_SIZE:-64}
 ATTN_CONFIG=${ATTN_CONFIG:-}
 
 if [ "$SYNTHETIC" = 1 ]; then
