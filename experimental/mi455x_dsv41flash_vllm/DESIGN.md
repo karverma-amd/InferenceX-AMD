@@ -28,7 +28,7 @@ launch" in a CUDA graph, and reads back `outtok[bs,6]`, `verdict[3,bs]` and `mid
 |---|---|
 | FlyDSL in the image | 0.5.5 (the version ATOM's TP8 branch targets) |
 | ATOM step kernels import in the image | all 13 modules import; they depend only on each other and FlyDSL |
-| Routed-expert layout | the image's `aiter_flydsl_mxfp4_bf16` MoE backend builds the gate/up-interleaved, shuffled MXFP4 layout the kernel reads in place; AgentX run on it is queued |
+| Routed-expert layout | the image's `aiter_flydsl_mxfp4_bf16` MoE backend builds the gate/up-interleaved, shuffled MXFP4 layout the kernel reads in place; not yet run on DSv4.1 here |
 | Stock mono gate | refuses on CDNA5, on the W4A4 MoE backend, and on the gfx950-only fused mHC seam |
 | MXFP4 indexer | refused on gfx1250 (aiter's MQA kernel asserts gfx950), so the index cache is FP8, which is what the kernel expects |
 
@@ -37,7 +37,7 @@ launch" in a CUDA graph, and reads back `outtok[bs,6]`, `verdict[3,bs]` and `mid
 | Area | ATOM kernel expects | vLLM (image) has | Plan |
 |---|---|---|---|
 | Routed experts | aiter FlyDSL layout, per-rank intermediate padded to 640 | default recipe uses Triton W4A4, padded to 768 | require `--moe-backend aiter_flydsl_mxfp4_bf16`; verify the pad |
-| KV rows | bf16 512-wide rows | 584-byte `fp8_ds_mla` records only; bf16 is not reachable on ROCm | add a bf16 KV mode on gfx1250 (the bf16 insert op and the bf16 attention branch exist); fall back to teaching the kernel the 584-byte record only if that fails |
+| KV rows | bf16 512-wide rows | 584-byte `fp8_ds_mla` records (448 e4m3 + 64 bf16 RoPE dims + 7 UE8M0 scales), the format the MI355X TP lanes serve | keep `fp8_ds_mla`, no bf16 mode. Port the record reader and writer from vLLM's gfx950 mono (`mono/attention/back.py` `stage_split`: a key's record dequantized once into the QK operands, PV from the raw row; `mono/attention/front.py` `stage_qkv`: the window record write) onto the gfx1250 kernel's wave32 WMMA stages `stage_D` and `stage_kv`. The compressed-row and draft-context writers get the same record encoder. FP4 KV follows as a second format (ATOM #4542 has the gfx1250 FP4 main-row and MXFP8 window stages) once vLLM has an FP4 record on ROCm. |
 | Window keys | per-request ring of 133 rows in a STATE slot | per-layer paged SWA cache, 32-token blocks, own block table | replace ring arithmetic with a per-row slot table (as `ksel` already is for selected keys); `VLLM_KV_CACHE_LAYOUT=LBNHC` so a layer's cache is contiguous |
 | Compressed rows | one arena, 4 owners per page | one cache per kv-source layer (2, 8, 14, 20) | per-owner base and rows-per-page; values are already runtime table entries |
 | Index rows | 8-row 1056-byte tiles, f32 power-of-two scales | 16x16 tiles, f32 scales after the block | change the tile addressing in the writer and scorer |
@@ -61,7 +61,7 @@ launch" in a CUDA graph, and reads back `outtok[bs,6]`, `verdict[3,bs]` and `mid
 
 ## Order of work
 
-1. Confirm the FlyDSL MoE backend serves DSv4.1 here (queued), then a bf16 KV mode for gfx1250.
+1. Confirm the FlyDSL MoE backend serves DSv4.1 here (needs GPUs; deferred).
 2. Vendor the kernels under `vllm/models/deepseek_v41/amd/mono/gfx1250/` with provenance; build all
    widths and pass admission on this host (compile and occupancy only).
 3. Binding layer: weight tables, step tables, peer buffers, with the addressing changes above.
@@ -70,3 +70,19 @@ launch" in a CUDA graph, and reads back `outtok[bs,6]`, `verdict[3,bs]` and `mid
 6. Validate: GSM8K with real block rejection, then AgentX TP4 C1 against the baseline.
 
 TP8 spans two trays and needs ATOM's cross-tray fabric work (#4542, still a draft); it follows TP4.
+
+## What comes from where
+
+- From ATOM gfx1250: the single-launch structure, wave32 WMMA GEMV/attention/MoE stages, in-kernel
+  indexer, compressor, Engram projection, head, sampling, verification, draft stages and Markov,
+  the cross-rank exchange, admission and fail-closed checks.
+- From vLLM's MI355X mono: the cache formats and their bit-exact encoders/decoders (`fp8_ds_mla`
+  records, vLLM's MXFP8 activation quantization), the runner seam (`MonoLmHead`, sampler and
+  rejection sampler replacements, draft counts), gating in `MonoDecode.create`, and the stage tests.
+  vLLM's gfx950 mono leaves the indexer and compressor to vLLM's own kernels between launches; the
+  single launch cannot, so those two writers are new work in vLLM's formats.
+
+## Baseline (stock path, this host)
+
+AgentX TP4 C1, 3600 s, synthetic acceptance 3.51: interactivity p50 228.0 tok/s/user, ITL p50
+4.39 ms, TTFT p50 0.15 s, 4,026 total tokens/s per GPU, 0 failed of 240 requests.
