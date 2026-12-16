@@ -1,6 +1,8 @@
 # gfx1250 (MI455X) mono decode for DeepSeek-V4.1-Flash in vLLM: port design
 
-Status: design and feasibility probes. No kernel code is ported yet.
+Status: kernels vendored and building; refusals, admission and the timeout guard ported with
+host-only tests (`./run_tests.sh`, 102 passing). The step is not wired into the runner and has not
+been launched on a GPU.
 
 Goal: `--monokernel` at TP4, concurrency 1, on 4x MI455X in vLLM, by porting ATOM's gfx1250
 single-launch step (ATOM `cb55b491b`, `atom/models/deepseek_v41/mono/gfx1250/`) and applying the
@@ -86,3 +88,45 @@ TP8 spans two trays and needs ATOM's cross-tray fabric work (#4542, still a draf
 
 AgentX TP4 C1, 3600 s, synthetic acceptance 3.51: interactivity p50 228.0 tok/s/user, ITL p50
 4.39 ms, TTFT p50 0.15 s, 4,026 total tokens/s per GPU, 0 failed of 240 requests.
+
+## Patches so far (`patches/`, against the image's vLLM)
+
+| Patch | Content | Verified (no GPU) |
+|---|---|---|
+| 0001 | ATOM's gfx1250 step kernels, vendored unchanged under `amd/mono/gfx1250/kernels/` | all 8 widths x 2 launches compile under FlyDSL 0.5.5 |
+| 0002 | `config.py` (deployment, device, admission refusals), `device_query.py`, `code_objects.py`, `poll_watch.py` | every refusal one at a time; the checkpoint's config accepted; code objects are gfx1250, wave32 |
+
+Finding from the build test: the target launch spills VGPRs to scratch under this toolchain (8
+bytes a lane at 6 and 12 rows, up to 92 at 48 rows); the draft launch spills none. vLLM's gfx950
+mono refuses any build with scratch. To settle on the GPU: whether the spill costs time at 6 rows.
+
+## Switches and environment
+
+| ATOM | vLLM port | Notes |
+|---|---|---|
+| `ATOM_MONO_ENABLE` (default on) | `--monokernel` (off by default; an opt-in that cannot run is an error) | same switch as MI355X |
+| `ATOM_MONO_CHECK=1` | `VLLM_DSV41_MONO_CHECK=1` (to add with the runner) | stock path serves, the step runs beside it and is compared |
+| `ATOM_MONO_TIMELINE=<prefix>` | `VLLM_DSV41_MONO_TIMELINE=<prefix>` (to add with the runner) | per-stage stamps of a served step |
+| `SLOAD_INV` | `SLOAD_INV` (kernel build switch, kept) | scalar-load invalidate behaviour |
+| `HSA_CU_MASK` | refused when set | clusters of 16 do not dispatch on a masked device |
+| `FLYDSL_GPU_ARCH` / `ARCH` | must be unset or `gfx1250` | compile target; tests set `FLYDSL_GPU_ARCH=gfx1250` |
+| `FLYDSL_RUNTIME_CACHE_DIR` | kept | disk cache of the 16 builds a rank |
+| `kv_cache_dtype bf16`, `index_cache_dtype fp8` | `--kv-cache-dtype fp8` (`fp8_ds_mla`), default FP8 indexer | KV format follows vLLM's MI355X lane |
+| aiter FlyDSL fused MoE | `--moe-backend aiter_flydsl_mxfp4_bf16` | required; the Triton W4A4 backend is refused |
+
+Serving environment carried over from the MI355X AgentX recipe: `VLLM_ROCM_USE_AITER=1`,
+`VLLM_ROCM_USE_AITER_MOE=1`, `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`,
+`AITER_TRITON_LOG_LEVEL=ERROR`, `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True` (no effect on gfx1250),
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1`, `OMP_NUM_THREADS=1`, `VLLM_USE_RUST_FRONTEND=1`, plus the gfx1250
+image's `VLLM_ROCM_USE_AITER_LINEAR=0`. Not carried over: `--attention-config` MXFP4 indexer and
+`--block-size 128` (both refused on gfx1250).
+
+## Known gaps before the step can serve AgentX throughput runs
+
+- Synthetic acceptance (`rejection_sample_method: synthetic`, length 3.51) is what InferenceX uses
+  for throughput. ATOM's in-kernel verify implements block verification only, so synthetic
+  acceptance has to be added to the verify stage (vLLM's MI355X `MonoRejectionSampler` serves it).
+  Until then `config.py` refuses it.
+- The checkpoint enables the candidate indexer (layer 20 selects blocks for layers 24-36), which
+  ATOM's kernel implements and vLLM's ROCm path does not. One of the two has to change so the step
+  and the stock path select the same keys.
