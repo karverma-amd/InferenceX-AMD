@@ -119,6 +119,9 @@ for redoing those changes on the new kernels.
 | 0006 | Synthetic acceptance: vLLM's rates mapped to the verify stage's forced acceptance (an acceptance length is exactly the shape it takes) | mapping tested; other curves refused |
 | 0007 | `kv_rec="fp4"`: the kernel reads and writes vLLM's `nvfp4_ds_mla` family (528-byte V4.1 window records, 288-byte NVFP4 compressed records) | compiles; a different build from the fp8 one |
 | 0008 | vLLM's regular gfx1250 path serves `nvfp4_ds_mla`: gating, a portable E2M1 packer for the NVFP4 writer, decode over a BF16 gather of the records (`amd/ops/v41_records.py`); prefill already gathers both records | host arithmetic and the workspace layout tested; the Triton kernels are untested until a GPU run |
+| 0009 | `weights.py`: the kernel's weights by table name from vLLM's modules (FP8 linears and FlyDSL MXFP4 experts in place; fp32 norms, mHC halves, folded router gate, shared-expert plane, MXFP8 head tiles and the TP-gathered embedding, Markov head and Engram projection as copies); `buffers.py`: every table name's owner and the scratch sizes | layouts tested on CPU (head tiles decode to the weights, the plane holds every byte once); other layouts refused; the catalog covers every kernel table name |
+| 0010 | `tables.py`: `StepTables` binds FPTRS / ATAB / LKEYS / TPTRS / CTPTRS to vLLM's sliding-window, compressed, index and compressor-state caches and RoPE tables; layer flags from the checkpoint topology; block tables bound per step, refilled only on a change | rows checked against stand-in modules for both formats; wrong record size, unaligned base or stride, non-power-of-two block refused |
+| 0011 | `inputs.py`: `fill_step` (windows, visible rows, compress and write plans, draft RoPE rows; fixed-shape device operations a CUDA graph captures), `SamplingRows` (temperature, top-p, seeds, kernel draft distribution, forced acceptance), `step_refusal` (1M-token index bound, block-table reach) | plans equal the compressor arithmetic at even, odd and zero positions; a seeded request repeats its noise |
 
 What "verified" means here: the kernels compile and the host arithmetic matches vLLM's formulas.
 No device stage has run.
@@ -163,10 +166,8 @@ tiling or two-launches-a-layer structure is carried over. From MI355X come only 
 
 | Patch | Content | Notes |
 |---|---|---|
-| 0009 | Engram: vLLM's GPU-resident FP8 table instead of ATOM's host shards | either re-address the in-kernel lookup, or feed vLLM's gathered rows as `main` did |
-| 0010 | Host binding: weight tables against vLLM's module tree (derived-weight registry), step tables, prep launch | the kernel's table names are the contract; refuse cache bases or strides that are not 16-byte aligned, non-power-of-two records a block |
-| 0011 | Fine-grained HIP-IPC peer buffers, runner (build, admission, graph of prep + target launch, draft launch, STOP word) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained |
-| 0012 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
+| 0012 | Runner: fine-grained HIP-IPC peer buffers, the two builds with `kv_rec`, admission, TP agreement, graph of `fill_step` + target launch, draft launch, STOP word, Engram rows (`engram.embed` output copied to `engemb`: the per-layer mode, as vLLM gathers them) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained. The index cache must share the compressed cache's block table (checked at bind) |
+| 0013 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
 | later | TP8 | needs the second tray |
 
 Facts settled while reading vLLM for the binding:
