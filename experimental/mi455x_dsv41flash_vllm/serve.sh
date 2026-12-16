@@ -7,7 +7,8 @@
 # thinking_on, 5 drafts: 3.51). Set SYNTHETIC=0 for real block rejection (accuracy runs).
 #
 # Every patches/*.patch (paths relative to the vLLM repo root, as `git format-patch` writes them)
-# is applied in name order to the image's installed vLLM before serving. MONO=1 adds --monokernel,
+# is applied in name order to the image's installed vLLM before serving (its vllm/ files only;
+# the tests in a patch stay out of site-packages). MONO=1 adds --monokernel,
 # which needs the gfx1250 mono decode patches.
 #
 #   ./serve.sh                  # TP4 C1 stock-path baseline
@@ -24,8 +25,9 @@ SYNTHETIC=${SYNTHETIC:-1}
 NAME=${NAME:-dsv41f_mi455x_vllm_agentx_tp${TP}_c1}
 OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
 MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
-BLOCK_SIZE=${BLOCK_SIZE:-128}
-# The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' is refused on gfx1250.
+# The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' with block size 128 is
+# refused on gfx1250; the fp8 indexer needs 64-token blocks.
+BLOCK_SIZE=${BLOCK_SIZE:-64}
 ATTN_CONFIG=${ATTN_CONFIG:-}
 
 if [ "$SYNTHETIC" = 1 ]; then
@@ -52,7 +54,7 @@ docker run -d --name "$NAME" \
     set -eo pipefail
     SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
     for p in \$(ls /patches/*.patch 2>/dev/null | sort); do
-      echo \"applying \$p\"; patch -d \"\$SITE\" -p1 --forward --batch < \"\$p\"
+      echo \"applying \$p\"; (cd \"\$SITE\" && git apply --include='vllm/*' -p1 \"\$p\")
     done 2>&1 | tee /out/patches.log
     vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
       --host 0.0.0.0 --port $PORT --tensor-parallel-size $TP \
