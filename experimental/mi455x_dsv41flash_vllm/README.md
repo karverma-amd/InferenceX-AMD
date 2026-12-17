@@ -127,6 +127,10 @@ B09-2 with `no_system_mem_limit=Y`, `numa_balancing=0` and the performance gover
 and out. The kernel's own figures: a step every 2.5-2.7 ms (target launch 2.2-2.4 ms), 3.5 tokens a
 step, 1,300-1,400 tok/s.
 
+Accuracy, the same host and serving with real block verification (`MONO=1 SYNTHETIC=0`): full GSM8K
+test split, 1,319 questions, greedy, one request at a time (`gsm8k.py --n 1319`): 1,264 correct,
+**95.8%**, 0 step failures; mean acceptance 3.8 tokens a step at 2.45 ms a step.
+
 The same run on E13-03 stepped at 6.2-6.3 ms (561 tok/s p50 interactivity over the 29 minutes it
 ran before that host went down); ATOM's own image measured 9.1 ms a step there, so that host is slow
 for both. Stock vLLM decode (no `--monokernel`) measured 156 tok/s.
