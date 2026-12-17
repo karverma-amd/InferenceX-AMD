@@ -1,4 +1,4 @@
-From 10df1552a2b2e023ad59aa7f7abc0e5637a96cf4 Mon Sep 17 00:00:00 2001
+From ccf1e5af93e9d7deca5bf57b7314ed28c8b557b6 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 08:15:18 +0000
 Subject: [PATCH 5/6] [ROCm][DeepSeek-V4.1] gfx1250 step: host-only tests
@@ -11,11 +11,11 @@ the step inputs' definition, the runner's host decisions and the seam.
  .../amd/test_gfx1250_step_config.py           | 242 ++++++++++++++++
  .../amd/test_gfx1250_step_inputs.py           | 178 ++++++++++++
  .../amd/test_gfx1250_step_records.py          | 240 ++++++++++++++++
- .../amd/test_gfx1250_step_runner.py           |  89 ++++++
+ .../amd/test_gfx1250_step_runner.py           | 125 +++++++++
  .../amd/test_gfx1250_step_seam.py             | 263 ++++++++++++++++++
  .../amd/test_gfx1250_step_tables.py           | 256 +++++++++++++++++
  .../amd/test_gfx1250_step_weights.py          | 139 +++++++++
- 8 files changed, 1523 insertions(+)
+ 8 files changed, 1559 insertions(+)
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
@@ -827,10 +827,10 @@ index 0000000..709b2e9
 +                assert offset == (slot % records) * row_bytes
 diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
 new file mode 100644
-index 0000000..e588308
+index 0000000..38e490c
 --- /dev/null
 +++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,125 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The gfx1250 step runner's host decisions (`runner`): code generation, the
@@ -920,6 +920,42 @@ index 0000000..e588308
 +    line = stats.add(5008 * tick, 5.7, 5)
 +    assert line == "4 steps: period 8.000 ms, target launch 5.600 ms, 4.00 tokens a step, 500 tokens/s"
 +    assert stats.steps == 0 and stats.add(5016 * tick, 5.5, 1) is None and stats.periods == [8.0]
++
++
++def test_the_numa_opt_out_only_replaces_the_default_policy(tmp_path, monkeypatch):
++    from vllm.models.deepseek_v41.amd.mono.gfx1250 import numa_opt_out as N
++
++    switch = tmp_path / "numa_balancing"
++    monkeypatch.setattr(N, "NUMA_BALANCING", str(switch))
++    calls = []
++
++    def syscall(policy):
++        def call(number, *args):
++            calls.append(number)
++            if number == N.SYSCALLS["x86_64"][1]:
++                args[0]._obj.value = policy  # get_mempolicy: the task's policy
++            return 0
++        return call
++
++    switch.write_text("0\n")  # balancing off: nothing to do
++    assert not N.opt_out_of_numa_balancing(syscall(N.MPOL_DEFAULT), "x86_64") and calls == []
++    switch.write_text("1\n")
++    assert N.opt_out_of_numa_balancing(syscall(N.MPOL_DEFAULT), "x86_64")
++    assert calls == [N.SYSCALLS["x86_64"][1], N.SYSCALLS["x86_64"][0]]
++    calls.clear()
++    assert not N.opt_out_of_numa_balancing(syscall(2), "x86_64")  # an operator's policy (MPOL_BIND) is kept
++    assert calls == [N.SYSCALLS["x86_64"][1]]
++    assert not N.opt_out_of_numa_balancing(syscall(N.MPOL_DEFAULT), "riscv64")
++    assert not N.balancing_on(str(tmp_path / "missing"))
++
++
++def test_a_refused_numa_opt_out_only_warns(tmp_path, monkeypatch):
++    from vllm.models.deepseek_v41.amd.mono.gfx1250 import numa_opt_out as N
++
++    switch = tmp_path / "numa_balancing"
++    switch.write_text("1\n")
++    monkeypatch.setattr(N, "NUMA_BALANCING", str(switch))
++    assert not N.opt_out_of_numa_balancing(lambda number, *args: -1, "x86_64")  # EPERM without CAP_SYS_NICE
 diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
 new file mode 100644
 index 0000000..ad86236

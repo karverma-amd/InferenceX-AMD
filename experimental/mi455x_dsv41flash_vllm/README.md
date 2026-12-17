@@ -24,7 +24,9 @@ cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor    # performance
 ```
 
 `numa_balancing` matters to the kernel: with it on, the driver evicts a rank's GPU queues for a few
-milliseconds several times a second and the whole step waits.
+milliseconds several times a second and the whole step waits. Where it is on, the worker also takes
+itself out of the scan (memory policy `MPOL_LOCAL`; needs `--cap-add SYS_NICE`, which `serve.sh`
+passes) and says so in the log; that path has not been measured here.
 
 ## Apply the patches
 

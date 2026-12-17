@@ -1,4 +1,4 @@
-From f0e07b31aa6a82acef22ec59e1d9356e44e2ea1d Mon Sep 17 00:00:00 2001
+From 4c269f952598875da4853c91bdd39596a0f104a7 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 08:15:18 +0000
 Subject: [PATCH 6/6] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache on

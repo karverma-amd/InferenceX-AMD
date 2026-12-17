@@ -1,4 +1,4 @@
-From cb1913cf6aa3e3a90894af6abd375233328444b7 Mon Sep 17 00:00:00 2001
+From 20d0063b7e7520e42319498b1d90d53a4da53033 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 08:15:18 +0000
 Subject: [PATCH 4/6] [ROCm][DeepSeek-V4.1] --monokernel on gfx1250: the step
