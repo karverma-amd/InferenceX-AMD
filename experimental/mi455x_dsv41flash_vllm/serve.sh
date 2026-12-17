@@ -11,8 +11,11 @@
 # the tests in a patch stay out of site-packages). MONO=1 adds --monokernel,
 # which needs the gfx1250 mono decode patches.
 #
-#   ./serve.sh                  # TP4 C1 stock-path baseline
-#   MONO=1 ./serve.sh           # TP4 C1 with mono decode
+#   ./serve.sh                        # TP4 C1 stock-path baseline
+#   MONO=1 ./serve.sh                 # TP4 C1 with mono decode, FP4 KV cache (nvfp4_ds_mla)
+#   MONO=1 KV_DTYPE=fp8 ./serve.sh    # ... with the FP8 KV cache (fp8_ds_mla)
+#   MONO=1 CHECK=1 SYNTHETIC=0 ./serve.sh   # regular forward before each served step, distance logged
+#   MONO=1 TIMELINE=/out/step ./serve.sh    # each served step's target-launch GPU time, a file a rank
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
@@ -24,7 +27,16 @@ MONO=${MONO:-0}
 SYNTHETIC=${SYNTHETIC:-1}
 NAME=${NAME:-dsv41f_mi455x_vllm_agentx_tp${TP}_c1}
 OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
-MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
+# The step kernel reads the FlyDSL MXFP4 experts in place; the stock path keeps the image's backend.
+if [ "$MONO" = 1 ]; then
+  MOE_BACKEND=${MOE_BACKEND:-aiter_flydsl_mxfp4_bf16}
+  KV_DTYPE=${KV_DTYPE:-nvfp4_ds_mla}
+else
+  MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
+  KV_DTYPE=${KV_DTYPE:-}
+fi
+CHECK=${CHECK:-0}
+TIMELINE=${TIMELINE:-}
 # The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' with block size 128 is
 # refused on gfx1250; the fp8 indexer needs 64-token blocks.
 BLOCK_SIZE=${BLOCK_SIZE:-64}
@@ -37,6 +49,7 @@ else
 fi
 EXTRA=""
 [ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
+[ -n "$KV_DTYPE" ] && EXTRA+=" --kv-cache-dtype $KV_DTYPE"
 [ "$MONO" = 1 ] && EXTRA+=" --monokernel"
 
 mkdir -p "$OUT"
@@ -50,6 +63,7 @@ docker run -d --name "$NAME" \
   -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE -e AITER_TRITON_LOG_LEVEL=ERROR \
   -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
   -e VLLM_USE_RUST_FRONTEND=1 -e OMP_NUM_THREADS=1 -e PYTHONUNBUFFERED=1 -e VLLM_PORT=20000 \
+  -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
   --entrypoint bash "$IMAGE" -lc "
     set -eo pipefail
     SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')

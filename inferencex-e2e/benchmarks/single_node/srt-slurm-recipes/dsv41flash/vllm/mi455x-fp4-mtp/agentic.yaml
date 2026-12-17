@@ -25,8 +25,9 @@ base:
   #   (/app/vllm_benchserve.sh); the MI355X "aiter" name selects the CK a8w4 kernel built for gfx950.
   # - default fp8 indexer cache and block size 64: indexer_kv_dtype mxfp4 is refused at startup
   #   ("indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)").
-  # - monokernel unset: mono decode refuses CDNA5. These points are the stock-path baseline
-  #   that the gfx1250 mono decode work is measured against.
+  # - monokernel unset in the base: override_tp4_c1 is the stock-path baseline that the gfx1250
+  #   mono decode (override_tp4_c1_mono, with the patches of
+  #   experimental/mi455x_dsv41flash_vllm/patches) is measured against.
   roles:
     agg:
       nodes: 1
@@ -80,6 +81,26 @@ override_tp4_c1:
         max-cudagraph-capture-size: 8
         max-num-batched-tokens: 32768
         max-num-seqs: 1
+  benchmark:
+    env:
+      CONC: '1'
+
+# The same point with the gfx1250 step kernel serving decode (--monokernel on CDNA5): one
+# request and its five drafts a step, two launches. It reads the routed experts of the FlyDSL
+# MXFP4 backend in place and vLLM's nvfp4_ds_mla caches (kv-cache-dtype fp8 selects the
+# fp8_ds_mla build instead). Needs the patched vLLM; an unpatched image refuses --monokernel.
+override_tp4_c1_mono:
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        engram-config: '{"cpu_offload":false}'
+        max-cudagraph-capture-size: 8
+        max-num-batched-tokens: 32768
+        max-num-seqs: 1
+        monokernel: true
+        moe-backend: aiter_flydsl_mxfp4_bf16
+        kv-cache-dtype: nvfp4_ds_mla
   benchmark:
     env:
       CONC: '1'
