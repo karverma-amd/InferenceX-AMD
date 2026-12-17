@@ -1,0 +1,288 @@
+From 8c7b97d256c4c991fcdd40c13422fb9566b172d1 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 03:25:58 +0000
+Subject: [PATCH 29/29] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
+ on the TP4 kernel
+
+build(trace=True) stamps every CTA's arrival at 13 stages of each layer;
+check mode launches each cut four times (the first runs cold code) and
+saves the last launch's stamps a rank. No code in a served build.
+---
+ .../deepseek_v41/amd/mono/gfx1250/buffers.py  |  2 +
+ .../amd/mono/gfx1250/kernels/step.py          | 31 ++++++++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 37 ++++++++++++-------
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 15 +++++++-
+ 4 files changed, 67 insertions(+), 18 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+index 303d797..b1b94c7 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+@@ -105,6 +105,7 @@ FPTRS_ROLE = {
+     "engs": SCRATCH,
+     "engkv": SCRATCH,
+     "engpart": SCRATCH,
++    "ktrace": SCRATCH,  # a check build's stage stamps (step.build trace): written by no served build
+ }
+ 
+ # fp table, after FPTRS (ATAB): the attention's
+@@ -298,6 +299,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
+         "engs": T * 192,
+         "engkv": T * 25600 * 2,
+         "engpart": 768 * 16 * 4,
++        "ktrace": 256 * M.KT_LAYERS * M.KT * 4,
+         # step tail
+         "xh": T * HF.HID * 2,
+         "logits": T * HF.VR * 4,
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 67d5a3a..541c5bb 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -56,7 +56,7 @@ TENTRY_ROW = LY.TARGET_ENTRY_ROW       # the layer-table row of the target entry
+ 
+ FRONT_LDS_OFF = LY.FRONT_LDS                # keep the TP payload ([TR][20] f32 at LDS 0) intact
+ assert MS.MP.FRONT_IDLE == CTAS - FS.FRONT_CTAS   # the early shared UG's CTAs (moe_plan.she_ctas)
+-FPTRS = ['R', 'y', 'pre', 'post', 'comb', 'fnh', 'fnl', 'hsc', 'hbs', 'nw', 'gate', 'gbias', 'Rout', 'xn', 'fx8', 'fxs', 'part', 'plog', 'cand', 'cands', 'npre', 'npost', 'ncomb', 'ids', 'wts', 'mout', 'mid8', 'midc', 'afnh', 'afnl', 'ahsc', 'ahbs', 'anw', 'aRout', 'axn', 'anpre', 'anpost', 'ancomb', 'tp2out', 'cyc', 'y1', 'y2', 'shplane', 'kmeta', 'knsel', 'ksel', 'rpos', 'iq', 'iwp', 'iq_out', 'iqs_out', 'iw_out', 'xh', 'cpart', 'ilvl', 'aux8', 'auxs', 'tpep', 'kmeta_d', 'rpos_d', 'dR', 'dy', 'dpre', 'dpost', 'dcomb', 'emb', 'noise', 'x8', 'xs', 'ctxtab', 'tids', 'eng8', 'engs', 'engkv', 'engpart']   # the step's pointers, in a device table (kernel arg `fp`):
++FPTRS = ['R', 'y', 'pre', 'post', 'comb', 'fnh', 'fnl', 'hsc', 'hbs', 'nw', 'gate', 'gbias', 'Rout', 'xn', 'fx8', 'fxs', 'part', 'plog', 'cand', 'cands', 'npre', 'npost', 'ncomb', 'ids', 'wts', 'mout', 'mid8', 'midc', 'afnh', 'afnl', 'ahsc', 'ahbs', 'anw', 'aRout', 'axn', 'anpre', 'anpost', 'ancomb', 'tp2out', 'cyc', 'y1', 'y2', 'shplane', 'kmeta', 'knsel', 'ksel', 'rpos', 'iq', 'iwp', 'iq_out', 'iqs_out', 'iw_out', 'xh', 'cpart', 'ilvl', 'aux8', 'auxs', 'tpep', 'kmeta_d', 'rpos_d', 'dR', 'dy', 'dpre', 'dpost', 'dcomb', 'emb', 'noise', 'x8', 'xs', 'ctxtab', 'tids', 'eng8', 'engs', 'engkv', 'engpart', 'ktrace']   # the step's pointers, in a device table (kernel arg `fp`):
+ # as ~30 more kernel args they pushed SGPRs into spills and a 64-bit VGPR spill whose ~45 scratch reloads each waited,
+ # by the in-order loadcnt, for every outstanding load of the stage they sat in
+ ATAB = ("x8 xs wqkv wqkv_s qnw kvnw wqb wqb_s sel sink woa woa_s wob wob_s qkv_part qkv ss qr8 qrs kvn q "
+@@ -196,7 +196,13 @@ def iprefetch(kb):
+         llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
+ 
+ 
+-def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", synth=None):
++KT, KT_LAYERS = 16, 48   # (ktrace) stage stamps a layer, layer rows a CTA: the buffer is int32 [CTAS][KT_LAYERS][KT]
++# the stages (thread 0 of a CTA, as it gets there): 0 the layer's start, 1 A (wqkv) and its handoff, 2 the Engram kv,
++# 3 kv / C (and iq / iw / the compressor GEMM), 4 the indexer block (iquant, compressor rows, scorer, selection),
++# 5 D, 6 E (wo_a), 7 F (wo_b) and TP1, 8 the FFN front, 9 the MoE, 10 TP2, 11 the attention front, 12 the layer's end
++
++
++def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", synth=None, trace=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -206,7 +212,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
+     the cache walk does not reach still rebuilds)."""
+     assert part in ("all", "target", "draft")
+-    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("synth", synth))
++    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("synth", synth), ("trace", trace))
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -299,10 +305,17 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                     if t == 0:
+                         hx.gstore(stp + i64(k * 8), hx.clock())
+ 
++                def kt(k):   # (ktrace: a check build) the low 32 bits of the steady counter at stage k of this layer
++                    if fx.const_expr(trace):
++                        if hx.opaque_v(fx.thread_idx.x) == 0:
++                            hx.gstore(fptr(fp, "ktrace") + (i64(b) * (KT_LAYERS * KT) + i64(Ly) * KT + i64(k)) * 4,
++                                      fx.Int32(hx.clock()))
++
+                 if Ly == 0:
+                     stamp(0)
+                 if Ly == 1:
+                     stamp(12)
++                kt(0)
+                 if fx.const_expr((kind & 1) != 0):   # the row before an Engram layer (lflags bit 7): its embeddings -> MXFP8
+                     if (ltab(fp, Ly, "lflags")() & fx.Int64(128)) != fx.Int64(0):
+                         ES.stage_engq(cwith(c, engemb=ltab(fp, Ly, "engemb")(), eng8=fptr(fp, "eng8"), engs=fptr(fp, "engs")))
+@@ -310,10 +323,12 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 pf_rows(c["wqb"] + i64(b) * (16 * QL), QL, 16, QL, t)
+                 pf_rows(c["wqb"] + i64(b + CTAS) * (16 * QL), QL, 16, QL, t)
+                 handoff(lc, t, True)   # LY.ATTN_A (offset 0)
++                kt(1)
+                 if fx.const_expr((kind & 1) != 0):   # the next layer's Engram kv = emb . wkv^T (read by this layer's attention front)
+                     if (ltab(fp, Ly, "lflags")() & fx.Int64(128)) != fx.Int64(0):
+                         ES.stage_engkv(cwith(c, eng8=fptr(fp, "eng8"), engs=fptr(fp, "engs"), engw=ltab(fp, Ly, "engw")(),
+                                              engws=ltab(fp, Ly, "engws")(), engkv=fptr(fp, "engkv")))
++                kt(2)
+                 stage_kv(c)
+                 stage_C(c)
+                 if fx.const_expr((kind & 1) != 0):   # an indexer layer: iq / iw beside kv / C (their inputs: A's q latent and ss, the front's axn)
+@@ -329,6 +344,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                         if hascomp:   # the compressor's wkv_gate GEMM (compressor)
+                             CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
+                 handoff(lc + i64(LY.KV_C), t, True)
++                kt(3)
+                 if fx.const_expr((kind & 1) != 0):   # iquant, then its own handoff (the scorer reads iq_out / iw_out; lc + 4 is free)
+                     if isidx:
+                         IS.stage_iquant(cwith(c, iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), iq_out=fptr(fp, "iq_out"),
+@@ -366,17 +382,21 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                                 pmode = isrx.select(fx.Int32(TK.MODE_RX), isb.select(fx.Int32(TK.MODE_BLK), fx.Int32(TK.MODE_SEL)))
+                                 TK.stage_select_any(cwith(cs_, ts=None), isb.select(pi - nsel, pi), isb.select(nblk, nsel), pmode)
+                                 handoff(lc + i64(LY.SELECT0) + i64(pi) * 4, t, True)
++                kt(4)
+                 stage_D(c)
+                 pf_rows(c["woa"] + i64(b // 4) * (32 * KWOA) + i64((b % 4) * 1024), KWOA, 32, 1024, t)
+                 handoff(lc + i64(LY.ATTN_D), t, True)
++                kt(5)
+                 stage_E(c)
+                 pf_rows(c["wob"] + i64(b // 4) * (80 * NWOA) + i64((b % 4) * 512), NWOA, 80, 512, t)
+                 handoff(lc + i64(LY.ATTN_E), t, True)
++                kt(6)
+                 stage_F_cluster(c)
+                 gpu.barrier()
+                 par = Ly % 2
+                 tp_allreduce(cwith(c, ytgt=fptr(fp, 'y1')), par * 2, 2 * Ly + 1)
+                 gpub(lc + i64(LY.TP1_GROUPS), b, t)
++                kt(7)
+                 # the two fronts with one copy of the code: pass 0 = FFN front, MoE, TP2; pass 1 = attention front
+                 for hf in range(hx.opaque_s(fx.Int32(2))):
+                     if hf == 0:
+@@ -437,6 +457,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                     if hf == 0:
+                         iprefetch(16)   # the routed MoE
+                         handoff(lc + i64(LY.FRONT), t, True)
++                        kt(8)
+                         mfx8, mfxs, mwts, mout, mid8, midc = [fptr(fp, k) for k in ("fx8", "fxs", "wts", "mout", "mid8", "midc")]
+                         tq2 = hx.opaque_v(fx.thread_idx.x)
+                         cm = LazyC({'shplane': (lambda Ly=Ly: ltab(fp, Ly, 'shplane')())},   # (re-read at its uses: not live across the layer)
+@@ -446,11 +467,15 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                         MS.moe(cm, lc + i64(LY.MOE_UG))
+                         gpu.barrier()
+                         handoff(lc + i64(LY.MOE_DONE), t, True)
++                        kt(9)
+                         # TP2 payload = the MoE output rows, result -> y2 (the attention front's y)
+                         MS.moe_combine(dict(t=hx.opaque_v(fx.thread_idx.x), b=b, out=fptr(fp, "mout"), topk=RTOPK), TRx, sm)
+                         tp_allreduce(cwith(c, tpout=fptr(fp, "tp2out"), ytgt=fptr(fp, "y2")), par * 2 + 1, 2 * Ly + 2)
+                         gpub(lc + i64(LY.TP2_GROUPS), b, t)
++                        kt(10)
++                kt(11)
+                 handoff(lc + i64(LY.LAYER_END), t, True)
++                kt(12)
+                 if fx.const_expr((kind & 1) != 0):   # the target body: the draft context taps (read before the next front rewrites aRout)
+                     if (ltab(fp, Ly, "lflags")() & fx.Int64(16)) != fx.Int64(0):
+                         tap0 = NL - 4
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 86c539a..1310c0b 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -60,6 +60,7 @@ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ # stamp slots of a CTA's 32 (kernels/step.py, tail.py): the first layer's start, the last layer's end, the verify's end
+ ST_SLOTS, ST_START, ST_LAYERS, ST_VERIFY = 32, 0, 18, 21
++CHECK_REPEATS = 4  # launches of a check-mode cut
+ 
+ 
+ def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
+@@ -388,37 +389,44 @@ class StepRunner:
+ 
+     def check_step(
+         self, layers: int, input_ids, positions, table_rows, window_tables, compressed_tables,
+-        state_blocks, engram_rows,
++        state_blocks, engram_rows, trace: bool = False,
+     ) -> dict:
+         """Check mode: the target's first `layers` layers as their own launch
+         (a build of `layers` layers, no draft), collapsed and normed as the
+         model's end. Returns `hidden` (those hidden states, `[rows, hidden]`),
+         the residual streams `[rows, 4 x hidden]` after the last of those
+         layers' attention (`after_attention`) and FFN (`after_ffn`), and `ms`,
+-        the layers' GPU time. The cache records of those layers are written as
+-        a step writes them. Collective: every rank calls it with the same
+-        `layers`."""
+-        launch = self._check_builds.get(layers)
++        the layers' GPU time (the fastest of `CHECK_REPEATS` launches: the
++        first runs cold code). With `trace` the build stamps every stage of
++        every layer (`kernels/step.py` `kt`): `trace` is the last launch's
++        stamps `[CTA][layer][stage]`. The cache records of those layers are
++        written as a step writes them. Collective: every rank calls it with
++        the same arguments."""
++        M = self.K["step"]
++        launch = self._check_builds.get((layers, trace))
+         if launch is None:
+-            launch, _ = self.K["step"].build(
++            launch, _ = M.build(
+                 ROWS_PER_REQ, self.rank, NL=layers, ndr=0, trd=D.DSPARK_W, part="target",
+-                sources=self._sources, synth=self.synth,
++                sources=self._sources, synth=self.synth, trace=trace,
+             )
+-            self._check_builds[layers] = launch
++            self._check_builds[(layers, trace)] = launch
+         self.tables.bind_step(window_tables, compressed_tables)
+         table = self.tables.truncated(layers)
+         rows = input_ids.numel()
+         self._copy_engram(engram_rows, rows)
+-        self._fill(input_ids, positions, table_rows, state_blocks)
+         args = self._launch_args(table)
+         with compile_only():
+             launch(*args, stream=torch.cuda.current_stream())
+         torch.distributed.barrier(group=self.cpu_group)  # no rank launches while another compiles
+-        self.scratch["st"].zero_()
+-        launch(*args, stream=torch.cuda.current_stream())
+-        torch.cuda.synchronize()
+-        self._watch.settle(self.scratch["cyc"].view(torch.int32)[:2])
+-        ms, _ = step_ms(self.scratch["st"].view(torch.int64).view(D.CTAS, ST_SLOTS).cpu().numpy())
++        ms = float("inf")
++        for _ in range(CHECK_REPEATS):
++            self._fill(input_ids, positions, table_rows, state_blocks)
++            self.scratch["st"].zero_()
++            self.scratch["ktrace"].zero_()
++            launch(*args, stream=torch.cuda.current_stream())
++            torch.cuda.synchronize()
++            self._watch.settle(self.scratch["cyc"].view(torch.int32)[:2])
++            ms = min(ms, step_ms(self.scratch["st"].view(torch.int64).view(D.CTAS, ST_SLOTS).cpu().numpy())[0])
+ 
+         def rows_of(name: str, width: int) -> torch.Tensor:
+             return self.scratch[name].view(torch.bfloat16).view(-1, width)[:rows].clone()
+@@ -428,6 +436,7 @@ class StepRunner:
+             "after_attention": rows_of("Rout", D.HC * D.HID),
+             "after_ffn": rows_of("aRout", D.HC * D.HID),
+             "ms": ms,
++            "trace": self.scratch["ktrace"].view(torch.int32).view(D.CTAS, M.KT_LAYERS, M.KT).cpu().numpy(),
+         }
+ 
+     def forget_drafts(self, req_ids=None) -> None:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 09f87f4..fc88525 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -28,6 +28,8 @@ Check mode also writes every buffer's address range, a file a rank
+ steps, the model cut after each of those layer counts (collapsed and normed
+ as its end): the first count that differs names the layer to look at.
+ Each cut's launch time is logged: the cuts' differences are the layers' times.
++With `VLLM_DSV41_MONO_CHECK_TRACE=1` the cuts are trace builds: every CTA
++stamps the stages of each layer (`kernels/step.py` `kt`), saved a rank.
+ """
+ 
+ import os
+@@ -46,6 +48,7 @@ logger = init_logger(__name__)
+ CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
+ CHECK_LAYERS_ENV = "VLLM_DSV41_MONO_CHECK_LAYERS"
+ CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
++CHECK_TRACE_ENV = "VLLM_DSV41_MONO_CHECK_TRACE"  # 1: the cuts are trace builds, their stage stamps saved a rank
+ 
+ _draft: Any = None  # the DSpark model of this worker (a weak reference)
+ _seam: "StepSeam | None" = None
+@@ -149,6 +152,7 @@ class StepSeam:
+         self.masked = bool(vllm_config.model_config.masked_token_ids)
+         self.check = os.environ.get(CHECK_ENV, "0") == "1"
+         self.check_layers = [int(n) for n in os.environ.get(CHECK_LAYERS_ENV, "").split(",") if n]
++        self.check_trace = os.environ.get(CHECK_TRACE_ENV, "0") == "1"
+         self.req_ok = torch.zeros(sampler.sampling_states.max_num_reqs, dtype=torch.bool).numpy()
+         self.runner: Any = None
+         self.off: str | None = None  # why the kernel serves nothing more
+@@ -324,8 +328,17 @@ class StepSeam:
+                 torch.cuda.synchronize()  # a fault past here is the kernel's
+                 logger.info("gfx1250 step check %d: launching %d layers", self.steps, n)
+                 got = self.runner.check_step(
+-                    n, input_ids, positions, table_rows, windows, compressed, states, engram
++                    n, input_ids, positions, table_rows, windows, compressed, states, engram,
++                    trace=self.check_trace,
+                 )
++                if self.check_trace:
++                    import numpy as np
++
++                    prefix = os.environ.get(CHECK_MAP_ENV, "/tmp/gfx1250_step")
++                    np.savez(
++                        f"{prefix}.rank{self.runner.rank}.step{self.steps}.cut{n}.trace.npz",
++                        trace=got["trace"],
++                    )
+                 for what in ("after_attention", "after_ffn", "hidden"):
+                     self._compare(ref[what], got[what], f"{n} layers, {what}")
+                 logger.info(
+-- 
+2.43.0
+

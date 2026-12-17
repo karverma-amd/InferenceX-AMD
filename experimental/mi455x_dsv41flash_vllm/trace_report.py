@@ -4,23 +4,23 @@
     python3 trace_report.py runs/<run>/step.rank0.step1.cut40.trace.npz [first_layer last_layer]
 
 The file holds `trace` int32 [CTA][layer][stage] (the low 32 bits of the 100 MHz steady counter
-when thread 0 of the CTA reached the stage; 0: not reached) and `starts` [CTA]. Stages
-(kernels/step.py `kt`): 0 A (wqkv), 1 kv / C, 2 indexer block, 3 D (attention), 4 wo_a / wo_b /
-TP1, 5 FFN post, 6 MoE block, 7 end of part 0, 8 routed down, 9 its push, 10 next attention post,
-11 layer end. Times are microseconds after the layer's first stamp.
+when thread 0 of the CTA reached the stage; 0: not reached) . Stages (kernels/step.py
+`kt`, the TP4 kernel): 0 layer start, 1 A (wqkv), 2 Engram kv, 3 kv / C, 4 indexer block, 5 D
+(attention), 6 E (wo_a), 7 F (wo_b) + TP1, 8 FFN front, 9 MoE, 10 TP2, 11 attention front, 12
+layer end. Times are microseconds after the layer's first stamp.
 """
 import sys
 
 import numpy as np
 
-STAGES = ["A wqkv", "kv / C", "indexer", "D attention", "wo_a wo_b TP1", "FFN post", "MoE block",
-          "part 0 end", "routed down", "push", "next attn post", "layer end"]
+STAGES = ["layer start", "A wqkv", "Engram kv", "kv / C (+iq iw cgemm)", "indexer block", "D attention",
+          "E wo_a", "F wo_b + TP1", "FFN front", "MoE", "TP2", "attention front", "layer end"]
 
 
 def main():
     z = np.load(sys.argv[1])
     t = z["trace"].astype(np.int64) & 0xFFFFFFFF
-    layers = [ly for ly in range(t.shape[1]) if (t[:, ly, :12] != 0).any()]
+    layers = [ly for ly in range(t.shape[1]) if (t[:, ly, :13] != 0).any()]
     lo = int(sys.argv[2]) if len(sys.argv) > 2 else layers[0]
     hi = int(sys.argv[3]) if len(sys.argv) > 3 else layers[-1]
     begin = {}
