@@ -1,0 +1,79 @@
+From 864221be085e720e9f2e019d4b6520ec7a923119 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 04:28:12 +0000
+Subject: [PATCH 34/34] [ROCm][DeepSeek-V4.1] gfx1250 step: the state block is
+ the ring table's first
+
+A request's compressor ring is one block, the first of its cache group's
+table: vLLM's CompressorMetadataBuilder derives a row's slot from it
+(block * RING + position % RING). The runner's slot mapping for that
+group is a paged cache's (table[position // block]) and names another
+block once the request passes the first ring's worth of positions: check
+mode caught layers 2, 8 and 14 reading the wrong ring.
+---
+ .../deepseek_v41/amd/test_gfx1250_step_seam.py  |  5 +++--
+ .../deepseek_v41/amd/mono/gfx1250/seam.py       | 17 ++++++++---------
+ 2 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+index 8cb4c2d..b868c4f 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -188,7 +188,8 @@ def step_model(s):
+               [Group(2, ["L0.attn", "L0.index"])], [Group(3, ["L0.state"])]]
+     tables = tuple(torch.arange(1, 9, dtype=torch.int32).view(1, 8) + 10 * g for g in range(4))
+     slots = torch.zeros(4, 6, dtype=torch.int64)
+-    slots[3] = 5 * 8 + torch.arange(6) % 8  # the ring block 5
++    # the runner's slots are a paged cache's (table[position // 8]): not the ring's, whose block is table[0]
++    slots[3] = 33 * 8 + torch.arange(6) % 8
+     ib = NS(num_reqs=1, num_tokens=6, seq_lens_cpu_upper_bound=np.array([100]),
+             query_start_loc=torch.tensor([0, 6, 0]))
+     return ib, tables, slots, groups
+@@ -204,7 +205,7 @@ def test_a_taken_batch_reads_the_runner_tables_not_the_builders():
+     windows, compressed, states, table_rows = s.inputs
+     assert [w.shape[1] for w in windows] == [16, 16, 16]  # the 32-token kernel blocks of 64-token blocks
+     assert windows[0] is windows[2] and groups[0][0].mapped == 1  # a group's table is mapped once a step
+-    assert compressed[0] is tables[2] and states[0].tolist() == [5]
++    assert compressed[0] is tables[2] and states[0].tolist() == [31]
+     assert table_rows.tolist() == [0] * 6 and s.input_batch is ib
+ 
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 40ff10e..4a9c931 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -323,14 +323,12 @@ class StepSeam:
+                 return f"layer {i}: the compressed and index caches are not one cache group"
+             compressed[i] = main
+             if i in self._state_blocks:
+-                group = groups.get(attn.compressor.state_cache.prefix)
+-                if group is None:
++                ring = table(attn.compressor.state_cache.prefix)
++                if ring is None:
+                     return f"layer {i}: the compressor state cache has no attention group"
+-                # a request's ring is one block: its first row's slot (block * RING + position % RING) names it
+-                states[i] = torch.div(
+-                    slot_mappings[group.kv_cache_group_id, :1], self.C.D.RING,
+-                    rounding_mode="floor", out=self._state_blocks[i],
+-                )
++                # a request's ring is one block, the first of its table (vLLM's CompressorMetadataBuilder: a row's
++                # slot is that block * RING + position % RING; the runner's slot mapping, a paged cache's, is not it)
++                states[i] = self._state_blocks[i].copy_(ring[:1, 0])
+         end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
+         why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
+         if why is not None:
+@@ -354,8 +352,9 @@ class StepSeam:
+                     bad.append(f"table of {prefix}")
+             if i in states:
+                 slots = md[attn.compressor.state_cache.prefix].slot_mapping
+-                if int(slots[0]) // self.C.D.RING != int(states[i][0]):
+-                    bad.append(f"state block of layer {i}")
++                theirs = int(slots[0]) // self.C.D.RING
++                if theirs != int(states[i][0]):
++                    bad.append(f"state block of layer {i} ({int(states[i][0])}, vLLM's {theirs})")
+         rows = md[t.layers[0].attn.swa_cache_layer.prefix].token_to_req_indices
+         if rows is None or bool(rows[: self.rows].any()):
+             bad.append("the rows' request")
+-- 
+2.43.0
+

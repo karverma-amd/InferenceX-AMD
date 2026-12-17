@@ -1,7 +1,7 @@
 From 4ad0ef9860a0b9160cb2673b9d3965a18ab4635d Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 03:13:51 +0000
-Subject: [PATCH 28/33] [ROCm][DeepSeek-V4.1] gfx1250 step: TP4 kernel base
+Subject: [PATCH 28/34] [ROCm][DeepSeek-V4.1] gfx1250 step: TP4 kernel base
 
 The step kernels are now ATOM's mainline TP4 kernels (cb55b491b) with the
 1M-token index bound, forced acceptance as a build parameter and the

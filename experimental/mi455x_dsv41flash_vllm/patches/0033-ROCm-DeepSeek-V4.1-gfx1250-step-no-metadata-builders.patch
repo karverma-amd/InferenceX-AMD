@@ -1,7 +1,7 @@
 From 30ce2bfab181ad5fd7d4fa9874376523318b7725 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 04:21:58 +0000
-Subject: [PATCH 33/33] [ROCm][DeepSeek-V4.1] gfx1250 step: no metadata
+Subject: [PATCH 33/34] [ROCm][DeepSeek-V4.1] gfx1250 step: no metadata
  builders for a taken batch
 
 A batch the step kernel takes reads its block tables and state blocks
