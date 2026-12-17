@@ -1,7 +1,7 @@
 From 8d45f30e356951576fd38f6ef41a623d57ce696b Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 02:36:26 +0000
-Subject: [PATCH 27/34] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
+Subject: [PATCH 27/35] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
  for check mode
 
 build(trace=True) stamps every CTA's arrival at 12 stages of each layer

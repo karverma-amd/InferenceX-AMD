@@ -1,7 +1,7 @@
 From 20b773355ff22b1049b3eb7e60234843025198e5 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 00:10:48 +0000
-Subject: [PATCH 13/34] [ROCm][DeepSeek-V4.1] --monokernel on gfx1250: the step
+Subject: [PATCH 13/35] [ROCm][DeepSeek-V4.1] --monokernel on gfx1250: the step
  kernel serves C1 decode
 
 With --monokernel on CDNA5, a decode step of one request and its five
