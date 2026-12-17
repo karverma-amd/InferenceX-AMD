@@ -1,7 +1,7 @@
 From bb019fd29421be06b022d7bee8e2c637cf903f90 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:40:21 +0000
-Subject: [PATCH 08/29] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache
+Subject: [PATCH 08/30] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache
  on gfx1250
 
 --kv-cache-dtype nvfp4_ds_mla (V4.1 sliding-window records and NVFP4
