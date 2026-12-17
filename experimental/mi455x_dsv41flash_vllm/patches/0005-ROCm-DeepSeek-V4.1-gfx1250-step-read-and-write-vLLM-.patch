@@ -1,7 +1,7 @@
 From 2b07019510eacbcd0e644ca3f290843f0d5bf5a6 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:22:11 +0000
-Subject: [PATCH 05/32] [ROCm][DeepSeek-V4.1] gfx1250 step: read and write
+Subject: [PATCH 05/33] [ROCm][DeepSeek-V4.1] gfx1250 step: read and write
  vLLM's packed caches
 
 A third KV format of the step build, kv_rec, beside the kernel's BF16 pool

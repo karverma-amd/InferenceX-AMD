@@ -1,7 +1,7 @@
 From 7b093e7ec158b3e9f08e550e612f5a32223d7ad0 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 03:49:32 +0000
-Subject: [PATCH 31/32] [ROCm][DeepSeek-V4.1] gfx1250 step timeline: host times
+Subject: [PATCH 31/33] [ROCm][DeepSeek-V4.1] gfx1250 step timeline: host times
  beside the kernel's stamps
 
 Each served step's GPU idle time before it, and the target and draft
