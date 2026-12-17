@@ -1,20 +1,21 @@
-From 642a070c59a20d469c437958618d06b69fbf45e5 Mon Sep 17 00:00:00 2001
+From 488c0ff97d5e87c3c057b4222a770d2634f8f8d3 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
-Date: Thu, 17 Dec 2026 00:28:21 +0000
-Subject: [PATCH 15/37] [ROCm] FlyDSL MXFP4 MoE on gfx1250 serves SiLU
+Date: Thu, 17 Dec 2026 08:15:18 +0000
+Subject: [PATCH 1/6] [ROCm] FlyDSL MXFP4 MoE on gfx1250 serves SiLU with MXFP8
+ activations
 
-AITER's gfx1250 fused_moe takes SiLU as well as SiTU over the same
-gate/up-interleaved experts. DeepSeek-V4.1's step kernel reads those
-experts in place, so its regular path needs this backend.
+DeepSeek-V4.1's experts use SiLU; the FlyDSL MXFP4 backend refused it and
+quantized activations as MXFP4. On gfx1250 it now serves SiLU with FP8
+activations, which is what the gfx1250 step kernel reads in place.
 ---
- .../experts/aiter_flydsl_mxfp4_moe.py         | 22 +++++++++++++------
- 1 file changed, 15 insertions(+), 7 deletions(-)
+ .../experts/aiter_flydsl_mxfp4_moe.py         | 28 ++++++++++++++-----
+ 1 file changed, 21 insertions(+), 7 deletions(-)
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
-index c59f183..4da71b6 100644
+index c59f183..2ed121f 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
-@@ -1,8 +1,11 @@
+@@ -1,8 +1,14 @@
  # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 -"""MXFP4 SiTU MoE via AITER's FlyDSL grouped GEMM (gfx1250). Routes through
@@ -26,10 +27,13 @@ index c59f183..4da71b6 100644
 +
 +SiLU is DeepSeek-V4.1's: its gfx1250 step kernel (`--monokernel`) reads these
 +experts in place, so the regular path has to serve them in the same layout.
++It runs them with MXFP8 activations, as the step kernel does (AITER's default
++for MXFP4 weights is FP4 activations): prefill and decode then compute the
++same expert outputs, and check mode compares like with like.
  """
  
  import torch
-@@ -90,7 +93,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+@@ -90,7 +96,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
  
      @staticmethod
      def _supports_activation(activation: MoEActivation) -> bool:
@@ -38,7 +42,7 @@ index c59f183..4da71b6 100644
  
      @staticmethod
      def is_supported_config(
-@@ -100,7 +103,11 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+@@ -100,7 +106,11 @@ class AiterFlydslMxfp4Experts(AiterExperts):
              cls, moe_config, weight_key, activation_key, activation_format
          )
          situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
@@ -51,12 +55,16 @@ index c59f183..4da71b6 100644
              return False, (
                  "gfx1250 FlyDSL SiTU MoE only has a8w4 and a4w4 kernels; got "
                  f"VLLM_ROCM_USE_AITER_MOE_SITUV2={situv2}"
-@@ -127,9 +134,10 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+@@ -125,11 +135,14 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+         expert_tokens_meta: mk.ExpertTokensMetadata | None,
+         apply_router_weight_on_input: bool,
      ):
++        from aiter import dtypes as aiter_dtypes
          from aiter.ops.flydsl.moe_common import GateMode
  
 -        activation_method = rocm_aiter_ops.get_aiter_activation_type("situ")
-+        name = "silu" if activation == MoEActivation.SILU else "situ"
++        silu = activation == MoEActivation.SILU
++        name = "silu" if silu else "situ"
 +        activation_method = rocm_aiter_ops.get_aiter_activation_type(name)
          if activation_method is None:
 -            raise ValueError("AITER does not support activation: situ")
@@ -64,6 +72,14 @@ index c59f183..4da71b6 100644
          moe_config = self.moe_config
          quant_config = self.quant_config
          assert moe_config.hidden_dim_unpadded is not None
+@@ -182,6 +195,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+             ),
+             beta=moe_config.activation_situ_beta,
+             linear_beta=moe_config.activation_situ_linear_beta,
++            q_dtype_a=aiter_dtypes.fp8 if silu else None,
+         )
+         # avoid redundant copy when output is a view of the result
+         if (
 -- 
 2.43.0
 

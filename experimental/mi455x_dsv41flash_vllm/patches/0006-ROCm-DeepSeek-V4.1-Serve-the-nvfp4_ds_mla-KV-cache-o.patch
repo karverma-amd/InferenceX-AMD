@@ -1,122 +1,23 @@
-From bb019fd29421be06b022d7bee8e2c637cf903f90 Mon Sep 17 00:00:00 2001
+From f0e07b31aa6a82acef22ec59e1d9356e44e2ea1d Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 23:40:21 +0000
-Subject: [PATCH 08/37] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache
- on gfx1250
+Date: Thu, 17 Dec 2026 08:15:18 +0000
+Subject: [PATCH 6/6] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache on
+ gfx1250
 
---kv-cache-dtype nvfp4_ds_mla (V4.1 sliding-window records and NVFP4
-compressed records) was served on SM100 only. On gfx1250 (MI455X):
-
-- the V4.1 records are selected with that cache dtype, and the ROCm sparse
-  backend accepts it; every other ROCm deployment keeps the V4 record;
-- the NVFP4 record writer packs its E2M1 nibbles with Triton arithmetic
-  (round to nearest even, saturating, sign kept) where the PTX conversion it
-  used does not exist;
-- a decode step gathers each row's sliding-window and selected compressed
-  records into a BF16 workspace, dequantized as the prefill gather does, and
-  runs the BF16 sparse decode over it (amd/ops/v41_records). Prefill already
-  gathers and dequantizes both records.
-
-The gfx1250 step kernel reads these records in place (kv_rec "fp4");
-records.py holds their arithmetic to the writers' formulas.
+The regular path's side of FP4 KV on MI455X: with --kv-cache-dtype
+nvfp4_ds_mla the Triton sparse attention stores and decodes V4.1
+sliding-window records and NVFP4 compressed records. Inert for every
+other cache dtype. Not yet run on a GPU with the step kernel.
 ---
- .../amd/test_gfx1250_step_records.py          |  78 +++++
  .../amd/test_v41_records_decode.py            |  36 +++
- .../deepseek_v41/amd/mono/gfx1250/records.py  |  75 +++++
  .../deepseek_v41/amd/ops/v41_records.py       | 274 ++++++++++++++++++
  vllm/models/deepseek_v41/amd/rocm.py          |  28 ++
  vllm/models/deepseek_v41/attention.py         |  21 +-
  .../common/ops/fused_compress_quant_cache.py  |  36 ++-
- 7 files changed, 546 insertions(+), 2 deletions(-)
+ 5 files changed, 393 insertions(+), 2 deletions(-)
  create mode 100644 tests/models/deepseek_v41/amd/test_v41_records_decode.py
  create mode 100644 vllm/models/deepseek_v41/amd/ops/v41_records.py
 
-diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
-index 9f6c2bd..709b2e9 100644
---- a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
-+++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
-@@ -160,3 +160,81 @@ def test_a_steps_ring_rows_never_alias_the_row_before_it():
-         written = {(first + k) % R.RING for k in range(D.ROWS_PER_REQ)}
-         assert (first - 1) % R.RING not in written
-         assert R.ring_offset(first) == (first % 8) * 1024
-+
-+
-+# ---- the nvfp4_ds_mla family -------------------------------------------------
-+
-+
-+def test_e2m1_is_round_to_nearest_even_with_the_sign_kept():
-+    ties = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
-+    # a tie goes to the even code: 0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0
-+    np.testing.assert_array_equal(R.e2m1_encode(ties), [0, 2, 2, 4, 4, 6, 6])
-+    np.testing.assert_array_equal(R.e2m1_encode(-ties), [8, 10, 10, 12, 12, 14, 14])
-+    v = rng.uniform(-7, 7, 100000).astype(np.float32)
-+    got = R.e2m1_decode(R.e2m1_encode(v))
-+    nearest = R.E2M1[np.abs(np.abs(v)[:, None] - R.E2M1[None, :]).argmin(axis=1)]
-+    np.testing.assert_array_equal(np.abs(got), nearest)
-+    np.testing.assert_array_equal(np.signbit(got), np.signbit(v))
-+    assert R.e2m1_encode(np.float32(100.0)) == 7 and R.e2m1_encode(np.float32(-0.0)) == 8
-+
-+
-+def vllm_window_v41(rotated: np.ndarray) -> np.ndarray:
-+    """`_rope_quant_insert_mxfp8_kernel`'s record bytes of a rotated row."""
-+    quant = rotated.reshape(16, 32).astype(np.float32)
-+    amax = np.maximum(np.abs(quant).max(axis=1), np.float32(1e-4))
-+    exponent = np.ceil(np.log2(amax.astype(np.float64) / 448.0))
-+    scaled = np.clip(quant * np.exp2(-exponent)[:, None].astype(np.float32), -448, 448)
-+    fp8 = torch.from_numpy(scaled.astype(np.float32)).to(torch.float8_e4m3fn)
-+    out = np.empty(528, dtype=np.uint8)
-+    out[:512] = fp8.view(torch.uint8).numpy().reshape(512)
-+    out[512:] = np.clip(exponent + 127, 0, 255)
-+    return out
-+
-+
-+def vllm_main_fp4(rotated: np.ndarray) -> np.ndarray:
-+    """`_rope_quant_insert_nvfp4_kernel`'s record bytes of a rotated row."""
-+    tiles = rotated.reshape(32, 16).astype(np.float32)
-+    amax = np.abs(tiles).max(axis=1)
-+    scale = torch.from_numpy(np.clip(amax * np.float32(1.0 / 6.0), 0.001953125, 448.0))
-+    scale = scale.to(torch.float8_e4m3fn)
-+    scaled = tiles / scale.float().numpy()[:, None]
-+    nib = R.e2m1_encode(scaled.astype(np.float32)).reshape(256, 2)
-+    out = np.empty(288, dtype=np.uint8)
-+    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
-+    out[256:] = scale.view(torch.uint8).numpy()
-+    return out
-+
-+
-+@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
-+def test_the_v41_records_are_vllms_bytes(magnitude):
-+    for _ in range(50):
-+        row = rng.normal(0, magnitude, 512).astype(np.float32)
-+        np.testing.assert_array_equal(R.encode_window_v41(row), vllm_window_v41(row))
-+        np.testing.assert_array_equal(R.encode_main_fp4(row), vllm_main_fp4(row))
-+
-+
-+@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
-+def test_the_v41_records_decode_to_what_they_encode(magnitude):
-+    for _ in range(50):
-+        row = rng.normal(0, magnitude, 512).astype(np.float32)
-+        window = R.decode_window_v41(R.encode_window_v41(row))
-+        # e4m3: within half a unit of the value's binade at the block's scale
-+        assert np.abs(window - row).max() <= np.abs(row).max() / 16 + 1e-6
-+        np.testing.assert_array_equal(bf16(window), window)  # exact in the kernel's bf16 key row
-+        main = R.decode_main_fp4(R.encode_main_fp4(row))
-+        tiles, back = row.reshape(32, 16), main.reshape(32, 16)
-+        # e2m1 of a group scaled to 6: within a quarter of the group's maximum,
-+        # or of the smallest scale (2^-9) for a group below it
-+        bound = np.abs(tiles).max(axis=1) / 4 + 2.0**-9
-+        assert (np.abs(back - tiles).max(axis=1) <= bound).all()
-+        np.testing.assert_array_equal(bf16(main), main)
-+
-+
-+def test_v41_record_addresses_are_vllms():
-+    for records, shift in ((32, 5), (64, 6)):
-+        for slot in (0, 1, records - 1, records, 7 * records + 3):
-+            for row_bytes in (528, 288):
-+                block, offset = R.row_offset(slot, shift, row_bytes)
-+                # values = page + (slot % CACHE_BLOCK) * row_bytes, scales after them
-+                assert block == slot // records
-+                assert offset == (slot % records) * row_bytes
 diff --git a/tests/models/deepseek_v41/amd/test_v41_records_decode.py b/tests/models/deepseek_v41/amd/test_v41_records_decode.py
 new file mode 100644
 index 0000000..0e9864e
@@ -159,96 +60,6 @@ index 0000000..0e9864e
 +    swa_dest, topk_dest, indptr = v41_records.interleave_rows(swa_indptr, None)
 +    assert swa_dest.tolist() == list(range(6)) and topk_dest is None
 +    assert indptr.tolist() == [0, 2, 2, 6]
-diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
-index 44a2491..4f2c3ad 100644
---- a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
-+++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
-@@ -13,6 +13,10 @@ decodes what a step wrote.
-   `stride(0)`): a block's records' 576 data bytes first (448 e4m3 dims, then
-   the 64 RoPE dims as bf16), then 8 scale bytes a record (a UE8M0 code a
-   64-block of the e4m3 dims, the eighth zero).
-+- The nvfp4_ds_mla family keeps a record's scales after its values: a V4.1
-+  sliding-window record (528 bytes: 512 e4m3 dims with the RoPE dims, then a
-+  UE8M0 code a 32 dims) and an NVFP4 compressed record (288 bytes: 512 e2m1
-+  dims, the even dim in a byte's low nibble, then an e4m3 scale a 16 dims).
- - The FP8 indexer K cache (`[blocks, keys, 132]` uint8): a block's keys as
-   16-key x 16-dim value tiles, then an fp32 power-of-two scale a key.
- - The compressor state cache (`[blocks, RING, 1024]` fp32): a request's ring,
-@@ -149,3 +153,74 @@ def decode_record(data: np.ndarray, scales: np.ndarray) -> tuple[np.ndarray, np.
-     data = np.asarray(data, dtype=np.uint8)
-     codes = np.repeat(np.asarray(scales, dtype=np.uint8)[:7], 64)
-     return e4m3_decode(data[:NOPE], codes), data[NOPE:REC].copy().view(np.uint16)
-+
-+
-+# ---- the nvfp4_ds_mla family ------------------------------------------------
-+WIN_V41, MAIN_FP4 = D.REC_WIN_V41, D.REC_MAIN_FP4
-+E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=_f32)
-+
-+
-+def row_offset(slot: int, shift: int, row_bytes: int) -> tuple[int, int]:
-+    """`(block, byte offset from the block's start)` of record `slot` of a
-+    cache whose blocks hold `1 << shift` adjacent records of `row_bytes`."""
-+    return slot >> shift, (slot & ((1 << shift) - 1)) * row_bytes
-+
-+
-+def e2m1_encode(v: np.ndarray) -> np.ndarray:
-+    """fp32 values as E2M1 nibbles: round to nearest even, saturating at 6,
-+    the value's sign bit kept (the kernel's `e2m1`, vLLM's `_e2m1_nibble`)."""
-+    v = np.asarray(v, dtype=_f32)
-+    ax = np.abs(v)
-+    code = (
-+        (ax > 0.25).astype(np.uint8) + (ax >= 0.75) + (ax > 1.25) + (ax >= 1.75)
-+        + (ax > 2.5) + (ax >= 3.5) + (ax > 5.0)
-+    ).astype(np.uint8)
-+    return code | (np.signbit(v).astype(np.uint8) << 3)
-+
-+
-+def e2m1_decode(nibble: np.ndarray) -> np.ndarray:
-+    n = np.asarray(nibble).astype(np.uint8)
-+    return np.where(n & 8, -E2M1[n & 7], E2M1[n & 7]).astype(_f32)
-+
-+
-+def encode_window_v41(row: np.ndarray) -> np.ndarray:
-+    """A V4.1 sliding-window record `[528]` uint8 of a rotated row `[512]`
-+    fp32: e4m3 a 32-dim block, its UE8M0 code after the values."""
-+    blocks = np.asarray(row, dtype=_f32).reshape(16, 32)
-+    codes = code_of(np.abs(blocks).max(axis=1))
-+    inv = ((254 - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
-+    out = np.empty(WIN_V41, dtype=np.uint8)
-+    out[:512] = e4m3_encode(np.clip(blocks * inv[:, None], -FP8_MAX, FP8_MAX)).reshape(512)
-+    out[512:] = codes
-+    return out
-+
-+
-+def decode_window_v41(record: np.ndarray) -> np.ndarray:
-+    """The 512 dims of a V4.1 sliding-window record as fp32."""
-+    record = np.asarray(record, dtype=np.uint8)
-+    return e4m3_decode(record[:512], np.repeat(record[512:WIN_V41], 32))
-+
-+
-+def encode_main_fp4(row: np.ndarray) -> np.ndarray:
-+    """An NVFP4 compressed record `[288]` uint8 of a rotated row `[512]` fp32:
-+    scale = e4m3(clamp(amax / 6, 2^-9, 448)) a 16-dim group, values
-+    e2m1(x / scale) with an IEEE divide."""
-+    tiles = np.asarray(row, dtype=_f32).reshape(32, 16)
-+    amax = np.abs(tiles).max(axis=1)
-+    scale_bytes = e4m3_encode(np.clip(amax * _f32(1.0 / 6.0), _f32(2.0**-9), FP8_MAX))
-+    scale = e4m3_decode(scale_bytes, np.full(32, 127))
-+    nib = e2m1_encode((tiles / scale[:, None]).astype(_f32)).reshape(256, 2)
-+    out = np.empty(MAIN_FP4, dtype=np.uint8)
-+    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
-+    out[256:] = scale_bytes
-+    return out
-+
-+
-+def decode_main_fp4(record: np.ndarray) -> np.ndarray:
-+    """The 512 dims of an NVFP4 compressed record as fp32: e2m1 times its
-+    group's e4m3 scale."""
-+    record = np.asarray(record, dtype=np.uint8)
-+    packed = record[:256]
-+    values = np.stack([e2m1_decode(packed & 0xF), e2m1_decode(packed >> 4)], axis=1)
-+    scale = e4m3_decode(record[256:MAIN_FP4], np.full(32, 127))
-+    return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
 diff --git a/vllm/models/deepseek_v41/amd/ops/v41_records.py b/vllm/models/deepseek_v41/amd/ops/v41_records.py
 new file mode 100644
 index 0000000..38c0613

@@ -1,0 +1,1601 @@
+From 10df1552a2b2e023ad59aa7f7abc0e5637a96cf4 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 08:15:18 +0000
+Subject: [PATCH 5/6] [ROCm][DeepSeek-V4.1] gfx1250 step: host-only tests
+
+No GPU: the refusals, the builds (compile only, FLYDSL_GPU_ARCH=gfx1250),
+the record codecs, the weight layouts, the tables over stand-in modules,
+the step inputs' definition, the runner's host decisions and the seam.
+---
+ .../amd/test_gfx1250_step_build.py            | 116 ++++++++
+ .../amd/test_gfx1250_step_config.py           | 242 ++++++++++++++++
+ .../amd/test_gfx1250_step_inputs.py           | 178 ++++++++++++
+ .../amd/test_gfx1250_step_records.py          | 240 ++++++++++++++++
+ .../amd/test_gfx1250_step_runner.py           |  89 ++++++
+ .../amd/test_gfx1250_step_seam.py             | 263 ++++++++++++++++++
+ .../amd/test_gfx1250_step_tables.py           | 256 +++++++++++++++++
+ .../amd/test_gfx1250_step_weights.py          | 139 +++++++++
+ 8 files changed, 1523 insertions(+)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_weights.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+new file mode 100644
+index 0000000..13ff50e
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 single-request step over vLLM's caches (`kv_rec`) compiles (no launch, no GPU:
++FlyDSL's compile-only switch with `FLYDSL_GPU_ARCH=gfx1250`), and its code
++objects are what admission expects: gfx1250, wave32, no scratch."""
++
++import os
++
++import pytest
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import config as C  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import device_query as Q  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.code_objects import (  # noqa: E402
++    CodeObjectError,
++    launcher_code_objects,
++)
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep, step  # noqa: E402
++
++WIDTHS = range(C.ROWS_PER_REQ, C.MAX_ROWS + 1, C.ROWS_PER_REQ)
++SCRATCH_BOUND = {"target": 704, "draft": 80}  # bytes a lane
++
++
++@pytest.fixture(autouse=True)
++def compile_only(monkeypatch):
++    monkeypatch.setenv("COMPILE_ONLY", "1")
++    monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
++
++
++def build(rows, part, rank=0, kv_rec="fp8"):
++    launch, info = step.build(
++        rows,
++        rank,
++        part=part,
++        sources="test",
++        NL=C.NL,
++        ndr=C.NDR,
++        trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
++        kv_rec=kv_rec,
++    )
++    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL)
++    return launch, info
++
++
++@pytest.mark.parametrize("rows", WIDTHS)
++@pytest.mark.parametrize("part", ["target", "draft"])
++@pytest.mark.parametrize("kv_rec", ["fp8", "fp4"])
++def test_the_step_builds_for_gfx1250_wave32(rows, part, kv_rec):
++    """Over vLLM's fp8_ds_mla caches and over its nvfp4_ds_mla family."""
++    launch, info = build(rows, part, kv_rec=kv_rec)
++    elfs = launcher_code_objects(launch)
++    assert len(elfs) == 1
++    (elf,) = elfs
++    assert Q.code_object_target(elf) == (C.ARCH, 32)
++    assert Q.entry_symbol(elf)
++    # The launches spill VGPRs under FlyDSL 0.5.5: the target 656 B a lane,
++    # the draft 72 B. A build that spills more has regressed.
++    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
++    # admission with these code objects on a device that keeps a CTA a CU
++    binaries = [(elf, Q.entry_symbol(elf), D.CTAS, step.BLOCK, info["SMEM"], D.CL)]
++    one = lambda *a: 1  # noqa: E731
++    assert (
++        C.admission_refusal(binaries, "gfx1250", 32, 256, one, Q.code_object_target)
++        is None
++    )
++    assert "192 of the step's 256" in C.admission_refusal(
++        binaries, "gfx1250", 32, 192, one, Q.code_object_target
++    )
++    assert "built for gfx1250, device is gfx950" in C.admission_refusal(
++        binaries, "gfx950", 64, 256, one, Q.code_object_target
++    )
++
++
++@pytest.mark.parametrize("part", ["target", "draft"])
++def test_the_vendored_bf16_pool_build_still_compiles(part):
++    launch, _ = build(C.ROWS_PER_REQ, part, kv_rec=False)
++    assert launcher_code_objects(launch)
++
++
++def test_the_two_packed_formats_are_two_builds():
++    a, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp8")
++    fp8 = launcher_code_objects(a)[0]
++    b, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp4")
++    assert launcher_code_objects(b)[0] != fp8
++    with pytest.raises(AssertionError):
++        step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
++
++
++def test_every_rank_builds_its_own_specialization():
++    names = set()
++    for rank in range(C.TP):
++        launch, _ = build(C.ROWS_PER_REQ, "target", rank)
++        names.add(launcher_code_objects(launch)[0])
++    assert len(names) == C.TP
++
++
++def test_a_launcher_that_compiled_nothing_is_not_read():
++    with pytest.raises(CodeObjectError):
++        launcher_code_objects(object())
++
++
++def test_the_dynamic_lds_fits_a_gfx1250_cu():
++    _, info = step.build(C.MAX_ROWS, 0, part="target", sources="test", trd=40)
++    assert info["SMEM"] <= int(os.environ.get("GFX1250_LDS_BYTES", 320 * 1024))
++
++
++def test_the_preparation_launch_compiles():
++    """The step's inputs in one launch: 3 state caches, 4-grams over a 3-token lookback window."""
++    launch = prep.build(C.ROWS_PER_REQ, C.SPEC_TOKENS, D.T_MAX, 3, 4, 3, 7, 129264, 4096, 8256, 480, 97 * 8)
++    launch(0, C.ROWS_PER_REQ, 1)
++    (elf,) = launcher_code_objects(launch)
++    assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
++    assert Q.scratch_bytes(elf) == 0
++    assert len(prep.keys(3)) == len(set(prep.keys(3)))
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+new file mode 100644
+index 0000000..3bf1497
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+@@ -0,0 +1,242 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 single-launch step's refusals: host-only, no GPU and no
++FlyDSL."""
++
++import copy
++from types import SimpleNamespace as NS
++
++import pytest
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import config as C
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import device_query as Q
++
++
++def text_config():
++    cfg = NS(**dict(C.MODEL_DIMS))
++    cfg.compress_ratios = list(C.COMPRESS_RATIOS)
++    cfg.kv_source_layer_ids = list(C.KV_SOURCE_LAYERS)
++    cfg.index_source_layer_ids = list(C.INDEX_SOURCE_LAYERS)
++    cfg.engram_layer_ids = list(C.ENGRAM_LAYERS)
++    cfg.dspark_target_layer_ids = list(C.DSPARK_TARGET_LAYERS)
++    return cfg
++
++
++def vllm_config():
++    return NS(
++        parallel_config=NS(
++            tensor_parallel_size=4,
++            pipeline_parallel_size=1,
++            data_parallel_size=1,
++            prefill_context_parallel_size=1,
++            decode_context_parallel_size=1,
++            enable_expert_parallel=False,
++            enable_batch_sharded_sampling=False,
++        ),
++        speculative_config=NS(
++            method="dspark",
++            num_speculative_tokens=5,
++            enable_adaptive_verification=False,
++            rejection_sample_method="block",
++            draft_sample_method="probabilistic",
++            synthetic_acceptance_rates=None,
++        ),
++        cache_config=NS(cache_dtype="fp8"),
++        attention_config=NS(indexer_kv_dtype=None, indexer_sparse_logits=None),
++        kernel_config=NS(moe_backend="aiter_flydsl_mxfp4_bf16"),
++        model_config=NS(
++            enable_trace_replay=False, return_sampling_mask=False, use_fp64_gumbel=False
++        ),
++        lora_config=None,
++        watermark_config=None,
++    )
++
++
++def test_the_supported_deployment_is_not_refused():
++    assert C.config_refusal(vllm_config(), text_config()) is None
++
++
++def test_the_checkpoint_on_disk_is_the_one_the_step_is_built_for():
++    import json
++    import os
++
++    path = "/data/DeepSeek-V4.1-Flash/config.json"
++    if not os.path.exists(path):
++        pytest.skip("no DeepSeek-V4.1-Flash checkpoint")
++    with open(path) as f:
++        assert C.model_refusal(NS(**json.load(f)["text_config"])) is None
++
++
++def synthetic(rates):
++    cfg = vllm_config()
++    cfg.speculative_config.rejection_sample_method = "synthetic"
++    cfg.speculative_config.synthetic_acceptance_rates = rates
++    return cfg
++
++
++@pytest.mark.parametrize(
++    "length, words",
++    [(3.51, (2, 0.51)), (1.0, (0, 0.0)), (6.0, (5, 0.0)), (4.0, (3, 0.0)), (1.25, (0, 0.25))],
++)
++def test_an_acceptance_length_is_served(length, words):
++    # vLLM's minimum-variance schedule (SpeculativeConfig._acceptance_length_to_rates)
++    drafts = length - 1
++    full = int(drafts)
++    rates = ([1.0] * full + [drafts - full] + [0.0] * (5 - full - 1))[:5]
++    assert C.config_refusal(synthetic(rates), text_config()) is None
++    nf, fr = C.forced_acceptance(rates)
++    assert nf == words[0] and fr == pytest.approx(words[1])
++    # the mean accepted drafts of the two words is the length's
++    assert nf + fr == pytest.approx(drafts)
++
++
++@pytest.mark.parametrize(
++    "rates", [[0.9, 0.8, 0.7, 0.6, 0.5], [1.0, 0.5, 0.25, 0.0, 0.0], [1.0, 1.0, 0.5], [0.5, 0.5, 0.0, 0.0, 0.0]]
++)
++def test_other_acceptance_curves_are_refused(rates):
++    why = C.config_refusal(synthetic(rates), text_config())
++    assert why is not None and "synthetic acceptance" in why
++    with pytest.raises(C.AcceptanceCurve):
++        C.forced_acceptance(rates)
++
++
++def test_real_verification_forces_nothing():
++    assert C.forced_acceptance(None) is None
++
++
++@pytest.mark.parametrize(
++    "path, value, why",
++    [
++        ("parallel_config.tensor_parallel_size", 8, "tensor parallel size 8"),
++        ("parallel_config.tensor_parallel_size", 2, "tensor parallel size 2"),
++        ("parallel_config.data_parallel_size", 2, "parallelism"),
++        ("parallel_config.decode_context_parallel_size", 8, "parallelism"),
++        ("parallel_config.enable_expert_parallel", True, "expert parallelism"),
++        ("parallel_config.enable_batch_sharded_sampling", True, "batch-sharded"),
++        ("cache_config.cache_dtype", "fp8_e4m3", "KV cache dtype fp8_e4m3"),
++        ("cache_config.cache_dtype", "bfloat16", "KV cache dtype bfloat16"),
++        ("attention_config.indexer_kv_dtype", "mxfp4", "indexer cache dtype mxfp4"),
++        ("attention_config.indexer_sparse_logits", True, "indexer_sparse_logits"),
++        ("kernel_config.moe_backend", "aiter_triton_mxfp4_mxfp4", "MoE backend"),
++        ("speculative_config", None, "speculative method None"),
++        ("speculative_config.method", "eagle3", "speculative method eagle3"),
++        ("speculative_config.num_speculative_tokens", 4, "4 speculative tokens"),
++        ("speculative_config.enable_adaptive_verification", True, "adaptive"),
++        ("speculative_config.rejection_sample_method", "fly", "rejection method fly"),
++        ("speculative_config.rejection_sample_method", "standard", "standard"),
++        ("lora_config", NS(), "LoRA"),
++        ("watermark_config", NS(), "watermarking"),
++        ("model_config.use_fp64_gumbel", True, "fp64 Gumbel"),
++    ],
++)
++def test_other_deployments_are_refused(path, value, why):
++    cfg = vllm_config()
++    *parents, leaf = path.split(".")
++    obj = cfg
++    for name in parents:
++        obj = getattr(obj, name)
++    setattr(obj, leaf, value)
++    refusal = C.config_refusal(cfg, text_config())
++    assert refusal is not None and why in refusal
++
++
++@pytest.mark.parametrize(
++    "name, value",
++    [(n, v) for n, v in C.MODEL_DIMS]
++    + [
++        ("compress_ratios", list(C.COMPRESS_RATIOS)),
++        ("kv_source_layer_ids", list(C.KV_SOURCE_LAYERS)),
++        ("index_source_layer_ids", list(C.INDEX_SOURCE_LAYERS)),
++        ("engram_layer_ids", list(C.ENGRAM_LAYERS)),
++        ("dspark_target_layer_ids", list(C.DSPARK_TARGET_LAYERS)),
++    ],
++)
++def test_every_model_dimension_is_checked(name, value):
++    cfg = text_config()
++    changed = copy.copy(value)
++    if isinstance(changed, list):
++        changed = changed[:-1]
++    elif isinstance(changed, str):
++        changed = changed + "x"
++    else:
++        changed = changed * 2 + 1
++    setattr(cfg, name, changed)
++    refusal = C.config_refusal(vllm_config(), cfg)
++    assert refusal is not None and refusal.startswith(name)
++    delattr(cfg, name)
++    assert C.model_refusal(cfg).startswith(name)
++
++
++@pytest.mark.parametrize(
++    "mask, refused", [("", False), ("  ", False), ("0:0-191", True), ("192", True)]
++)
++def test_a_cu_mask_in_the_environment_refuses(mask, refused):
++    why = C.device_refusal({"HSA_CU_MASK": mask})
++    assert (why is not None) == refused
++    assert C.device_refusal({}) is None
++
++
++BIN = (b"elf", "step", 256, 512, 315920, 16)
++
++
++def admit(per_cu=1, cus=256, isa="gfx1250", wave=32, device="gfx1250:sramecc+", fail=None):
++    def blocks(elf, symbol, threads, smem):
++        if fail is not None:
++            raise fail
++        return per_cu
++
++    return C.admission_refusal(
++        [BIN, BIN], device, 32, cus, blocks, lambda elf: (isa, wave)
++    )
++
++
++@pytest.mark.parametrize(
++    "kwargs, why",
++    [
++        ({}, None),
++        ({"cus": 304}, None),  # 19 whole clusters of 16
++        ({"cus": 255}, "holds 240 of the step's 256 CTAs"),
++        ({"cus": 192}, "holds 192 of the step's 256 CTAs"),
++        ({"per_cu": 0}, "holds 0 of the step's 256 CTAs"),
++        ({"cus": 128, "per_cu": 2}, None),
++        ({"isa": "gfx950"}, "built for gfx950, device is gfx1250"),
++        ({"wave": 64}, "wave64, device wave size 32"),
++        ({"isa": None, "wave": None}, None),
++        ({"fail": RuntimeError("hipModuleLoadData: error 1")}, "cannot load step"),
++        ({"fail": OSError("no libamdhip64")}, "cannot load step"),
++    ],
++)
++def test_admission(kwargs, why):
++    got = admit(**kwargs)
++    assert got is None if why is None else (got is not None and why in got)
++
++
++@pytest.mark.parametrize(
++    "rows, reqs, served",
++    [(6, 1, True), (12, 2, False), (48, 8, False), (5, 1, False), (8, 1, False),
++     (12, 1, False), (0, 0, False), (6, 2, False)],
++)
++def test_only_one_request_of_six_rows_is_served(rows, reqs, served):
++    assert C.step_rows_served(rows, reqs) is served
++
++
++def msgpack_str(s: bytes) -> bytes:
++    return bytes([0xA0 | len(s)]) + s if len(s) < 32 else b"\xd9" + bytes([len(s)]) + s
++
++
++def test_a_code_object_names_its_isa_wave_symbol_and_scratch():
++    elf = (
++        b"\x7fELF.."
++        + b"amdhsa.target" + msgpack_str(b"amdgcn-amd-amdhsa--gfx1250:sramecc+")
++        + b".symbol" + msgpack_str(b"step_target.kd")
++        + b".wavefront_size" + b"\x20"
++        + b".private_segment_fixed_size" + b"\xcc\x90"
++        + b".vgpr_spill_count" + b"\x00"
++    )
++    assert Q.code_object_target(elf) == ("gfx1250", 32)
++    assert Q.entry_symbol(elf) == "step_target"
++    assert Q.scratch_bytes(elf) == 0  # a private segment no VGPR spill uses
++    assert Q.scratch_bytes(elf.replace(b"spill_count\x00", b"spill_count\x03")) == 0x90
++    assert Q.code_object_target(b"\x7fELF") == (None, None)
++    with pytest.raises(RuntimeError):
++        Q.entry_symbol(b"\x7fELF")
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+new file mode 100644
+index 0000000..e071ed0
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+@@ -0,0 +1,178 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's inputs (`inputs`). Host-only, CPU tensors."""
++
++import numpy as np
++import pytest
++import torch
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import inputs as I  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
++
++T, ROWS = I.T, I.ROWS
++
++
++def buffers():
++    z = lambda n, fill=0: torch.full((n,), fill, dtype=torch.int32)
++    S = {
++        "rpos": torch.zeros(T, dtype=torch.int64), "tids": z(T, 7), "dids": z(40, 7), "kmeta": z(T * 4, 7),
++        "ibat": z(T, 7), "ctx_rcos": torch.ones(T * 32), "ctx_rsin": torch.ones(T * 32),
++        "slots2": z(D.MAX_REQ, 7), "slots20": z(D.MAX_REQ, 7),
++        "snap": torch.full((T * I.NGRAM,), 7, dtype=torch.int64),
++    }
++    for r in (1, 2):
++        S.update({f"ibound{r}": z(T), f"cplan{r}": z(T * 4, 7), f"wplan{r}": z(T * 4, 7)})
++    scratch = {"cnt": torch.ones(64, dtype=torch.int32), "ss": torch.ones(64, dtype=torch.int32),
++               "mbest": torch.ones(16, dtype=torch.int64)}
++    return S, scratch
++
++
++TOKEN_MAP = torch.arange(300, dtype=torch.int32) * 2  # a token's compressed id: twice the token
++PAD, DEAD = 5, 250
++
++
++def lookback(*held, table_row=3):
++    """The lookback window `[requests, 3]`: `held` in request `table_row`'s row, nothing in the others."""
++    out = torch.full((table_row + 1, 3), -1, dtype=torch.int32)
++    out[table_row] = torch.tensor(held, dtype=torch.int32)
++    return out
++
++
++def fill(first_pos, table_row=3):
++    S, scratch = buffers()
++    pos = torch.arange(first_pos, first_pos + ROWS)
++    rope = torch.arange((first_pos + ROWS) * D.RCS, dtype=torch.float32).view(-1, D.RCS)
++    # a request's ring is the first block of its row of the state cache's block table
++    rings = {2: torch.tensor([[5, 6]], dtype=torch.int32), 20: torch.tensor([[9, 1]], dtype=torch.int32)}
++    I.fill_step(S, scratch, pos, torch.arange(100, 100 + ROWS), torch.full((ROWS,), table_row), rings, rope,
++                lookback(50, 51, -1, table_row=table_row), TOKEN_MAP, PAD, DEAD)
++    return S, scratch, rope
++
++
++def snapshot(first_pos, ids=None, held=(50, 51, -1)):
++    ids = torch.arange(100, 100 + ROWS) if ids is None else torch.tensor(ids)
++    return I.engram_snapshot(torch.arange(first_pos, first_pos + ROWS), ids, torch.full((ROWS,), 3),
++                             lookback(*held), TOKEN_MAP, PAD, DEAD).tolist()
++
++
++def test_the_engram_snapshot_is_each_rows_ngram():
++    snap = snapshot(1000)
++    # row 0: its token, then the window's 3 (the last not held: the pad id)
++    assert snap[0] == [200, 100, 102, PAD]
++    # row 2: the step's own 3 tokens, then the window's newest
++    assert snap[2] == [204, 202, 200, 100] and snap[5] == [210, 208, 206, 204]
++    S, _, _ = fill(1000)
++    assert S["snap"].view(T, I.NGRAM)[:ROWS].tolist() == snap and (S["snap"].view(T, I.NGRAM)[ROWS:] == 7).all()
++
++
++def test_the_snapshot_blocks_at_the_request_start_and_at_image_tokens():
++    # the request starts at position 0: nothing before it, whatever the window holds
++    assert snapshot(0)[0] == [200, -1, -1, -1] and snapshot(0)[2] == [204, 202, 200, -1]
++    assert snapshot(1)[0] == [200, 100, -1, -1]
++    # an image token blocks the n-grams that reach it; its own row looks nothing up
++    snap = snapshot(1000, ids=[100, DEAD, 102, 103, 104, 105])
++    assert snap[1][0] == I.SNAP_NO_LOOKUP and snap[2] == [204, -1, 200, 100] and snap[4] == [208, 206, 204, -1]
++    assert snapshot(1000, held=(DEAD, 51, 52))[0] == [200, -1, 102, 104]
++
++
++def test_a_step_names_its_rows_windows_and_drafts():
++    S, scratch, rope = fill(1000)
++    assert S["rpos"][:ROWS].tolist() == list(range(1000, 1006))
++    assert S["tids"][:ROWS].tolist() == list(range(100, 106)) and S["dids"][:5].tolist() == list(range(101, 106))
++    meta = S["kmeta"].view(T, 4)
++    # the causal window of vLLM's sliding-window attention: max(p - 127, 0) .. p
++    assert meta[2].tolist() == [1002 - 127, 128, 3, 0] and not meta[ROWS:].any()
++    assert S["ibat"][:ROWS].tolist() == [3] * ROWS and (S["ibat"][ROWS:] == -1).all()
++    assert S["slots2"][0] == 5 and S["slots20"][0] == 9
++    assert torch.equal(S["ctx_rcos"].view(T, 32)[4], rope[1004, :32])
++    assert torch.equal(S["ctx_rsin"].view(T, 32)[4], rope[1004, 32:])
++    assert not scratch["cnt"].any() and not scratch["ss"].any() and (scratch["mbest"] == I.INT64_MIN).all()
++    S, _, _ = fill(10)
++    assert S["kmeta"].view(T, 4)[0].tolist() == [0, 11, 3, 0]
++
++
++@pytest.mark.parametrize("first_pos", [1000, 1001, 0])
++def test_the_plans_are_the_compressor_arithmetic(first_pos):
++    S, _, _ = fill(first_pos)
++    pos = list(range(first_pos, first_pos + ROWS))
++    assert S["ibound1"][:ROWS].tolist() == [p + 1 for p in pos]
++    assert S["ibound2"][:ROWS].tolist() == [(p + 1) // 2 for p in pos]
++    # ratio 2: a group closes at an odd position, with the row before it
++    closing = [(j, 3, p, max(1 - j, 0)) for j, p in enumerate(pos) if p % 2]
++    c2 = S["cplan2"].view(T, 4)
++    assert [tuple(r) for r in c2[: len(closing)].tolist()] == closing and (c2[len(closing):] == -1).all()
++    # ratio 1: every row is a record; every row of the step is rewritten (its positions repeat after a rejection)
++    c1, w2 = S["cplan1"].view(T, 4), S["wplan2"].view(T, 4)
++    assert c1[:ROWS, 2].tolist() == pos and (c1[ROWS:] == -1).all()
++    assert w2[:ROWS, 0].tolist() == list(range(ROWS)) and (w2[ROWS:] == -1).all()
++
++
++def test_steps_past_the_kernel_bounds_are_refused():
++    assert I.step_refusal(ROWS, 1000, 64) is None
++    assert I.step_refusal(ROWS, I.ILW, I.ILW // 32) is None
++    assert "index scorer" in I.step_refusal(ROWS, I.ILW + 1, 1 << 20)
++    assert "block table" in I.step_refusal(ROWS, 2049, 64)
++    assert "whole requests" in I.step_refusal(ROWS + 1, 100, 64)
++    assert "whole requests" in I.step_refusal(0, 100, 64)
++
++
++def words(rows):
++    sp = rows.pinned.numpy()
++    return sp, sp.view(np.int32)
++
++
++def test_the_sampling_rows_follow_the_request():
++    rows = I.SamplingRows()
++    rows.fill(["a"], [0.5], [0.9])
++    sp, ints = words(rows)
++    assert (sp[:ROWS, 0] == 2.0).all() and (sp[:ROWS, 4] == 2.0).all()
++    assert np.allclose(sp[:ROWS, 1], 0.9) and not ints[:ROWS, 3].any()
++    assert not ints[:ROWS, 5].any()  # no kernel q yet: the one-hot rule
++    assert ints[ROWS:, 3].all() and (sp[ROWS:, 0] == 1.0).all()
++    seed0 = ints[0, 2]
++    rows.launched()
++    rows.fill(["a"], [0.5], [0.9], out_slot=1)
++    sp, ints = words(rows)
++    assert ints[:ROWS, 5].all() and not ints[:ROWS, 6].any()
++    assert ints[0, 2] != seed0 and ints[I.OUT_SLOT_ROW, 7] == 1
++    rows.forget(["a"])
++    rows.fill(["a"], [0.0], [0.9])
++    sp, ints = words(rows)
++    assert ints[:ROWS, 3].all() and (sp[:ROWS, 1] == 1.0).all() and not ints[:ROWS, 5].any()
++
++
++def test_a_seeded_request_repeats_its_noise_and_moves_each_step():
++    def run(warm):
++        rows = I.SamplingRows()
++        for _ in range(warm):
++            rows.fill(["other"], [1.0], [1.0])
++        out = []
++        for _ in range(3):
++            rows.fill(["a"], [1.0], [1.0], seeds=[1234])
++            out.append((int(words(rows)[1][0, 2]), int(words(rows)[1][0, 7])))
++        return out
++
++    a, b = run(0), run(5)
++    assert a == b and len(set(a)) == 3
++
++
++def test_forced_acceptance_rides_the_bonus_row():
++    rows = I.SamplingRows(forced=(3, 0.51))
++    rows.fill(["a"], [1.0], [1.0])
++    sp, ints = words(rows)
++    assert ints[ROWS - 1, 5] == I.SIM_MAGIC and ints[ROWS - 1, 6] == 3 and sp[ROWS - 1, 7] == np.float32(0.51)
++    assert ints[0, 5] == 0
++
++
++def test_the_drafts_take_their_own_temperature():
++    rows = I.SamplingRows()
++    rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.68])  # draft_temperature_scale 0.85
++    sp, _ = words(rows)
++    assert np.allclose(sp[:ROWS, 0], 1 / 0.8) and np.allclose(sp[:ROWS, 4], 1 / 0.68)
++    rows.fill(["a"], [0.0], [0.9], draft_temperatures=[0.0])  # a greedy request drafts greedily
++    sp, ints = words(rows)
++    assert (sp[:ROWS, 4] == 1.0).all() and ints[:ROWS, 3].all()
++    with pytest.raises(I.MonoUnsupported, match="greedy drafts"):
++        rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.0])
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+new file mode 100644
+index 0000000..709b2e9
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+@@ -0,0 +1,240 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's cache arithmetic (`records`, the host form of the kernel
++stages') against vLLM's writers' formulas, written out here from
++`fused_compress_quant_cache._store_v4_record`,
++`indexer_k_store._indexer_k_norm_rope_quant_store_kernel` and
++`swa_decode_meta._decode_swa_meta_kernel`. Host-only."""
++
++import numpy as np
++import pytest
++import torch
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import records as R
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
++
++rng = np.random.default_rng(0)
++
++
++def e4m3_value(byte: int) -> float:
++    sign = -1.0 if byte & 0x80 else 1.0
++    e, m = (byte >> 3) & 15, byte & 7
++    return sign * (m * 2.0**-9 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7))
++
++
++def test_the_integer_decode_is_e4m3_times_the_scale():
++    bytes_ = np.array([b for b in range(256) if b & 0x7F != 0x7F], dtype=np.uint8)
++    for code in (16, 100, 105, 118, 127, 128, 140, 200):
++        got = R.e4m3_decode(bytes_, np.full(bytes_.shape, code))
++        want = np.array([e4m3_value(int(b)) * 2.0 ** (code - 127) for b in bytes_])
++        np.testing.assert_array_equal(got.astype(np.float64), want)
++
++
++def test_an_unwritten_record_decodes_to_zero():
++    assert not R.e4m3_decode(np.arange(256, dtype=np.uint8), np.zeros(256)).any()
++    assert not R.e4m3_decode(np.arange(256, dtype=np.uint8), np.full(256, 15)).any()
++
++
++def test_the_fma_quotient_is_the_ieee_division():
++    x = np.concatenate(
++        [
++            np.exp2(rng.uniform(-14, 12, 200000)).astype(np.float32),
++            np.float32(448.0) * np.exp2(np.arange(-20, 20)).astype(np.float32),
++            np.nextafter(np.float32(448.0) * np.exp2(np.arange(-20, 20)).astype(np.float32),
++                         np.float32(np.inf)),
++            np.array([1e-4, 448.0, 447.99997, 0.4375], dtype=np.float32),
++        ]
++    )
++    np.testing.assert_array_equal(R.div_448(x), x / np.float32(448.0))
++
++
++def test_the_scale_code_is_vllms():
++    amax = np.exp2(rng.uniform(-20, 9, 100000)).astype(np.float32)
++    want = np.ceil(np.log2(np.maximum(amax, 1e-4).astype(np.float64) / 448.0)) + 127
++    np.testing.assert_array_equal(R.code_of(amax), want.astype(np.int64))
++    # an exact power of two times 448 keeps that power's code; the next float takes the next
++    p = np.float32(448.0) * np.exp2(np.arange(-8, 4)).astype(np.float32)
++    np.testing.assert_array_equal(R.code_of(p), np.arange(-8, 4) + 127)
++    np.testing.assert_array_equal(
++        R.code_of(np.nextafter(p, np.float32(np.inf))), np.arange(-8, 4) + 128
++    )
++    assert R.code_of(np.float32(0.0)) == R.code_of(np.float32(1e-4))
++
++
++def test_the_e4m3_encode_is_torchs():
++    v = np.concatenate(
++        [
++            rng.uniform(-448, 448, 50000),
++            rng.uniform(-1, 1, 50000) * np.exp2(rng.uniform(-12, 0, 50000)),
++            [0.0, 448.0, -448.0, 2.0**-9, 2.0**-10, 3 * 2.0**-10, 0.015625, 1.0625, 1.1875],
++        ]
++    ).astype(np.float32)
++    want = torch.from_numpy(v).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
++    got = R.e4m3_encode(v)
++    same = (got == want) | ((v == 0) & ((got & 0x7F) == 0) & ((want & 0x7F) == 0))
++    assert same.all(), (v[~same][:5], got[~same][:5], want[~same][:5])
++
++
++def vllm_record(normed: np.ndarray, rope_bits: np.ndarray):
++    """`_store_v4_record`'s data and scale bytes of one bf16 latent row."""
++    quant = normed.reshape(8, 64).astype(np.float32)
++    amax = np.maximum(np.abs(quant).max(axis=1), np.float32(1e-4))
++    exponent = np.ceil(np.log2(amax.astype(np.float64) / 448.0))
++    scaled = np.clip(quant * np.exp2(-exponent)[:, None].astype(np.float32), -448, 448)
++    fp8 = torch.from_numpy(scaled.astype(np.float32)).to(torch.float8_e4m3fn)
++    data = np.empty(576, dtype=np.uint8)
++    data[:448] = fp8.view(torch.uint8).numpy().reshape(512)[:448]
++    data[448:] = rope_bits.view(np.uint8)
++    scales = np.zeros(8, dtype=np.uint8)
++    scales[:7] = np.clip(exponent + 127, 0, 255)[:7]
++    return data, scales
++
++
++def bf16(x: np.ndarray) -> np.ndarray:
++    return torch.from_numpy(np.asarray(x, dtype=np.float32)).to(torch.bfloat16).float().numpy()
++
++
++@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
++def test_a_record_is_vllms_bytes_and_decodes_within_half_a_step(magnitude):
++    for _ in range(50):
++        row = bf16(rng.normal(0, magnitude, 512))
++        rope = rng.integers(0, 1 << 16, 64).astype(np.uint16)
++        data, scales = R.encode_record(row[:448], rope)
++        want_data, want_scales = vllm_record(row, rope)
++        np.testing.assert_array_equal(scales, want_scales)
++        np.testing.assert_array_equal(data, want_data)
++        values, rope_out = R.decode_record(data, scales)
++        np.testing.assert_array_equal(rope_out, rope)
++        step = np.repeat(np.exp2(scales[:7].astype(np.float64) - 127), 64)
++        # e4m3 keeps 4 significant bits: half a unit of the value's own binade
++        ulp = np.exp2(np.floor(np.log2(np.maximum(np.abs(row[:448]) / step, 2.0**-6))) - 3)
++        assert (np.abs(values - row[:448]) <= 0.5 * ulp * step + 1e-30).all()
++        # what the attention reads is exact in bf16 (the kernel keeps its keys in bf16)
++        np.testing.assert_array_equal(bf16(values), values)
++
++
++def test_record_and_index_addresses_are_vllms():
++    for block_records, shift in ((32, 5), (64, 6), (128, 7)):
++        for slot in (0, 1, block_records - 1, block_records, 5 * block_records + 17):
++            block, data, scales = R.record_offsets(slot, shift)
++            # values = page + (slot % B) * 576; scales = page + B * 576 + (slot % B) * 8
++            assert block == slot // block_records
++            assert data == (slot % block_records) * 576
++            assert scales == block_records * 576 + (slot % block_records) * 8
++            assert scales + 8 <= block_records * R.RECORD_BYTES
++    for keys in (32, 64, 128):
++        seen = set()
++        for slot in range(2 * keys):
++            block, values, scale = R.index_offsets(slot, keys)
++            p = slot % keys
++            # val_ptr = block + (p // 16) * 16 * 128 + (p % 16) * 16; dim d at
++            # (d // 16) * 16 * 16 + d % 16; scale = block + keys * 128 + p * 4
++            d = np.arange(128)
++            want = (p // 16) * 16 * 128 + (p % 16) * 16 + (d // 16) * 256 + d % 16
++            np.testing.assert_array_equal(values, want)
++            assert block == slot // keys and scale == keys * 128 + p * 4
++            if block == 0:
++                seen.update(values.tolist())
++        assert seen == set(range(keys * 128))  # a block's keys tile its value bytes
++
++
++def test_windows_are_vllms():
++    for pos in (0, 1, 126, 127, 128, 129, 5000):
++        first, length = R.window(pos)
++        assert first == max(pos - 127, 0) and length == pos + 1 - first <= D.WINDOW
++    assert R.window(300, start_floor=250) == (250, 51)
++    for anchor in (0, 3, 126, 127, 128, 4096):
++        prefix_len, seq_len = anchor + 1, anchor + 1 + D.DSPARK_W
++        first, length = R.draft_window(anchor)
++        assert first == max(prefix_len - D.WINDOW, 0)
++        assert length == seq_len - first <= D.WINDOW + D.DSPARK_W
++    table = np.arange(100, 200)
++    assert R.window_slot(table, 0) == 100 * 32
++    assert R.window_slot(table, 31) == 100 * 32 + 31
++    assert R.window_slot(table, 32) == 101 * 32
++    assert R.window_slot(table, 70) == 102 * 32 + 6
++
++
++def test_a_steps_ring_rows_never_alias_the_row_before_it():
++    for first in range(64):
++        written = {(first + k) % R.RING for k in range(D.ROWS_PER_REQ)}
++        assert (first - 1) % R.RING not in written
++        assert R.ring_offset(first) == (first % 8) * 1024
++
++
++# ---- the nvfp4_ds_mla family -------------------------------------------------
++
++
++def test_e2m1_is_round_to_nearest_even_with_the_sign_kept():
++    ties = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
++    # a tie goes to the even code: 0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0
++    np.testing.assert_array_equal(R.e2m1_encode(ties), [0, 2, 2, 4, 4, 6, 6])
++    np.testing.assert_array_equal(R.e2m1_encode(-ties), [8, 10, 10, 12, 12, 14, 14])
++    v = rng.uniform(-7, 7, 100000).astype(np.float32)
++    got = R.e2m1_decode(R.e2m1_encode(v))
++    nearest = R.E2M1[np.abs(np.abs(v)[:, None] - R.E2M1[None, :]).argmin(axis=1)]
++    np.testing.assert_array_equal(np.abs(got), nearest)
++    np.testing.assert_array_equal(np.signbit(got), np.signbit(v))
++    assert R.e2m1_encode(np.float32(100.0)) == 7 and R.e2m1_encode(np.float32(-0.0)) == 8
++
++
++def vllm_window_v41(rotated: np.ndarray) -> np.ndarray:
++    """`_rope_quant_insert_mxfp8_kernel`'s record bytes of a rotated row."""
++    quant = rotated.reshape(16, 32).astype(np.float32)
++    amax = np.maximum(np.abs(quant).max(axis=1), np.float32(1e-4))
++    exponent = np.ceil(np.log2(amax.astype(np.float64) / 448.0))
++    scaled = np.clip(quant * np.exp2(-exponent)[:, None].astype(np.float32), -448, 448)
++    fp8 = torch.from_numpy(scaled.astype(np.float32)).to(torch.float8_e4m3fn)
++    out = np.empty(528, dtype=np.uint8)
++    out[:512] = fp8.view(torch.uint8).numpy().reshape(512)
++    out[512:] = np.clip(exponent + 127, 0, 255)
++    return out
++
++
++def vllm_main_fp4(rotated: np.ndarray) -> np.ndarray:
++    """`_rope_quant_insert_nvfp4_kernel`'s record bytes of a rotated row."""
++    tiles = rotated.reshape(32, 16).astype(np.float32)
++    amax = np.abs(tiles).max(axis=1)
++    scale = torch.from_numpy(np.clip(amax * np.float32(1.0 / 6.0), 0.001953125, 448.0))
++    scale = scale.to(torch.float8_e4m3fn)
++    scaled = tiles / scale.float().numpy()[:, None]
++    nib = R.e2m1_encode(scaled.astype(np.float32)).reshape(256, 2)
++    out = np.empty(288, dtype=np.uint8)
++    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
++    out[256:] = scale.view(torch.uint8).numpy()
++    return out
++
++
++@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
++def test_the_v41_records_are_vllms_bytes(magnitude):
++    for _ in range(50):
++        row = rng.normal(0, magnitude, 512).astype(np.float32)
++        np.testing.assert_array_equal(R.encode_window_v41(row), vllm_window_v41(row))
++        np.testing.assert_array_equal(R.encode_main_fp4(row), vllm_main_fp4(row))
++
++
++@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
++def test_the_v41_records_decode_to_what_they_encode(magnitude):
++    for _ in range(50):
++        row = rng.normal(0, magnitude, 512).astype(np.float32)
++        window = R.decode_window_v41(R.encode_window_v41(row))
++        # e4m3: within half a unit of the value's binade at the block's scale
++        assert np.abs(window - row).max() <= np.abs(row).max() / 16 + 1e-6
++        np.testing.assert_array_equal(bf16(window), window)  # exact in the kernel's bf16 key row
++        main = R.decode_main_fp4(R.encode_main_fp4(row))
++        tiles, back = row.reshape(32, 16), main.reshape(32, 16)
++        # e2m1 of a group scaled to 6: within a quarter of the group's maximum,
++        # or of the smallest scale (2^-9) for a group below it
++        bound = np.abs(tiles).max(axis=1) / 4 + 2.0**-9
++        assert (np.abs(back - tiles).max(axis=1) <= bound).all()
++        np.testing.assert_array_equal(bf16(main), main)
++
++
++def test_v41_record_addresses_are_vllms():
++    for records, shift in ((32, 5), (64, 6)):
++        for slot in (0, 1, records - 1, records, 7 * records + 3):
++            for row_bytes in (528, 288):
++                block, offset = R.row_offset(slot, shift, row_bytes)
++                # values = page + (slot % CACHE_BLOCK) * row_bytes, scales after them
++                assert block == slot // records
++                assert offset == (slot % records) * row_bytes
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+new file mode 100644
+index 0000000..e588308
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step runner's host decisions (`runner`): code generation, the
++step time from the stamps, the receive buffer's layout. Host-only: no device,
++no launch."""
++
++import importlib
++import os
++
++import numpy as np
++import pytest
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import runner as R  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
++
++
++@pytest.mark.parametrize(
++    ("arch", "noretry", "off"),
++    [
++        ("gfx1250", 1, True),
++        ("gfx1250", -1, True),
++        ("gfx1250", 0, False),  # the driver retries faults
++        ("gfx1250", None, False),  # unreadable
++        ("gfx1250:xnack+", 1, False),
++    ],
++)
++def test_xnack_off_code_only_where_nothing_retries(arch, noretry, off):
++    env = {R.CODEGEN_ENV: "stale"}
++    assert R.xnack_codegen(arch, noretry, env) is off
++    assert env.get(R.CODEGEN_ENV) == ("0" if off else None)
++
++
++def test_the_step_time_is_entry_to_last_exit():
++    start = (5 << 32) + 1000
++    exits = np.full(256, start + 400_000, dtype=np.int64)
++    exits[40] += 50_000
++    assert R.step_ms(start, exits) == 4.5 and R.step_ms(start, exits) < R.STEP_MS_LIMIT
++    exits[7] = 0  # a CTA that left no stamp is not the last exit
++    assert R.step_ms(start, exits) == 4.5
++    assert R.step_ms(0, exits) == 0.0 and R.step_ms(start, np.zeros(256, dtype=np.int64)) == 0.0
++
++
++def test_the_timeline_is_a_file_a_rank_when_asked(tmp_path):
++    assert R.open_timeline(None, 0) is None and R.open_timeline("", 0) is None
++    f = R.open_timeline(str(tmp_path / "step"), 2)
++    f.write("1\n")
++    head, line = (tmp_path / "step.rank2.csv").read_text().splitlines()
++    assert head == "step,idle_ms,target_host_ms,draft_host_ms,target_ms," + ",".join(R.HOST_MARKS)
++    assert line == "1"
++    f.close()
++
++
++def test_the_receive_buffer_holds_the_kernel_layout():
++    M = importlib.import_module(R.KERNELS + ".step")
++    hx = importlib.import_module(R.KERNELS + ".device")
++    n = R.recv_bytes(M.STOP_OFF, M.IXR_OFF)
++    assert n % (2 << 20) == 0 and M.STOP_OFF == 2 * M.RECV_HALF
++    # past the halves: the STOP area, a failure record a CTA, the wait map, then the selections' exchange area
++    assert M.STOP_OFF + R.STOP_WORDS * 4 <= M.STOP_OFF + hx.FFS_OFF
++    assert M.STOP_OFF + hx.FFS_OFF + 16 * D.CTAS <= M.STOP_OFF + hx.WMAP_OFF
++    assert M.IXR_OFF == M.STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES and M.IXR_OFF + R.IXR_BYTES <= n
++
++
++def test_the_pinned_outputs_cover_the_expiry_words():
++    WP = importlib.import_module(R.KERNELS + ".attention").WP
++    params = WP.params_from()
++    assert R.expiry_bytes(params) >= 16896
++    assert R.expiry_bytes(dict(params, barstamp=True)) > R.expiry_bytes(dict(params, barstamp=False, awsplit=True))
++
++
++def test_compile_only_is_scoped(monkeypatch):
++    monkeypatch.delenv("COMPILE_ONLY", raising=False)
++    with pytest.raises(RuntimeError), R.compile_only():
++        assert os.environ["COMPILE_ONLY"] == "1"
++        raise RuntimeError
++    assert "COMPILE_ONLY" not in os.environ
++
++
++def test_the_statistics_line_leaves_the_waits_between_requests_out():
++    stats = R.StepStats(every=4)
++    tick = 100_000  # stamps a millisecond
++    assert stats.add(10 * tick, 5.5, 4) is None
++    assert stats.add(18 * tick, 5.5, 6) is None  # 8 ms after the first
++    assert stats.add(5000 * tick, 5.7, 1) is None  # the next request: its wait is not a period
++    line = stats.add(5008 * tick, 5.7, 5)
++    assert line == "4 steps: period 8.000 ms, target launch 5.600 ms, 4.00 tokens a step, 500 tokens/s"
++    assert stats.steps == 0 and stats.add(5016 * tick, 5.5, 1) is None and stats.periods == [8.0]
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+new file mode 100644
+index 0000000..ad86236
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -0,0 +1,263 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's seam with vLLM's model runner (`seam`): which batches
++the kernel takes, whose outputs the samplers and the DSpark proposal return.
++Host-only: a stand-in runner, no device."""
++
++from types import SimpleNamespace as NS
++
++import numpy as np
++import pytest
++import torch
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import seam as S  # noqa: E402
++
++from test_gfx1250_step_config import text_config, vllm_config  # noqa: E402, I001
++
++
++class Runner:
++    def __init__(self):
++        self.forgot = 0
++        self.asked = []
++
++    def forget_drafts(self, req_ids=None):
++        self.forgot += 1
++
++    def verify_outputs(self, requests):
++        out = torch.tensor([[11, 12, 13, -1, -1, -1]], dtype=torch.int32)
++        verdict = torch.tensor([[2], [3], [2]], dtype=torch.int32)
++        return out[:requests], verdict[:, :requests]
++
++    def draft_ids(self, requests):
++        self.asked.append(requests)
++        return torch.arange(5, dtype=torch.int64).view(1, 5)
++
++
++def config(**model):
++    cfg = vllm_config()
++    extra = dict(hf_config=text_config(), max_model_len=1 << 20, masked_token_ids=None)
++    cfg.model_config = NS(**{**vars(cfg.model_config), **extra, **model})
++    return cfg
++
++
++def sampler(max_reqs=4):
++    return NS(sampling_states=NS(max_num_reqs=max_reqs))
++
++
++def seam(**model):
++    s = S.StepSeam(config(**model), NS(), sampler())
++    s.runner = Runner()
++    s.req_ok[:] = True
++    return s
++
++
++def batch(**changes):
++    b = dict(req_ids=["a"], num_tokens=6, has_prefill=False,
++             num_draft_tokens_np=np.array([5], dtype=np.int32), idx_mapping_np=np.array([2]))
++    b.update(changes)
++    return NS(**b)
++
++
++def test_the_deployment_check_reads_the_configuration(monkeypatch):
++    monkeypatch.delenv("HSA_CU_MASK", raising=False)
++    assert S.deployment_refusal(config()) is None
++    cfg = config()
++    cfg.model_config.max_model_len = (1 << 20) + 1
++    assert "index scorer" in S.deployment_refusal(cfg)
++    cfg = config()
++    cfg.cache_config.cache_dtype = "bf16"
++    assert "KV cache dtype bf16" in S.deployment_refusal(cfg)
++    assert S.KV_RECORD["nvfp4_ds_mla"] == "fp4" and S.KV_RECORD["auto"] == "fp8"
++
++
++def test_one_request_with_its_drafts_is_the_kernels():
++    s = seam()
++    assert s.takes(batch()) and S.serving() is s and s.fallbacks == 0
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        dict(has_prefill=True),
++        dict(req_ids=["a", "b"], num_tokens=12),
++        dict(num_tokens=5),
++        dict(num_draft_tokens_np=None),
++        dict(num_draft_tokens_np=np.array([4], dtype=np.int32)),
++        dict(idx_mapping_np=np.array([3])),  # a request the kernel does not sample
++    ],
++)
++def test_any_other_batch_keeps_the_regular_path(changes):
++    s = seam()
++    s.req_ok[3] = False
++    assert s.takes(batch())
++    assert not s.takes(batch(**changes))
++    assert S.serving() is None and s.fallbacks == 1
++    assert s.runner.forgot == 1  # the regular path draws the next drafts: the kernel's q is stale
++    assert s.takes(batch())
++
++
++def test_masked_token_ids_and_a_refused_runner_serve_nothing():
++    assert not seam(masked_token_ids=[3]).takes(batch())
++    s = seam()
++    s.off = "a cache the kernel cannot address"
++    assert not s.takes(batch()) and S.serving() is None
++
++
++def test_the_outputs_belong_to_the_served_batch_only():
++    s = seam()
++    ib, other = NS(num_reqs=1), NS(num_reqs=1)
++    assert s.take(ib) is None and s.drafts(ib) is None  # nothing served yet
++    s.served = ib
++    assert s.take(other) is None
++    out = s.take(ib)
++    assert out.sampled_token_ids.dtype == torch.int64
++    assert out.sampled_token_ids.tolist() == [[11, 12, 13, -1, -1, -1]]
++    # two accepted drafts and the bonus token; three rejected
++    assert out.num_sampled.tolist() == [3] and out.num_rejected.tolist() == [3]
++    assert s.drafts(other) is None  # a proposal for another batch runs DSpark, and the step is over
++    assert s.served is None and s.runner.asked == []
++    s.served = ib
++    assert s.drafts(ib).tolist() == [[0, 1, 2, 3, 4]] and s.drafts(ib) is None
++
++
++def test_the_wrapped_sampler_shares_the_base_state():
++    class Base:
++        def __init__(self):
++            self.calls, self.added = 0, []
++
++        def add_request(self, req_idx, params):
++            self.added.append(req_idx)
++
++        def __call__(self, logits, input_batch, draft_logits=None):
++            self.calls += 1
++            return "base"
++
++    class Rejection:
++        def __call__(self, logits, input_batch, draft_logits=None):
++            return "rejection"
++
++    s = seam()
++    seen = []
++    s.request_added = lambda idx, params: seen.append(idx)
++    base = Base()
++    wrapped = S.step_sampler(base, s)
++    assert isinstance(wrapped, Base) and wrapped.__dict__ is base.__dict__
++    wrapped.add_request(1, None)
++    assert base.added == [1] and seen == [1]
++    ib = NS(num_reqs=1)
++    assert wrapped(None, ib) == "base" and base.calls == 1
++    s.served = ib
++    assert wrapped(None, ib).num_sampled.tolist() == [3] and base.calls == 1
++    rejection = S.step_sampler(Rejection(), s)
++    assert not hasattr(rejection, "add_request")
++    assert rejection(None, NS(num_reqs=1), None) == "rejection"
++
++
++class Group:
++    def __init__(self, gid, names, blocks_per_block=1):
++        self.kv_cache_group_id, self.layer_names, self.k = gid, names, blocks_per_block
++        self.mapped = 0
++
++    def map_to_kernel_block_table(self, table):
++        self.mapped += 1
++        return table.repeat_interleave(self.k, dim=1) * self.k if self.k > 1 else table
++
++
++def step_model(s):
++    """A seam over a 2-target, 1-draft-layer stand-in: window groups 0 and 1,
++    the compressed and index caches of layer 0 in group 2, its state ring in 3."""
++
++    def layer(i, source=False):
++        attn = NS(layer_id=i, swa_cache_layer=NS(prefix=f"L{i}.swa"))
++        if source:
++            attn.compressed_cache_prefix = f"L{i}.attn"
++            attn.indexer = NS(k_cache=NS(prefix=f"L{i}.index"))
++            attn.compressor = NS(state_cache=NS(prefix=f"L{i}.state"))
++        return NS(attn=attn)
++
++    layers, dlayers = [layer(0, True), layer(1)], [layer(2)]
++    s.runner.tables = NS(layers=layers, dlayers=dlayers, owners=[0], caches={"state": {0: None}})
++    s._table_rows = torch.zeros(6, dtype=torch.int32)
++    groups = [[Group(0, ["L0.swa", "L2.swa"], 2)], [Group(1, ["L1.swa"], 2)],
++              [Group(2, ["L0.attn", "L0.index"])], [Group(3, ["L0.state"])]]
++    tables = tuple(torch.arange(1, 9, dtype=torch.int32).view(1, 8) + 10 * g for g in range(4))
++    slots = torch.zeros(4, 6, dtype=torch.int64)
++    # the runner's slots are a paged cache's (table[position // 8]): not the ring's, whose block is table[0]
++    slots[3] = 33 * 8 + torch.arange(6) % 8
++    ib = NS(num_reqs=1, num_tokens=6, seq_lens_cpu_upper_bound=np.array([100]),
++            query_start_loc=torch.tensor([0, 6, 0]))
++    return ib, tables, slots, groups
++
++
++def test_a_taken_batch_reads_the_runner_tables_not_the_builders():
++    s = seam()
++    ib, tables, slots, groups = step_model(s)
++    assert s.step_metadata(ib, tables, slots, groups) is None  # no batch taken: vLLM builds its metadata
++    assert s.takes(batch())
++    assert s.step_metadata(ib, tables, slots, groups) == {}  # a served step reads no attention metadata
++    windows, compressed, states, table_rows = s.inputs
++    assert [w.shape[1] for w in windows] == [16, 16, 16]  # the 32-token kernel blocks of 64-token blocks
++    assert windows[0] is windows[2] and groups[0][0].mapped == 1  # a group's table is mapped once a step
++    # a request's ring is the first block of its row of the state cache's table (not the runner's slot)
++    assert compressed[0] is tables[2] and states[0] is tables[3] and int(states[0][0, 0]) == 31
++    assert table_rows.tolist() == [0] * 6 and s.input_batch is ib
++
++
++def test_check_mode_keeps_vllm_metadata_beside_the_step():
++    s = seam()
++    s.check = True
++    ib, tables, slots, groups = step_model(s)
++    assert s.takes(batch())
++    assert s.step_metadata(ib, tables, slots, groups) is None and s.inputs is not None
++
++
++def test_tables_the_kernel_cannot_address_leave_the_regular_path():
++    s = seam()
++    ib, tables, slots, groups = step_model(s)
++    groups[2] = [Group(2, ["L0.attn"])]
++    groups.append([Group(4, ["L0.index"])])  # the index cache in a cache group of its own
++    tables = (*tables, tables[2].clone())
++    slots = torch.cat([slots, slots[:1]])
++    assert s.takes(batch())
++    assert s.step_metadata(ib, tables, slots, groups) is None
++    assert "not one cache group" in s.off and S.serving() is None and s.inputs is None
++    assert not s.takes(batch())
++
++
++def test_a_step_declined_in_the_forward_falls_back_on_vllm_metadata():
++    """The builders a taken step skipped run when the kernel declines it after all."""
++    s = seam()
++    ib, tables, slots, groups = step_model(s)
++    assert s.takes(batch())
++    md = s.step_metadata(ib, tables, slots, groups, lambda: {"L0.swa": "built"})
++    assert md == {}
++    base = NS(forward_layers=lambda *args: ("regular", args, dict(md)))
++    ids, positions = torch.zeros(6, dtype=torch.int32), torch.zeros(5, dtype=torch.int64)  # a row short
++    out = s.forward(base, ids, positions, None, None, torch.zeros(1, 3, dtype=torch.int32))
++    assert out[0] == "regular" and out[2] == {"L0.swa": "built"} and md == {"L0.swa": "built"}
++    assert "5 rows" in s.off and s.runner.forgot == 1 and S.serving() is None and not s.takes(batch())
++
++
++def test_a_launch_refused_by_the_runner_is_the_regular_paths_step():
++    s = seam()
++    ib, tables, slots, groups = step_model(s)
++    s.sampler.sampling_states = NS(
++        max_num_reqs=4, temperature=NS(np=np.ones(4, dtype=np.float32)), top_p=NS(np=np.ones(4, dtype=np.float32)),
++        seeds=NS(np=np.zeros(4, dtype=np.int64)), seeds_set=np.zeros(4, dtype=bool),
++        draft_temperature=NS(np=np.ones(4, dtype=np.float32)),
++    )
++
++    def refuse(*args, **kwargs):
++        from vllm.models.deepseek_v41.amd.mono.gfx1250.weights import MonoUnsupported
++
++        raise MonoUnsupported("step inputs: ids torch.int64")
++
++    s.runner.step = refuse
++    assert s.takes(batch())
++    md = s.step_metadata(ib, tables, slots, groups, lambda: {"L0.swa": "built"})
++    base = NS(forward_layers=lambda *args: "regular")
++    ids, positions = torch.zeros(6, dtype=torch.int64), torch.zeros(6, dtype=torch.int64)
++    assert s.forward(base, ids, positions, None, None, torch.zeros(1, 3, dtype=torch.int32)) == "regular"
++    assert md == {"L0.swa": "built"} and "step inputs" in s.off
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+new file mode 100644
+index 0000000..b6c66a5
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+@@ -0,0 +1,256 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's pointer tables over vLLM's caches (`tables`). Host-only:
++stand-in modules with CPU tensors, the weight layouts stubbed (they have
++their own tests), no launch."""
++
++import importlib
++from types import SimpleNamespace as NS
++
++import pytest
++import torch
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import buffers as B  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import tables as TB  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.plan import width_plan as WP  # noqa: E402
++
++P = "vllm.models.deepseek_v41.amd.mono.gfx1250.kernels."
++K = {n: importlib.import_module(P + n) for n in (
++    "device attention front moe draft_ctx head sample_common sample markov tail step prep").split()}
++M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
++NL, NDR = D.LAYERS, D.DRAFT_LAYERS
++RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0] * NDR
++KV_SOURCES, INDEX_SOURCES, CANDIDATES, ENGRAM = (2, 8, 14, 20), (2, 8, 14, 20, 26, 32), 20, (1, 14)
++ES = M.ES
++CONFIG = NS(compress_ratios=RATIOS, kv_source_layer_ids=KV_SOURCES,
++            index_source_layer_ids=INDEX_SOURCES, candidate_source_layer_id=CANDIDATES)
++BLOCKS = 4
++
++
++def small(n=64, dtype=torch.uint8):
++    return torch.zeros(n, dtype=dtype)
++
++
++def cache(records, record):
++    return NS(kv_cache=torch.zeros(BLOCKS, records, record, dtype=torch.uint8))
++
++
++def model(kv_rec="fp4", main_records=64):
++    index = {s: NS(k_cache=cache(main_records, TB.INDEX_RECORD)) for s in KV_SOURCES}
++    layers = []
++    for i in range(NL + NDR):
++        target = i < NL
++        ratio = RATIOS[i] if target else 0
++        attn = NS(
++            layer_id=i, compress_ratio=ratio, indexer=None, compressor=None,
++            rotary_emb=NS(cos_sin_cache=torch.zeros(256, D.RCS)),
++            swa_cache_layer=cache(32, TB.WINDOW_RECORD[kv_rec]),
++        )
++        if target and i in INDEX_SOURCES:
++            attn.indexer = index.get(i) or NS(k_cache=None)
++        if target and i in KV_SOURCES:
++            attn.kv_cache = torch.zeros(BLOCKS, main_records, TB.MAIN_RECORD[kv_rec], dtype=torch.uint8)
++            attn.compressor = NS(state_cache=NS(kv_cache=torch.zeros(BLOCKS, D.RING, 2 * D.KV_DIM)))
++        quant = NS(mxfp4_backend="flydsl")
++        ffn = NS(experts=NS(routed_experts=NS(quant_method=quant)), shared_experts=NS())
++        layers.append(NS(attn=attn, ffn=ffn, engram=engram(ENGRAM.index(i)) if target and i in ENGRAM else None))
++    return NS(layers=layers[:NL], norm=NS(), engram_hash=hash_state()), NS(layers=layers[NL:], norm=NS())
++
++
++def engram(index, rank=0, rows=16):
++    """An Engram layer's module: this rank's shard of its table (FP8 rows, a scale a 32 of them)."""
++    table = NS(
++        weight=torch.empty(rows, TB.ENGRAM_ROW, dtype=torch.float8_e4m3fn),
++        weight_scale_inv=torch.zeros(rows, TB.ENGRAM_ROW // 32, dtype=torch.uint8),
++        cpu_offload=False, packed_fp4=False, dp_size=1, peer_rows=0,
++        part_n_hash_cols=ES.HPR, head_start=rank * ES.HPR, vocab_start_idx=1000 * (index + 1),
++    )
++    return NS(embed_tokens=table, layer_hash_index=index)
++
++
++def hash_state():
++    """vLLM's `NgramHashState`: a multiplier a (layer, lookback), a size and an offset a (layer, column)."""
++    return NS(
++        multipliers=torch.arange(2 * ES.NGR, dtype=torch.int64).view(2, ES.NGR) * 2 + 1,
++        primes=torch.arange(2 * ES.NCOL).view(2, ES.NGR - 1, ES.NHC) + 100,
++        offsets=torch.arange(2 * ES.NCOL).view(2, ES.NCOL) * 10,
++        lookback_depth=ES.NGR - 1, token_map=torch.arange(64, dtype=torch.int32), pad_id=5,
++    )
++
++
++@pytest.fixture
++def stub_weights(monkeypatch):
++    names = {
++        "layer_row": "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gatef "
++                     "gbias afnh afnl ahsc ahbs anw",
++        "attention_front": "afnh afnl ahsc ahbs anw",
++        "routed_experts": "mw13 ms13 mw2 ms2",
++        "indexer": "iqw iqws iww",
++        "compressor": "cwkv cnw cape cwk cknw",
++        "engram": "engw engws enggw",
++        "tail": "emb hw mw1 mw2 mpw mps mnw wkv0 wkv1 wkv2 wks0 wks1 wks2 knw0 knw1 knw2",
++    }
++    for fn, keys in names.items():
++        monkeypatch.setattr(TB.W, fn, lambda *a, _k=keys, **kw: {k: small() for k in _k.split()})
++    monkeypatch.setattr(TB.W, "shared_plane", lambda *a: small())
++    monkeypatch.setattr(TB.W, "noise_row", lambda *a: small())
++
++
++def scratch():
++    names = {k for k, r in {**B.FPTRS_ROLE, **B.ATAB_ROLE, **B.TPTRS_ROLE, **B.CTPTRS_ROLE}.items() if r == B.SCRATCH}
++    return {k: small(ES.NSLOT * ES.LW * 8 if k == "englook" else 64) for k in names}
++
++
++def tables(target, draft, kv_rec="fp4"):
++    return TB.StepTables(K, target, NS(), draft, CONFIG, scratch(), [0x1000 * (r + 1) for r in range(D.TP)],
++                         0, None, kv_rec, "flydsl", 0)
++
++
++def block_tables(words=8):
++    return ([torch.zeros(D.MAX_REQ, words, dtype=torch.int32) for _ in range(NL + NDR)],
++            {s: torch.zeros(D.MAX_REQ, words, dtype=torch.int32) for s in KV_SOURCES})
++
++
++def row(t, Ly):
++    return dict(zip(M.LKEYS, t.rows[Ly]))
++
++
++def test_the_layer_plans_follow_the_checkpoint_topology():
++    plans = TB.layer_plans(RATIOS, KV_SOURCES, INDEX_SOURCES, CANDIDATES, ENGRAM)
++    assert [p.lflags for p in plans[:3]] == [128 | 512, 0, 1 | 8 | 2]  # Engram next: its lookup and kv at the entry
++    assert plans[13].lflags == 128 | 512
++    assert plans[20].lflags == 1 | 8 | 2 | 4 | 32  # ratio 1 source, the candidates' producer
++    assert plans[26].lflags == 1 | 8 | 64 and plans[26].kv_owner == 20 and plans[26].topk_owner == 26
++    assert plans[19].lflags == 0 and (plans[19].kv_owner, plans[19].topk_owner) == (14, 14)
++    assert plans[39].topk_owner == 32
++    with pytest.raises(TB.MonoUnsupported, match="another ratio"):
++        TB.layer_plans(RATIOS, KV_SOURCES, (2, 8, 14), CANDIDATES, ENGRAM)
++
++
++@pytest.mark.parametrize("kv_rec", ["fp8", "fp4"])
++def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
++    target, draft = model(kv_rec)
++    t = tables(target, draft, kv_rec)
++    assert len(t.rows) == NL + NDR + 2 and all(len(r) == len(M.LKEYS) for r in t.rows)
++    assert t.fptab.numel() == len(M.FPTRS) + len(M.ATAB) + len(t.rows) * len(M.LKEYS)
++    assert not any(v == 0 for v in t.tp.tolist())
++    r5, a5 = row(t, 5), target.layers[5].attn
++    assert r5["wkv"] == a5.swa_cache_layer.kv_cache.data_ptr()
++    assert r5["wstr"] == 32 * TB.WINDOW_RECORD[kv_rec]
++    assert r5["rcos"] == a5.rotary_emb.cos_sin_cache.data_ptr()
++    # a consuming layer reads its sources: layer 2's compressed cache and selection
++    assert r5["mkv"] == target.layers[2].attn.kv_cache.data_ptr()
++    assert (r5["mstr"], r5["msh"]) == (64 * TB.MAIN_RECORD[kv_rec], 6)
++    assert r5["ksel"] == t.irow[2].data_ptr() and r5["knsel"] == t.step["ibound2"].data_ptr()
++    assert r5["ibat"] == 0 and r5["lflags"] == WP.lflags_switches(5, NL, NDR)  # it runs no scorer: the switch bits only
++    r2, a2 = row(t, 2), target.layers[2].attn
++    assert r2["iplane"] == r2["cplane"] == a2.indexer.k_cache.kv_cache.data_ptr()
++    assert (r2["istr"], r2["irpp"], r2["cprow"], r2["crpp"]) == (64 * TB.INDEX_RECORD, 64, 64, 64)
++    state = a2.compressor.state_cache.kv_cache
++    assert r2["ckv"] == state.data_ptr() and r2["cscore"] == state.data_ptr() + 4 * D.KV_DIM
++    assert r2["cstate"] == D.RING * 2 * D.KV_DIM * 4
++    assert r2["slots"] == t.step["slots2"].data_ptr() != row(t, 8)["slots"]
++    # ratio 1 keeps no ring; a REINDEX layer scores its kv source's keys
++    assert row(t, 20)["cstate"] == 0
++    assert row(t, 26)["iplane"] == target.layers[20].attn.indexer.k_cache.kv_cache.data_ptr()
++    assert row(t, 26)["isel"] == t.isel[26].data_ptr()
++    # window-only layers and the draft's: the step's window keys
++    assert row(t, 0)["ksel"] == t.step["ksel"].data_ptr() and row(t, 0)["mkv"] == 0
++    assert row(t, NL + 1)["ksel"] == t.step["ksel_d"].data_ptr() + B.T_MAX * 512 * 4
++    assert [row(t, Ly)["lflags"] & 16 for Ly in range(NL - 5, NL)] == [0, 16, 16, 16, 0]
++    # the row before an Engram layer holds its weights; the entry looks its rows up (no staged embeddings)
++    assert row(t, 0)["engw"] == t.engram[1]["engw"].data_ptr() and row(t, 0)["engemb"] == 0
++    assert row(t, 1)["engw"] == 0
++    # the entries: layer 0's and draft layer 0's caches, no layer flags (their rows' switch bits only)
++    for entry, block in ((TB.ENTRY_TARGET, 0), (TB.ENTRY_DRAFT, NL)):
++        assert row(t, entry)["wkv"] == row(t, block)["wkv"]
++        assert row(t, entry)["lflags"] == WP.lflags_switches(entry, NL, NDR)
++
++
++def test_a_step_binds_its_block_tables_once(stub_weights):
++    target, draft = model()
++    t = tables(target, draft)
++    wins, mains = block_tables()
++    assert t.bind_step(wins, mains) and not t.bind_step(wins, mains)
++    assert (row(t, 7)["wbt"], row(t, 7)["wbts"]) == (wins[7].data_ptr(), 8)
++    assert row(t, TB.ENTRY_DRAFT)["wbt"] == wins[NL].data_ptr()
++    assert (row(t, 26)["btab"], row(t, 26)["bstride"]) == (mains[20].data_ptr(), 8)
++    ctx = dict(zip(CX.CTPTRS, t.ctxtab.tolist()))
++    assert ctx["wd1"] == draft.layers[1].attn.swa_cache_layer.kv_cache.data_ptr()
++    assert ctx["ws1"] == wins[NL + 1].data_ptr()
++    assert t.step["ctx_geom"].tolist() == [32 * TB.WINDOW_RECORD["fp4"]] * 3 + [8] * 3
++    at = len(M.FPTRS) + len(M.ATAB) + 7 * len(M.LKEYS) + M.LKEYS.index("wbt")
++    assert t.fptab[at].item() == wins[7].data_ptr()
++    # a moved table (vLLM rebuilt its metadata) is bound again
++    wins[7] = torch.zeros(D.MAX_REQ, 16, dtype=torch.int32)
++    assert t.bind_step(wins, mains) and row(t, 7)["wbts"] == 16
++    wins[3] = wins[3].long()
++    with pytest.raises(TB.MonoUnsupported, match="layer 3 window block table"):
++        t.bind_step(wins, mains)
++
++
++def test_the_address_map_places_a_cache_address(stub_weights):
++    target, draft = model()
++    t = tables(target, draft)
++    cache = target.layers[8].attn.indexer.k_cache.kv_cache
++    inside = cache.data_ptr() + 100
++    hits = [name for lo, hi, name in t.address_map() if lo <= inside < hi]
++    assert hits == [f"cache.index[8] {tuple(cache.shape)} torch.uint8"]
++    names = [name.split()[0] for _, _, name in t.address_map()]
++    assert {"tp.xh", "fp.kmeta", "sel[2]", "cache.window[42]", "cache.state[2]"} <= set(names)
++    assert "cache.state[20]" not in names  # ratio 1 keeps no ring
++
++
++def test_a_cache_the_kernel_cannot_address_is_refused(stub_weights):
++    target, draft = model("fp8")
++    with pytest.raises(TB.MonoUnsupported, match="528-byte records"):
++        tables(target, draft, "fp4")
++    target, draft = model(main_records=48)
++    with pytest.raises(TB.MonoUnsupported, match="not a power of two"):
++        tables(target, draft)
++    target, draft = model()
++    c = target.layers[4].attn.swa_cache_layer
++    c.kv_cache = torch.zeros(BLOCKS * 32 * D.REC_WIN_V41 + 8, dtype=torch.uint8)[8:].view(BLOCKS, 32, -1)
++    with pytest.raises(TB.MonoUnsupported, match="not 16-byte aligned"):
++        tables(target, draft)
++    target, draft = model()
++    target.layers[9].attn.compress_ratio = 1
++    with pytest.raises(TB.MonoUnsupported, match="layer 9 is not the checkpoint's topology"):
++        tables(target, draft)
++
++
++def test_the_entry_looks_engram_up_in_this_ranks_shard(stub_weights):
++    target, draft = model()
++    sc = scratch()
++    t = TB.StepTables(K, target, NS(), draft, CONFIG, sc, [0x1000 * (r + 1) for r in range(D.TP)],
++                      0, None, "fp4", "flydsl", 0)
++    look = sc["englook"].view(torch.int64).view(ES.NSLOT, ES.LW)
++    hs = target.engram_hash
++    for slot, layer in enumerate(ENGRAM):
++        table = target.layers[layer].engram.embed_tokens
++        assert look[slot, ES.LW_MULT : ES.LW_MULT + ES.NGR].tolist() == hs.multipliers[slot].tolist()
++        assert look[slot, ES.LW_SIZE : ES.LW_SIZE + ES.NCOL].tolist() == hs.primes[slot].flatten().tolist()
++        assert look[slot, ES.LW_OFF : ES.LW_OFF + ES.NCOL].tolist() == hs.offsets[slot].tolist()
++        assert (int(look[slot, ES.LW_PAD]), int(look[slot, ES.LW_ROW0])) == (5, 1000 * (slot + 1))
++        assert int(look[slot, ES.LW_WP]) == table.weight.data_ptr()
++        assert int(look[slot, ES.LW_SP]) == table.weight_scale_inv.data_ptr()
++        assert int(look[slot, ES.LW_SNAP]) == t.step["snap"].data_ptr()
++    assert t.step["snap"].numel() == B.T_MAX * ES.NGR and t.lookup["depth"] == 3
++
++
++@pytest.mark.parametrize(
++    ("change", "why"),
++    [
++        (lambda tab: setattr(tab, "cpu_offload", True), "host memory"),
++        (lambda tab: setattr(tab, "head_start", ES.HPR), "columns"),
++        (lambda tab: setattr(tab, "weight", torch.zeros(16, 128, dtype=torch.uint8)), "Engram table"),
++    ],
++)
++def test_an_engram_table_the_entry_cannot_read_is_refused(stub_weights, change, why):
++    target, draft = model()
++    change(target.layers[ENGRAM[1]].engram.embed_tokens)
++    with pytest.raises(TB.MonoUnsupported, match=why):
++        tables(target, draft)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_weights.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_weights.py
+new file mode 100644
+index 0000000..3b04890
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_weights.py
+@@ -0,0 +1,139 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's weight layouts (`weights`) and buffer catalog
++(`buffers`). Host-only: CPU tensors, no launch."""
++
++import importlib
++from types import SimpleNamespace as NS
++
++import numpy as np
++import pytest
++import torch
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import records as R
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import weights as W
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
++
++g = torch.Generator().manual_seed(0)
++
++
++def fp8_linear(rows, k):
++    return NS(
++        weight=torch.randint(0, 255, (rows, k), dtype=torch.uint8, generator=g).view(
++            torch.float8_e4m3fn
++        ),
++        weight_scale=torch.randint(100, 140, (rows // 32, k // 32), dtype=torch.uint8, generator=g),
++    )
++
++
++def test_an_mxfp8_linear_is_read_in_place():
++    lin = fp8_linear(64, 128)
++    w, s = W.fp8_rows(lin, 64, 128, "x")
++    assert w.dtype == s.dtype == torch.uint8
++    assert w.data_ptr() == lin.weight.data_ptr() and s.data_ptr() == lin.weight_scale.data_ptr()
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        lambda l: setattr(l, "weight", l.weight.view(torch.uint8).float().to(torch.bfloat16)),
++        lambda l: setattr(l, "weight", l.weight[:32]),
++        lambda l: setattr(l, "weight_scale", l.weight_scale[:, :2]),
++        lambda l: setattr(l, "weight_scale", None),
++        lambda l: setattr(l, "weight_is_preshuffled", True),
++        lambda l: setattr(l, "weight", l.weight.t()),
++    ],
++)
++def test_any_other_linear_layout_is_refused(change):
++    lin = fp8_linear(64, 128)
++    change(lin)
++    with pytest.raises(W.MonoUnsupported):
++        W.fp8_rows(lin, 64, 128, "x")
++
++
++def test_hi_lo_splits_an_fp32_mix_and_pads_it():
++    fn = torch.randn(24, 4 * D.HID, generator=g)
++    hi, lo = W.hi_lo(fn)
++    assert hi.shape == lo.shape == (W.FN_ROWS * D.HID,) and hi.dtype == torch.bfloat16
++    n = fn.numel()
++    assert not hi[n:].any() and not lo[n:].any()
++    err = (hi[:n].float() + lo[:n].float() - fn.reshape(-1)).abs()
++    # two bf16 terms: the residual of a residual, 2^-16 of the value at most
++    assert (err <= fn.reshape(-1).abs() * 2.0**-15 + 1e-30).all()
++    with pytest.raises(W.MonoUnsupported):
++        W.hi_lo(torch.zeros(W.FN_ROWS * D.HID + 1))
++
++
++def test_the_routed_experts_are_read_in_place_or_refused():
++    e = NS(**{name: torch.zeros((4, *shape), dtype=torch.uint8) for name, shape in W.ROUTED.values()})
++    out = W.routed_experts(e, "flydsl", "flydsl")
++    assert {k: v.data_ptr() for k, v in out.items()} == {
++        k: getattr(e, name).data_ptr() for k, (name, _) in W.ROUTED.items()
++    }
++    with pytest.raises(W.MonoUnsupported, match="not flydsl"):
++        W.routed_experts(e, "triton", "flydsl")
++    # the Triton W4A4 backend pads a rank's 576 columns to 768, not 640
++    e.w13_weight = torch.zeros(4, 2 * 768, D.HID // 2, dtype=torch.uint8)
++    with pytest.raises(W.MonoUnsupported, match="w13_weight"):
++        W.routed_experts(e, "flydsl", "flydsl")
++    assert W.ROUTED["mw13"][1] == (1280, 2560) and D.MOE_IPAD == 640
++
++
++def test_the_shared_plane_holds_every_weight_byte_once():
++    I, H = D.MOE_I, D.HID
++    gate_up = torch.randint(1, 255, (2 * I, H), dtype=torch.uint8, generator=g)
++    gus = torch.randint(100, 140, (2 * I // 32, H // 32), dtype=torch.uint8, generator=g)
++    down = torch.randint(1, 255, (H, I), dtype=torch.uint8, generator=g)
++    ds = torch.randint(100, 140, (H // 32, I // 32), dtype=torch.uint8, generator=g)
++    plane = W.pack_shared(gate_up, gus, down, ds)
++    assert plane.shape == (W.EXPU, W.UNIT8)
++    ug_units = W.NUG * W.UGU
++    ug = plane[:ug_units, :2048].reshape(-1)
++    assert torch.equal(torch.bincount(ug, minlength=256), torch.bincount(gate_up.reshape(-1), minlength=256))
++    # the down's K is padded from I to MOE_IPAD with zero weights (scale 1.0)
++    dn = plane[ug_units:, :2048].reshape(-1)
++    counts = torch.bincount(dn, minlength=256)
++    want = torch.bincount(down.reshape(-1), minlength=256)
++    assert torch.equal(counts[1:], want[1:]) and counts[0] == H * (D.MOE_IPAD - I)
++    scales = plane[ug_units:, 2048:].reshape(-1)
++    assert int((scales == 127).sum()) >= H // 16 * W.DNU * 32 * 4 * (D.MOE_IPAD - I) // D.MOE_IPAD
++
++
++def test_the_head_tiles_are_the_shards_mxfp8():
++    v, h = 64, 256
++    w = (torch.randn(v, h, generator=g) * torch.exp2(torch.randint(-6, 4, (v, 1), generator=g))).to(
++        torch.bfloat16
++    )
++    tiles = W.tile_head(w).view(v // 16, h // 128, 2112).numpy()
++    wf = w.float().numpy()
++    for tile in range(v // 16):
++        for step in range(h // 128):
++            unit = tiles[tile, step]
++            codes = unit[2048:].reshape(16, 4)
++            for lane in (0, 5, 16, 31):
++                row, half = lane % 16, lane // 16
++                for c in range(4):
++                    cols = step * 128 + half * 16 + c * 32 + np.arange(16)
++                    block = (cols[0] - step * 128) // 32
++                    code = int(codes[row, block])
++                    got = R.e4m3_decode(unit[lane * 64 + c * 16 : lane * 64 + c * 16 + 16], np.full(16, code))
++                    ref = wf[tile * 16 + row, cols]
++                    amax = np.abs(wf[tile * 16 + row, step * 128 + block * 32 : step * 128 + block * 32 + 32]).max()
++                    assert code == max(1, min(254, int(np.ceil(np.log2(max(amax, 1e-10) / 448.0))) + 127))
++                    assert np.abs(got - ref).max() <= amax / 16 + 1e-12
++
++
++def test_the_catalog_classifies_every_table_name_and_sizes_the_scratch():
++    pytest.importorskip("flydsl")
++    from vllm.models.deepseek_v41.amd.mono.gfx1250 import buffers as B
++
++    P = "vllm.models.deepseek_v41.amd.mono.gfx1250.kernels."
++    K = {n: importlib.import_module(P + n) for n in (
++        "device attention front moe draft_ctx head sample_common sample markov tail step").split()}
++    assert B.check_catalog(K) == []
++    M = K["step"]
++    assert [k for k in M.LKEYS if k not in B.LKEYS_ROLE] == []
++    sizes = B.scratch_bytes(K, D.LAYERS + D.DRAFT_LAYERS)
++    assert all(isinstance(v, int) and v > 0 for v in sizes.values())
++    assert B.ILW == 1 << 20  # contexts up to 1M tokens
++    assert (B.T_MAX, B.TD_MAX) == (D.MAX_REQ * 6, D.MAX_REQ * 5) and B.T_MAX == D.SERVE_MAX_ROWS
+-- 
+2.43.0
+
