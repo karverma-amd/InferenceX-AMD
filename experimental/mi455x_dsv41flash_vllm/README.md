@@ -54,6 +54,7 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 | 0004 | `--monokernel` on gfx1250: the seam with vLLM's model runner, sampler and DSpark proposer |
 | 0005 | Host-only tests |
 | 0006 | The regular path's side of the `nvfp4_ds_mla` KV cache on gfx1250 (inert unless that dtype is asked for; not validated on a GPU with the kernel) |
+| 0007 | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, and opt-in cluster rotation (`ROTATION`). Host-tested and compile-checked only, not yet measured on a GPU |
 
 ### Pull requests
 
@@ -88,6 +89,9 @@ MONO=1 SYNTHETIC=0 CHECK=1 ./serve.sh       # check mode: vLLM's regular forward
 | `DRAFT_TSCALE` | unset | vLLM's `draft_temperature_scale` (ATOM's recipe uses 0.85 at C1; no measurable gain here) |
 | `CHECK` | 0 | 1: check mode (slow; logs the kernel's distance from the regular forward and top-token agreement) |
 | `TIMELINE` | unset | A path prefix: per-step CSV a rank. It waits for every launch, so its idle column is not a real run's |
+| `ROTATION` | off | The step kernel's cluster rotation (0007): `vote` picks each request's rotation from its first 5 steps' CTA start stamps (ATOM's default); `0`..`3` fixes one (A/B arms). Off builds the kernel unchanged |
+| `ATOM_ENV` | 0 | 1 adds the runtime environment of ATOM's C1 job: `HSA_ENABLE_SDMA=1`, `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1`, `HSA_USE_SVM=1`, `HSA_XNACK=1`, `OMP_NUM_THREADS=4`, GC threshold 20000,50,50 (`GC_THRESHOLD` sets it alone) |
+| `EXTRA_ENV` | unset | More container environment, `"K=V K2=V2"` |
 | `NAME`, `OUT`, `GPUS`, `PORT`, `TP`, `IMAGE`, `MODEL` | | Container name, run directory, devices, port, TP size, image, model path |
 
 The deployment the kernel serves is the one `serve.sh` starts: TP4, one request (`--max-num-seqs 1`),

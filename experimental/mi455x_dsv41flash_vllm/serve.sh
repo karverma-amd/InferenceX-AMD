@@ -15,6 +15,7 @@
 #   MONO=1 ./serve.sh                 # TP4 C1 with mono decode (FP8 KV cache, fp8_ds_mla)
 #   MONO=1 CHECK=1 SYNTHETIC=0 ./serve.sh   # regular forward before each served step, distance logged
 #   MONO=1 TIMELINE=/out/step ./serve.sh    # each served step's target-launch GPU time, a file a rank
+#   MONO=1 ROTATION=vote ATOM_ENV=1 ./serve.sh   # ATOM's cluster rotation and runtime environment (A/B)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
@@ -37,6 +38,17 @@ fi
 CHECK=${CHECK:-0}
 TIMELINE=${TIMELINE:-}
 EXTRA_ENV=${EXTRA_ENV:-}         # more container environment, "K=V K2=V2" (experiments)
+# ROTATION: the step kernel's cluster rotation (ROCm/ATOM #4542): off (default), vote, or a fixed 0..3 (A/B arms)
+ROTATION=${ROTATION:-off}
+# ATOM_ENV=1: the runtime environment of ATOM's MI455X C1 job on top of this one (A/B experiments): SDMA copies (not
+# blit kernels queued behind the step), async scratch reclaim, SVM / XNACK, 4 OpenMP threads, Python GC threshold
+ATOM_ENV=${ATOM_ENV:-0}
+GC_THRESHOLD=${GC_THRESHOLD:-}   # "gen0,gen1,gen2" for every Python process in the container (a .pth: the image's
+                                 # /usr/lib/python3.14/sitecustomize.py shadows one in site-packages)
+if [ "$ATOM_ENV" = 1 ]; then
+  EXTRA_ENV="HSA_ENABLE_SDMA=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1 HSA_USE_SVM=1 HSA_XNACK=1 OMP_NUM_THREADS=4 $EXTRA_ENV"
+  GC_THRESHOLD=${GC_THRESHOLD:-20000,50,50}
+fi
 ENVS=""
 for kv in $EXTRA_ENV; do ENVS+=" -e $kv"; done
 # The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' with block size 128 is
@@ -70,12 +82,17 @@ docker run -d --name "$NAME" \
   -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
   -e VLLM_USE_RUST_FRONTEND=1 -e OMP_NUM_THREADS=1 -e PYTHONUNBUFFERED=1 -e VLLM_PORT=20000 \
   -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_CHECK_MAP=/out/step -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
+  -e VLLM_DSV41_MONO_ROTATION="$ROTATION" \
   $ENVS --entrypoint bash "$IMAGE" -lc "
     set -eo pipefail
     SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
     for p in \$(ls /patches/*.patch 2>/dev/null | sort); do
       echo \"applying \$p\"; (cd \"\$SITE\" && git apply --include='vllm/*' -p1 \"\$p\")
     done 2>&1 | tee /out/patches.log
+    if [ -n '$GC_THRESHOLD' ]; then
+      echo 'import gc; gc.set_threshold($GC_THRESHOLD)' > \"\$SITE/zz_gc_threshold.pth\"
+      echo 'gc threshold $GC_THRESHOLD' | tee -a /out/patches.log
+    fi
     vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
       --host 0.0.0.0 --port $PORT --tensor-parallel-size $TP \
       --language-model-only --tokenizer-mode deepseek_v41 \
