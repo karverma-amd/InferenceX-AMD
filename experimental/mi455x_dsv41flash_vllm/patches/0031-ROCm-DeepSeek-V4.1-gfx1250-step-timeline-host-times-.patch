@@ -1,0 +1,133 @@
+From 7b093e7ec158b3e9f08e550e612f5a32223d7ad0 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 03:49:32 +0000
+Subject: [PATCH 31/31] [ROCm][DeepSeek-V4.1] gfx1250 step timeline: host times
+ beside the kernel's stamps
+
+Each served step's GPU idle time before it, and the target and draft
+launches from issue to completion on the host, next to the layers' and
+the target launch's time by the kernel's stamps.
+---
+ .../amd/test_gfx1250_step_runner.py           |  5 ++-
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 44 +++++++++++--------
+ 2 files changed, 28 insertions(+), 21 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index a464f4a..57db657 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -46,8 +46,9 @@ def test_the_step_times_read_the_stamps():
+ def test_the_timeline_is_a_file_a_rank_when_asked(tmp_path):
+     assert R.open_timeline(None, 0) is None and R.open_timeline("", 0) is None
+     f = R.open_timeline(str(tmp_path / "step"), 2)
+-    f.write("1,2.0000,2.3000\n")
+-    assert (tmp_path / "step.rank2.csv").read_text() == "step,layers_ms,target_ms\n1,2.0000,2.3000\n"
++    f.write("1,0.5,2.4,1.0,2.0,2.3\n")
++    text = (tmp_path / "step.rank2.csv").read_text()
++    assert text == "step,idle_ms,target_host_ms,draft_host_ms,layers_ms,target_ms\n1,0.5,2.4,1.0,2.0,2.3\n"
+     f.close()
+ 
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 4842164..b7d0a9b 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -22,9 +22,12 @@ come) is counted in the kernel's scratch; the count is read a launch late and
+ `StepTimeout` raised: the outputs of a step computed on stale data are not
+ valid.
+ 
+-`VLLM_DSV41_MONO_TIMELINE=<prefix>` writes each served step's GPU times (the
+-40 layers, the whole target launch) to `<prefix>.rank<r>.csv`, from the stamps
+-the launch leaves.
++`VLLM_DSV41_MONO_TIMELINE=<prefix>` writes each served step's times to
++`<prefix>.rank<r>.csv`: the host's (how long the GPU sat idle before the step,
++the target and the draft launch from issue to completion) and the kernel's
++own (the 40 layers and the whole target launch by its stamps). It waits for
++each launch, so it is a diagnostic mode: the step's outputs no longer overlap
++the draft launch.
+ """
+ 
+ import contextlib
+@@ -113,7 +116,7 @@ def open_timeline(prefix: str | None, rank: int):
+     if not prefix:
+         return None
+     f = open(f"{prefix}.rank{rank}.csv", "w", buffering=1)
+-    f.write("step,layers_ms,target_ms\n")
++    f.write("step,idle_ms,target_host_ms,draft_host_ms,layers_ms,target_ms\n")
+     return f
+ 
+ 
+@@ -194,9 +197,7 @@ class StepRunner:
+         self.output_stream = torch.cuda.Stream()
+         self._watch = PollWatch(self.rank, torch.empty(2, dtype=torch.int32, pin_memory=True), torch.cuda.Event())
+         self._timeline = open_timeline(os.environ.get(TIMELINE_ENV), self.rank)
+-        self._stamps_host = torch.zeros(D.CTAS * ST_SLOTS, dtype=torch.int64, pin_memory=True)
+-        self._stamps_ready = torch.cuda.Event()
+-        self._stamps_owed = False
++        self._t_done: float | None = None  # when the last timed step's draft launch completed
+         self._steps = 0
+         t0 = time.perf_counter()
+         self.launchers = self._build()
+@@ -272,12 +273,6 @@ class StepRunner:
+         """`inputs.step_refusal` of a step over these block tables."""
+         return step_refusal(rows, end, min(t.shape[1] for t in window_tables))
+ 
+-    def _timeline_row(self) -> None:
+-        """The previous step's times, from the stamps copied behind its target launch."""
+-        if self._stamps_owed and self._stamps_ready.query():
+-            self._stamps_owed = False
+-            layers, target = step_ms(self._stamps_host.numpy().reshape(D.CTAS, ST_SLOTS))
+-            self._timeline.write(f"{self._steps},{layers:.4f},{target:.4f}\n")
+ 
+     def _fill(self, input_ids, positions, table_rows, state_blocks) -> None:
+         """The step buffers of one step, from fixed addresses, on the current stream."""
+@@ -321,8 +316,10 @@ class StepRunner:
+                 raise MonoUnsupported(f"engram layer {k}: rows {tuple(e.shape)} {e.dtype}")
+         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
+         self._watch.check(self.scratch["cyc"].view(torch.int32)[:2])
+-        if self._timeline is not None:
+-            self._timeline_row()
++        timed = self._timeline is not None
++        if timed:
++            torch.cuda.synchronize()
++            t_issue = time.perf_counter()
+         self.sampling.fill(req_ids, temperatures, top_ps, seeds)
+         self.tables.bind_step(window_tables, compressed_tables)
+         tensors = [input_ids, positions, table_rows, *state_blocks.values()]
+@@ -348,9 +345,22 @@ class StepRunner:
+             self._seen = key
+             first()
+         self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
++        if timed:
++            self._ev_target.synchronize()
++            t_target = time.perf_counter()
++            layers, target = step_ms(self.scratch["st"].view(torch.int64).view(D.CTAS, ST_SLOTS).cpu().numpy())
+         self._launch(1, (*self._launch_args(), torch.cuda.current_stream()))
+         self._steps += 1
+         self.sampling.launched()
++        if timed:
++            torch.cuda.synchronize()
++            t_draft = time.perf_counter()
++            idle = 0.0 if self._t_done is None else (t_issue - self._t_done) * 1e3
++            self._t_done = t_draft
++            self._timeline.write(
++                f"{self._steps},{idle:.4f},{(t_target - t_issue) * 1e3:.4f},{(t_draft - t_target) * 1e3:.4f},"
++                f"{layers:.4f},{target:.4f}\n"
++            )
+ 
+     def verify_outputs(self, requests: int):
+         """`(tokens [requests, 6] int32, -1 past the emitted ones; verdict
+@@ -367,10 +377,6 @@ class StepRunner:
+             )
+             verdict = self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ].view(3, D.MAX_REQ)[:, :requests].clone()
+             self.verify_ready.record()
+-            if self._timeline is not None and not self._stamps_owed:
+-                self._stamps_host.copy_(self.scratch["st"].view(torch.int64), non_blocking=True)
+-                self._stamps_ready.record()
+-                self._stamps_owed = True
+         out.record_stream(cur)
+         verdict.record_stream(cur)
+         cur.wait_event(self.verify_ready)
+-- 
+2.43.0
+

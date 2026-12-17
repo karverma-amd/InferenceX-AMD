@@ -1,7 +1,7 @@
 From c536307532ac64a3cfd8a96c9893c7bf856f48a7 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 01:20:22 +0000
-Subject: [PATCH 21/30] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: compare
+Subject: [PATCH 21/31] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: compare
  the sublayer outputs (y1, y2)
 
 ---

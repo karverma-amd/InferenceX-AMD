@@ -1,7 +1,7 @@
 From 8c7b97d256c4c991fcdd40c13422fb9566b172d1 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 03:25:58 +0000
-Subject: [PATCH 29/30] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
+Subject: [PATCH 29/31] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
  on the TP4 kernel
 
 build(trace=True) stamps every CTA's arrival at 13 stages of each layer;
