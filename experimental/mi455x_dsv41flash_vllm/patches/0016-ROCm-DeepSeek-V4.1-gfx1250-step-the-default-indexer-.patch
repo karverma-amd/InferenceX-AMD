@@ -1,0 +1,28 @@
+From 26f4572dcfdd9747690c7905ec31e2c2e980c5a1 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:32:32 +0000
+Subject: [PATCH 16/16] [ROCm][DeepSeek-V4.1] gfx1250 step: the default indexer
+ cache dtype is auto
+
+---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/config.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+index 91823a0..f93c458 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+@@ -40,7 +40,9 @@ ARCH = "gfx1250"
+ KV_CACHE_DTYPES = ("auto", "fp8", "fp8_ds_mla", "nvfp4_ds_mla")
+ """`--kv-cache-dtype` values the step is built for: those that resolve to the
+ `fp8_ds_mla` record on ROCm, and the `nvfp4_ds_mla` family."""
+-INDEXER_KV_DTYPES = (None, "fp8")
++INDEXER_KV_DTYPES = (None, "auto", "fp8")
++"""Indexer cache dtypes that are FP8 rows on gfx1250 ("auto" resolves to them;
++the binding checks the cache's 132-byte rows)."""
+ MOE_BACKEND = "aiter_flydsl_mxfp4_bf16"
+ """AITER's FlyDSL MXFP4 experts: gate/up-interleaved, shuffled w13, the layout
+ the step reads in place."""
+-- 
+2.43.0
+
