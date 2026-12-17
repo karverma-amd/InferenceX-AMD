@@ -1,7 +1,7 @@
 From 96813089ce71ea213973a5cb6d956a273311ffd7 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:32:22 +0000
-Subject: [PATCH 07/32] [ROCm][DeepSeek-V4.1] gfx1250 step: vLLM's nvfp4_ds_mla
+Subject: [PATCH 07/33] [ROCm][DeepSeek-V4.1] gfx1250 step: vLLM's nvfp4_ds_mla
  caches (FP4 KV)
 
 kv_rec "fp4": the step reads and writes vLLM's nvfp4_ds_mla family -- the

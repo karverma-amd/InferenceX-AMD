@@ -1,0 +1,1433 @@
+From 33343367db689a197cc3e8d8b19f36bd13c95732 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 05:46:48 +0000
+Subject: [PATCH 33/33] [ROCm][DeepSeek-V4.1] gfx1250 step: Engram at the
+ target entry, the inputs in one launch
+
+As ATOM's product runs the step: the target entry hashes the step's
+lookback snapshot and looks the Engram rows up in this rank's shard of
+vLLM's tables (FP8 rows, a scale a 32), then runs both Engram layers' kv
+before layer 0; the rows before the Engram layers carry step.ENG_ENTRY.
+vLLM's hash launch, two lookups and two TP gathers a step are gone from a
+served step, with the per-layer Engram kv and its device-wide hand-off.
+
+The step's inputs (rows, windows, plans, the draft context's RoPE rows,
+the sampling words, the state blocks, Engram's snapshot, the zeroed
+counters) are one launch ahead of the target (kernels/prep.py, over a
+pointer table), not ~30 tensor operations. inputs.fill_step stays their
+definition: check mode holds the launch against it on the first steps.
+---
+ .../amd/test_gfx1250_step_build.py            |  12 +-
+ .../amd/test_gfx1250_step_inputs.py           |  44 ++-
+ .../amd/test_gfx1250_step_seam.py             |  10 +-
+ .../amd/test_gfx1250_step_tables.py           |  79 ++++-
+ .../deepseek_v41/amd/mono/gfx1250/inputs.py   |  78 ++++-
+ .../amd/mono/gfx1250/kernels/prep.py          | 312 ++++++++----------
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 160 ++++++---
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 108 +++---
+ .../deepseek_v41/amd/mono/gfx1250/tables.py   |  91 ++++-
+ 9 files changed, 568 insertions(+), 326 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 58ca38b..2369348 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -17,7 +17,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.code_objects import (  # noqa: E4
+     launcher_code_objects,
+ )
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
+-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import step  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep, step  # noqa: E402
+ 
+ WIDTHS = range(C.ROWS_PER_REQ, C.MAX_ROWS + 1, C.ROWS_PER_REQ)
+ SCRATCH_BOUND = {"target": 704, "draft": 80}  # bytes a lane
+@@ -115,3 +115,13 @@ def test_a_cut_build_compiles():
+     (elf,) = launcher_code_objects(launch)
+     full, _ = build(C.ROWS_PER_REQ, "target")
+     assert len(elf) < len(launcher_code_objects(full)[0])
++
++
++def test_the_preparation_launch_compiles():
++    """The step's inputs in one launch: 3 state caches, 4-grams over a 3-token lookback window."""
++    launch = prep.build(C.ROWS_PER_REQ, C.SPEC_TOKENS, D.T_MAX, 3, 4, 3, 7, 129264, 4096, 8256, 480, 97 * 8)
++    launch(0, C.ROWS_PER_REQ, 1)
++    (elf,) = launcher_code_objects(launch)
++    assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
++    assert Q.scratch_bytes(elf) == 0
++    assert len(prep.keys(3)) == len(set(prep.keys(3)))
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+index 4b9df72..2901df1 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+@@ -20,6 +20,7 @@ def buffers():
+         "rpos": torch.zeros(T, dtype=torch.int64), "tids": z(T, 7), "dids": z(40, 7), "kmeta": z(T * 4, 7),
+         "ibat": z(T, 7), "ctx_rcos": torch.ones(T * 32), "ctx_rsin": torch.ones(T * 32),
+         "slots2": z(D.MAX_REQ, 7), "slots20": z(D.MAX_REQ, 7),
++        "snap": torch.full((T * I.NGRAM,), 7, dtype=torch.int64),
+     }
+     for r in (1, 2):
+         S.update({f"ibound{r}": z(T), f"cplan{r}": z(T * 4, 7), f"wplan{r}": z(T * 4, 7)})
+@@ -28,15 +29,54 @@ def buffers():
+     return S, scratch
+ 
+ 
++TOKEN_MAP = torch.arange(300, dtype=torch.int32) * 2  # a token's compressed id: twice the token
++PAD, DEAD = 5, 250
++
++
++def lookback(*held, table_row=3):
++    """The lookback window `[requests, 3]`: `held` in request `table_row`'s row, nothing in the others."""
++    out = torch.full((table_row + 1, 3), -1, dtype=torch.int32)
++    out[table_row] = torch.tensor(held, dtype=torch.int32)
++    return out
++
++
+ def fill(first_pos, table_row=3):
+     S, scratch = buffers()
+     pos = torch.arange(first_pos, first_pos + ROWS)
+     rope = torch.arange((first_pos + ROWS) * D.RCS, dtype=torch.float32).view(-1, D.RCS)
+-    I.fill_step(S, scratch, pos, torch.arange(100, 100 + ROWS), torch.full((ROWS,), table_row),
+-                {2: torch.tensor([5]), 20: torch.tensor([9])}, rope)
++    # a request's ring is the first block of its row of the state cache's block table
++    rings = {2: torch.tensor([[5, 6]], dtype=torch.int32), 20: torch.tensor([[9, 1]], dtype=torch.int32)}
++    I.fill_step(S, scratch, pos, torch.arange(100, 100 + ROWS), torch.full((ROWS,), table_row), rings, rope,
++                lookback(50, 51, -1, table_row=table_row), TOKEN_MAP, PAD, DEAD)
+     return S, scratch, rope
+ 
+ 
++def snapshot(first_pos, ids=None, held=(50, 51, -1)):
++    ids = torch.arange(100, 100 + ROWS) if ids is None else torch.tensor(ids)
++    return I.engram_snapshot(torch.arange(first_pos, first_pos + ROWS), ids, torch.full((ROWS,), 3),
++                             lookback(*held), TOKEN_MAP, PAD, DEAD).tolist()
++
++
++def test_the_engram_snapshot_is_each_rows_ngram():
++    snap = snapshot(1000)
++    # row 0: its token, then the window's 3 (the last not held: the pad id)
++    assert snap[0] == [200, 100, 102, PAD]
++    # row 2: the step's own 3 tokens, then the window's newest
++    assert snap[2] == [204, 202, 200, 100] and snap[5] == [210, 208, 206, 204]
++    S, _, _ = fill(1000)
++    assert S["snap"].view(T, I.NGRAM)[:ROWS].tolist() == snap and (S["snap"].view(T, I.NGRAM)[ROWS:] == 7).all()
++
++
++def test_the_snapshot_blocks_at_the_request_start_and_at_image_tokens():
++    # the request starts at position 0: nothing before it, whatever the window holds
++    assert snapshot(0)[0] == [200, -1, -1, -1] and snapshot(0)[2] == [204, 202, 200, -1]
++    assert snapshot(1)[0] == [200, 100, -1, -1]
++    # an image token blocks the n-grams that reach it; its own row looks nothing up
++    snap = snapshot(1000, ids=[100, DEAD, 102, 103, 104, 105])
++    assert snap[1][0] == I.SNAP_NO_LOOKUP and snap[2] == [204, -1, 200, 100] and snap[4] == [208, 206, 204, -1]
++    assert snapshot(1000, held=(DEAD, 51, 52))[0] == [200, -1, 102, 104]
++
++
+ def test_a_step_names_its_rows_windows_and_drafts():
+     S, scratch, rope = fill(1000)
+     assert S["rpos"][:ROWS].tolist() == list(range(1000, 1006))
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+index ebe7e5b..3cfc7a1 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -178,9 +178,7 @@ def step_model(s):
+         return NS(attn=attn)
+ 
+     layers, dlayers = [layer(0, True), layer(1)], [layer(2)]
+-    s.runner.tables = NS(layers=layers, dlayers=dlayers, owners=[0])
+-    s.model = NS(model=NS(engram_swa_prefix="L0.swa"))
+-    s._state_blocks = {0: torch.zeros(1, dtype=torch.int64)}
++    s.runner.tables = NS(layers=layers, dlayers=dlayers, owners=[0], caches={"state": {0: None}})
+     s._table_rows = torch.zeros(6, dtype=torch.int32)
+     groups = [[Group(0, ["L0.swa", "L2.swa"], 2)], [Group(1, ["L1.swa"], 2)],
+               [Group(2, ["L0.attn", "L0.index"])], [Group(3, ["L0.state"])]]
+@@ -198,12 +196,12 @@ def test_a_taken_batch_reads_the_runner_tables_not_the_builders():
+     ib, tables, slots, groups = step_model(s)
+     assert s.step_metadata(ib, tables, slots, groups) is None  # no batch taken: vLLM builds its metadata
+     assert s.takes(batch())
+-    md = s.step_metadata(ib, tables, slots, groups)
+-    assert list(md) == ["L0.swa"] and md["L0.swa"].query_start_loc.tolist() == [0, 6]
++    assert s.step_metadata(ib, tables, slots, groups) == {}  # a served step reads no attention metadata
+     windows, compressed, states, table_rows = s.inputs
+     assert [w.shape[1] for w in windows] == [16, 16, 16]  # the 32-token kernel blocks of 64-token blocks
+     assert windows[0] is windows[2] and groups[0][0].mapped == 1  # a group's table is mapped once a step
+-    assert compressed[0] is tables[2] and states[0].tolist() == [31]
++    # a request's ring is the first block of its row of the state cache's table (not the runner's slot)
++    assert compressed[0] is tables[2] and states[0] is tables[3] and int(states[0][0, 0]) == 31
+     assert table_rows.tolist() == [0] * 6 and s.input_batch is ib
+ 
+ 
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+index acb89f1..6620921 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+@@ -19,11 +19,12 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.plan import width_plan as WP  # n
+ 
+ P = "vllm.models.deepseek_v41.amd.mono.gfx1250.kernels."
+ K = {n: importlib.import_module(P + n) for n in (
+-    "device attention front moe draft_ctx head sample_common sample markov tail step").split()}
++    "device attention front moe draft_ctx head sample_common sample markov tail step prep").split()}
+ M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
+ NL, NDR = D.LAYERS, D.DRAFT_LAYERS
+ RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0] * NDR
+-KV_SOURCES, INDEX_SOURCES, CANDIDATES, ENGRAM = (2, 8, 14, 20), (2, 8, 14, 20, 26, 32), 20, (1, 21)
++KV_SOURCES, INDEX_SOURCES, CANDIDATES, ENGRAM = (2, 8, 14, 20), (2, 8, 14, 20, 26, 32), 20, (1, 14)
++ES = M.ES
+ CONFIG = NS(compress_ratios=RATIOS, kv_source_layer_ids=KV_SOURCES,
+             index_source_layer_ids=INDEX_SOURCES, candidate_source_layer_id=CANDIDATES)
+ BLOCKS = 4
+@@ -55,8 +56,29 @@ def model(kv_rec="fp4", main_records=64):
+             attn.compressor = NS(state_cache=NS(kv_cache=torch.zeros(BLOCKS, D.RING, 2 * D.KV_DIM)))
+         quant = NS(mxfp4_backend="flydsl")
+         ffn = NS(experts=NS(routed_experts=NS(quant_method=quant)), shared_experts=NS())
+-        layers.append(NS(attn=attn, ffn=ffn, engram=NS() if target and i in ENGRAM else None))
+-    return NS(layers=layers[:NL], norm=NS()), NS(layers=layers[NL:], norm=NS())
++        layers.append(NS(attn=attn, ffn=ffn, engram=engram(ENGRAM.index(i)) if target and i in ENGRAM else None))
++    return NS(layers=layers[:NL], norm=NS(), engram_hash=hash_state()), NS(layers=layers[NL:], norm=NS())
++
++
++def engram(index, rank=0, rows=16):
++    """An Engram layer's module: this rank's shard of its table (FP8 rows, a scale a 32 of them)."""
++    table = NS(
++        weight=torch.empty(rows, TB.ENGRAM_ROW, dtype=torch.float8_e4m3fn),
++        weight_scale_inv=torch.zeros(rows, TB.ENGRAM_ROW // 32, dtype=torch.uint8),
++        cpu_offload=False, packed_fp4=False, dp_size=1, peer_rows=0,
++        part_n_hash_cols=ES.HPR, head_start=rank * ES.HPR, vocab_start_idx=1000 * (index + 1),
++    )
++    return NS(embed_tokens=table, layer_hash_index=index)
++
++
++def hash_state():
++    """vLLM's `NgramHashState`: a multiplier a (layer, lookback), a size and an offset a (layer, column)."""
++    return NS(
++        multipliers=torch.arange(2 * ES.NGR, dtype=torch.int64).view(2, ES.NGR) * 2 + 1,
++        primes=torch.arange(2 * ES.NCOL).view(2, ES.NGR - 1, ES.NHC) + 100,
++        offsets=torch.arange(2 * ES.NCOL).view(2, ES.NCOL) * 10,
++        lookback_depth=ES.NGR - 1, token_map=torch.arange(64, dtype=torch.int32), pad_id=5,
++    )
+ 
+ 
+ @pytest.fixture
+@@ -79,7 +101,7 @@ def stub_weights(monkeypatch):
+ 
+ def scratch():
+     names = {k for k, r in {**B.FPTRS_ROLE, **B.ATAB_ROLE, **B.TPTRS_ROLE, **B.CTPTRS_ROLE}.items() if r == B.SCRATCH}
+-    return {k: small() for k in names}
++    return {k: small(ES.NSLOT * ES.LW * 8 if k == "englook" else 64) for k in names}
+ 
+ 
+ def tables(target, draft, kv_rec="fp4"):
+@@ -98,8 +120,9 @@ def row(t, Ly):
+ 
+ def test_the_layer_plans_follow_the_checkpoint_topology():
+     plans = TB.layer_plans(RATIOS, KV_SOURCES, INDEX_SOURCES, CANDIDATES, ENGRAM)
+-    assert [p.lflags for p in plans[:3]] == [128, 0, 1 | 8 | 2]
+-    assert plans[20].lflags == 1 | 8 | 2 | 4 | 32 | 128  # ratio 1 source, the candidates' producer, Engram next
++    assert [p.lflags for p in plans[:3]] == [128 | 512, 0, 1 | 8 | 2]  # Engram next: its lookup and kv at the entry
++    assert plans[13].lflags == 128 | 512
++    assert plans[20].lflags == 1 | 8 | 2 | 4 | 32  # ratio 1 source, the candidates' producer
+     assert plans[26].lflags == 1 | 8 | 64 and plans[26].kv_owner == 20 and plans[26].topk_owner == 26
+     assert plans[19].lflags == 0 and (plans[19].kv_owner, plans[19].topk_owner) == (14, 14)
+     assert plans[39].topk_owner == 32
+@@ -138,8 +161,9 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
+     assert row(t, 0)["ksel"] == t.step["ksel"].data_ptr() and row(t, 0)["mkv"] == 0
+     assert row(t, NL + 1)["ksel"] == t.step["ksel_d"].data_ptr() + B.T_MAX * 512 * 4
+     assert [row(t, Ly)["lflags"] & 16 for Ly in range(NL - 5, NL)] == [0, 16, 16, 16, 0]
+-    # the row before an Engram layer holds its weights
+-    assert row(t, 0)["engemb"] == t.engram[1]["engemb"].data_ptr() and row(t, 1)["engw"] == 0
++    # the row before an Engram layer holds its weights; the entry looks its rows up (no staged embeddings)
++    assert row(t, 0)["engw"] == t.engram[1]["engw"].data_ptr() and row(t, 0)["engemb"] == 0
++    assert row(t, 1)["engw"] == 0
+     # the entries: layer 0's and draft layer 0's caches, no layer flags (their rows' switch bits only)
+     for entry, block in ((TB.ENTRY_TARGET, 0), (TB.ENTRY_DRAFT, NL)):
+         assert row(t, entry)["wkv"] == row(t, block)["wkv"]
+@@ -190,7 +214,8 @@ def test_a_truncated_table_ends_the_model_at_its_last_layer(stub_weights):
+     assert all(row0[k] == full[k] for k in ("afnh", "afnl", "ahsc", "ahbs", "anw"))
+     switches = WP.lflags_switches(0, NL, NDR)
+     assert switches & 0x3FF == 0  # the plan's switches are past the layer bits
+-    assert row0["lflags"] == switches and row(t, 0)["lflags"] == 128 | switches
++    # (the entry reads the first Engram row's flag: the cut keeps it, without the layer's Engram)
++    assert row0["lflags"] == 512 | switches and row(t, 0)["lflags"] == 128 | 512 | switches
+     assert row0["wkv"] == row(t, 0)["wkv"] and len(cut) == t.fptab.numel()
+     cut = t.truncated(NL).tolist()
+     flags = [cut[at + Ly * len(M.LKEYS) + M.LKEYS.index("lflags")] for Ly in range(NL)]
+@@ -213,3 +238,37 @@ def test_a_cache_the_kernel_cannot_address_is_refused(stub_weights):
+     target.layers[9].attn.compress_ratio = 1
+     with pytest.raises(TB.MonoUnsupported, match="layer 9 is not the checkpoint's topology"):
+         tables(target, draft)
++
++
++def test_the_entry_looks_engram_up_in_this_ranks_shard(stub_weights):
++    target, draft = model()
++    sc = scratch()
++    t = TB.StepTables(K, target, NS(), draft, CONFIG, sc, [0x1000 * (r + 1) for r in range(D.TP)],
++                      0, None, "fp4", "flydsl", 0)
++    look = sc["englook"].view(torch.int64).view(ES.NSLOT, ES.LW)
++    hs = target.engram_hash
++    for slot, layer in enumerate(ENGRAM):
++        table = target.layers[layer].engram.embed_tokens
++        assert look[slot, ES.LW_MULT : ES.LW_MULT + ES.NGR].tolist() == hs.multipliers[slot].tolist()
++        assert look[slot, ES.LW_SIZE : ES.LW_SIZE + ES.NCOL].tolist() == hs.primes[slot].flatten().tolist()
++        assert look[slot, ES.LW_OFF : ES.LW_OFF + ES.NCOL].tolist() == hs.offsets[slot].tolist()
++        assert (int(look[slot, ES.LW_PAD]), int(look[slot, ES.LW_ROW0])) == (5, 1000 * (slot + 1))
++        assert int(look[slot, ES.LW_WP]) == table.weight.data_ptr()
++        assert int(look[slot, ES.LW_SP]) == table.weight_scale_inv.data_ptr()
++        assert int(look[slot, ES.LW_SNAP]) == t.step["snap"].data_ptr()
++    assert t.step["snap"].numel() == B.T_MAX * ES.NGR and t.lookup["depth"] == 3
++
++
++@pytest.mark.parametrize(
++    ("change", "why"),
++    [
++        (lambda tab: setattr(tab, "cpu_offload", True), "host memory"),
++        (lambda tab: setattr(tab, "head_start", ES.HPR), "columns"),
++        (lambda tab: setattr(tab, "weight", torch.zeros(16, 128, dtype=torch.uint8)), "Engram table"),
++    ],
++)
++def test_an_engram_table_the_entry_cannot_read_is_refused(stub_weights, change, why):
++    target, draft = model()
++    change(target.layers[ENGRAM[1]].engram.embed_tokens)
++    with pytest.raises(TB.MonoUnsupported, match=why):
++        tables(target, draft)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+index f707706..84c6fe3 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+@@ -3,12 +3,13 @@
+ # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
+ # e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
+ # atom/models/deepseek_v41/mono/gfx1250/{inputs,step_plans,step_prep}.py
+-"""A step's inputs, written into the step buffers of `tables.StepTables`.
++"""A step's inputs, in the step buffers of `tables.StepTables`.
+ 
+-`fill_step` is the device side: fixed-shape tensor operations from the step's
+-positions and input ids (no host read, so a CUDA graph captures it).
+-`sampling_rows` is the host side: each row's sampling words from its
+-request's parameters.
++The step's preparation launch (`kernels/prep.py`) writes them on the device.
++`fill_step` defines them: the same values as tensor operations, the reference
++check mode and the tests hold that launch against. `SamplingRows` is the host
++side: each row's sampling words from its request's parameters, staged in
++page-locked memory the launch reads.
+ 
+ A request has `ROWS` rows at consecutive positions: its last sampled token,
+ then its `ROWS - 1` drafts. Row j's logits verify draft j + 1; the last row
+@@ -34,6 +35,8 @@ SIM_MAGIC = 0x53494D41
+ OUT_SLOT_ROW = 47 if D.SERVE_MAX_ROWS < 48 else D.SERVE_MAX_ROWS
+ SP_ROWS = max(T, OUT_SLOT_ROW + 1)
+ INT64_MIN = -(1 << 63)
++NGRAM = 4  # Engram's n-gram: a row's token and the 3 before it (`kernels.engram.NGR`)
++SNAP_BLOCKED, SNAP_NO_LOOKUP = -1, -2  # a snapshot word that blocks the n-gram; a row that looks nothing up
+ 
+ 
+ def step_refusal(rows: int, end: int, table_words: int) -> str | None:
+@@ -60,17 +63,66 @@ def _plan(plan: torch.Tensor, keep: torch.Tensor, rows4: torch.Tensor) -> None:
+     plan.view(T, 4)[n:].fill_(-1)
+ 
+ 
++def engram_snapshot(
++    positions: torch.Tensor,
++    input_ids: torch.Tensor,
++    table_rows: torch.Tensor,
++    lookback: torch.Tensor,
++    token_map: torch.Tensor,
++    pad_id: int,
++    dead_token: int,
++) -> torch.Tensor:
++    """Engram's lookback snapshot `[rows, NGRAM]` int64: column k is the
++    compressed id of the token k before the row's own (vLLM's
++    `NgramHashState.forward`, before its hashing; the target entry hashes the
++    snapshot and looks the rows up).
++
++    A request's rows are consecutive positions, so the token k back is the
++    step's own for k up to the row's place in its request, then column
++    k - place - 1 of the request's `lookback` row (`[requests, depth]`, -1: not
++    held). `SNAP_BLOCKED` where the position is before the request's first or
++    the token is the image token `dead_token` (the n-gram is blocked from
++    there on); `pad_id` where the window does not hold the token. A row whose
++    own token is the image token is `SNAP_NO_LOOKUP`: its Engram output is
++    zero, as its masked gate's.
++    """
++    rows = positions.numel()
++    pos = positions.to(torch.int64)
++    ids = input_ids.reshape(-1).to(torch.int64)
++    req = table_rows.to(torch.int64)
++    row = torch.arange(rows, device=pos.device)
++    local = row % ROWS
++    depth = lookback.shape[1]
++    out = torch.empty(rows, NGRAM, dtype=torch.int64, device=pos.device)
++    for k in range(NGRAM):
++        own = local >= k
++        col = k - 1 - local
++        held = lookback[req, col.clamp(0, depth - 1)].to(torch.int64)
++        known = ~own & (col < depth) & (held >= 0)
++        token = torch.where(own, ids[(row - k).clamp_min(0)], held.clamp_min(0))
++        value = token_map[token].to(torch.int64)
++        value = torch.where(token == dead_token, SNAP_BLOCKED, value)
++        value = torch.where(own | known, value, pad_id)
++        out[:, k] = torch.where(pos < k, SNAP_BLOCKED, value)
++    out[:, 0] = torch.where(ids == dead_token, SNAP_NO_LOOKUP, out[:, 0])
++    return out
++
++
+ def fill_step(
+     S: dict,
+     scratch: dict,
+     positions: torch.Tensor,
+     input_ids: torch.Tensor,
+     table_rows: torch.Tensor,
+-    state_blocks: dict,
++    state_tables: dict,
+     draft_rope: torch.Tensor,
++    lookback: torch.Tensor,
++    token_map: torch.Tensor,
++    pad_id: int,
++    dead_token: int,
+     extra_write: int = ROWS - 1,
+ ) -> None:
+-    """Writes one step's device inputs.
++    """One step's device inputs, but for its sampling words (`SamplingRows`).
+ 
+     Args:
+         S: `StepTables.step`.
+@@ -79,9 +131,10 @@ def fill_step(
+         input_ids: `[rows]` each row's token.
+         table_rows: `[rows]` each row's request: its row of the block tables
+             (vLLM's `token_to_req_indices`).
+-        state_blocks: kv source layer -> `[requests]` each request's block of
+-            that layer's compressor state cache.
++        state_tables: kv source layer -> its compressor state cache's block
++            table `[requests, blocks]`: a request's ring is its first block.
+         draft_rope: the draft layers' RoPE table (`cos_sin_cache`).
++        lookback, token_map, pad_id, dead_token: as `engram_snapshot`.
+         extra_write: positions past a compression group a step may rewrite
+             (the speculative tokens).
+     """
+@@ -115,8 +168,11 @@ def fill_step(
+         rows4 = torch.stack([row, breq, pos32, (r - 1 - j).clamp_min(0)], 1)
+         _plan(S[f"cplan{r}"], (pos32 + 1) % r == 0, rows4)
+         _plan(S[f"wplan{r}"], pos32 + r + extra_write >= end, rows4)
+-    for layer, blocks in state_blocks.items():
+-        S[f"slots{layer}"][:req].copy_(blocks.to(torch.int32)[:req])
++    for layer, table in state_tables.items():
++        S[f"slots{layer}"][:req].copy_(table[:req, 0].to(torch.int32))
++    S["snap"].view(T, NGRAM)[:rows].copy_(
++        engram_snapshot(positions, input_ids, table_rows, lookback, token_map, pad_id, dead_token)
++    )
+     # the launch counts / maxes into these: they restart a step
+     scratch["cnt"].zero_()
+     scratch["ss"].zero_()
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
+index 1421c09..7f48fd0 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
+@@ -1,25 +1,30 @@
+-# SPDX-License-Identifier: MIT
+-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/prep.py
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/kernels/prep.py
+ # ruff: noqa
+ # fmt: off
+-"""The step's preparation in one launch (``StepInputs._device_inputs``, captured in the width's preparation graph): what
+-the sampling parameters' host-to-device copy, ``step_meta.write_step_meta`` (no walk plans), ``step_plans.fill_step_plans``
+-and ``step_prep.prep_step`` wrote as four launches, the same values.
+-
+-    CTA 0   the rows (one a thread): the window ring row (kvw, ctx_kvw) and key metadata (kmeta: first window position,
+-            window count, block-table offset, slot row base) of write_step_meta; prep_step's row copies (rpos, first
+-            positions, tids, dids, the draft geometry's slots, ibat, slots)
+-    CTA 1   the draft context's RoPE rows (ctx_cos / ctx_sin: table row = the row's position)
+-    CTA 2   the visible counts and compress / write plans of the two ratios (fill_step_plans: -1 first, then the rows in
+-            order by one thread)
+-    CTA 3   the sampling parameters (sparam) from the page-locked host rows (UVA)
+-    CTA 4   (eng) Engram's compressed ids (engram_compress: lookup[id], -1 on a dead row; the live leading rows)
+-    CTA 5   (eng) Engram's lookback snapshot and each verify prefix's cursor candidate (engram_snapshot: the
+-            compressed ids it reads recomputed from the ids, as CTA 4's: no ordering between the two)
+-    all     the zeroed counters (cnt, ss), mbest = INT64_MIN, the page tables (bcols columns of each request)
+-
+-Integer widths (``w``: 4 or 8 bytes) are those of the tensors (``build``'s key)."""
++"""The step's inputs in one launch, ahead of the target launch on its stream: the values ``inputs.fill_step`` defines
++(that function is their reference on the host; check mode holds this launch against it), from vLLM's own step tensors.
++
++    CTA 0   the rows (one a thread): position, token, window (kmeta: first position, length, the request's block-table
++            row, -), the scorer's request row (ibat) and visible compressed rows of the two ratios (vis1 / vis2); the
++            pad rows' empty windows; the drafts the verify compares (dids); each request's compressor state block
++            (the first block of its row of each state cache's block table)
++    CTA 1   the draft context's RoPE rows (vLLM's cos_sin_cache: a position's 32 cos, then its 32 sin)
++    CTA 2   the compress / write plans of the two ratios (-1 first, then the kept rows in order by one thread)
++    CTA 3   the sampling words, from the page-locked host rows
++    CTA 4   Engram's lookback snapshot [row][ngram] (int64): the compressed id of the row's token and of the ngram - 1
++            before it -- the step's own tokens, then the runner's lookback window (vLLM's NgramHashState.forward; the
++            target entry hashes it and looks the rows up, engram.stage_englook). -1: a position before the request's
++            first or an image token (the n-gram is blocked from there on), the pad id: a token the window does not
++            hold; a row whose own token is an image token is -2 (no lookup: its Engram output is zero, as its masked
++            gate's)
++    all     the hand-off counters and sums of squares zeroed, the Markov maxima at INT64_MIN
++
++The pointers come from one int64 table (``keys``), filled by the host when an address changes; the sizes are the
++build's."""
+ from __future__ import annotations
+ 
+ import flydsl.compiler as flyc
+@@ -32,133 +37,107 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
+ 
+ I32, I64 = fx.Int32, fx.Int64
+ NCTA, THREADS = 16, 256
+-WORDS = 4   # step_meta.KMETA
+-
+-
+-def _ld(p, i, w):
+-    """Element i of an integer buffer of w-byte elements, as i64."""
+-    if w == 8:
+-        return hx.gload(p + I64(i) * 8, I64)
+-    return hx.gload(p + I64(i) * 4, I32).to(I64)
+-
+-
+-def _st(p, i, v, w):
+-    """Element i of an integer buffer of w-byte elements := v (truncated / extended as the buffer's)."""
+-    if w == 8:
+-        hx.gstore(p + I64(i) * 8, I64(v))
+-    else:
+-        hx.gstore(p + I64(i) * 4, I64(v).to(I32))
+-
+-
+-def build(widths, rows_per_request, bcols, ratios, extra_write, cap, eng=None, adv=False):
+-    """The launcher for the given integer widths (dict name -> 4 / 8) and the step's constants. eng: None, or (ngram,
+-    has a dead mask, stages cursor candidates): the Engram stage's compress and snapshot kernels
+-    (model_ops/engram/device/hashing.py: _compress_kernel, _engram_snapshot_kernel with COUNTED) in this launch.
+-    adv: the device round's advance (round/device_round.py ``_advance_kernel``) in this launch: row i of request q is at
+-    firstp[q] + 1 + anchor[q] - q x rows + i % rows (firstp: the previous step's first positions, the target's verify
+-    writes them; anchor: its verdict's row 2, still in vptr), in place of the host's positions (rewritten by CTA 0).
+-    Every launch also writes tcom (sample.COM_*): the step's first positions and, with a staged verify (ncom
+-    requests), the Engram commit's addresses, which the target's verify reads."""
+-    W = dict(widths)
++WORDS = 4   # attention.KMETA
++RATIOS = (1, 2)   # the compression ratios of the plans (vis1 / cp1 / wp1, then vis2 / cp2 / wp2)
++
++
++def keys(nstate):
++    """The pointer table's names, in order. ring<i> / rstr<i> / slots<i>: state cache i's block table, its words a
++    request, and the step buffer of its requests' state blocks; look / lstr: the lookback window and its words a
++    request."""
++    return ("pos ids breq rpos tids dids kmeta ibat vis1 vis2 cp1 wp1 cp2 wp2 rope ctxcos ctxsin spsrc spdst cnt ss "
++            "mbest tmap look lstr snap").split() + [f"{k}{i}" for i in range(nstate) for k in ("ring", "rstr", "slots")]
++
++
++def _i32(p, i):
++    return hx.gload(p + I64(i) * 4, I32)
++
++
++def _i64(p, i):
++    return hx.gload(p + I64(i) * 8, I64)
++
++
++def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp):
++    """The launcher. cap: the step buffers' rows (plans, kmeta, ibat); nstate: compressor state caches; ngram / depth:
++    the Engram n-gram length and the lookback window's columns; pad_id: the compressed pad id; dead_token: the image
++    token; ncnt / nss / nsp: 4-byte words of the hand-off counters, the sums of squares and the sampling rows;
++    nmbest: 8-byte words of the Markov maxima."""
+     ROWS = rows_per_request
+-    RA, RB = ratios
+-    keyed = (tuple(sorted(W.items())), ROWS, bcols, RA, RB, extra_write, cap, eng, adv)
+-    ENG = eng is not None
+-    NGR, HAS_MASK, STAGE = eng if ENG else (1, False, False)
++    RA, RB = RATIOS
++    KEYS = keys(nstate)
++    keyed = (ROWS, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp)
++    assert cap <= THREADS and 0 < depth and ngram - 1 <= depth
+ 
+     @flyc.kernel(known_block_size=[THREADS, 1, 1])
+-    def body(pos: Int64, ids: Int64, bids: Int64, slots: Int64, cos: Int64, sin: Int64, bt: Int64, kvw: Int64,
+-             kmeta: Int64, vis1: Int64, vis2: Int64, cp1: Int64, wp1: Int64, cp2: Int64, wp2: Int64, spsrc: Int64,
+-             spdst: Int64, rpos: Int64, firstp: Int64, tids: Int64, dids: Int64, dgeom: Int64, ctxkvw: Int64,
+-             ctxcos: Int64, ctxsin: Int64, ibat: Int64, btab: Int64, slotsd: Int64, cnt: Int64, ss: Int64, mbest: Int64,
+-             n: fx.Int32, req: fx.Int32, nbt: fx.Int32, cc: fx.Int32, btstride: fx.Int32, slot_rows: fx.Int32,
+-             ring_slots: fx.Int32, wsize: fx.Int32, ncnt: fx.Int32, nss: fx.Int32, nmbest: fx.Int32, nsp: fx.Int32,
+-             lookup: Int64, eids: Int64, elive: Int64, edead: Int64, ecomp: Int64, ecu: Int64, ehist: Int64,
+-             ehidx: Int64, esnap: Int64, ecand: Int64, hstride: fx.Int32, nsnap: fx.Int32, cs0: fx.Int32, cs1: fx.Int32,
+-             tcom: Int64, ccur: Int64, ncom: fx.Int32, cw: fx.Int32, vptr: Int64):
++    def body(tab: Int64, n: fx.Int32, req: fx.Int32):
+         _ = keyed
+         t = hx.opaque_v(fx.thread_idx.x)
+         b = hx.opaque_s(fx.block_idx.x)
+ 
+-        def P(i):   # row i's position: the host's, or (adv) the device round's from the previous verdict
+-            if fx.const_expr(adv):
+-                q = I64(i) // I64(ROWS)
+-                return (_ld(firstp, q, W["firstp"]) + I64(1) + hx.gload(vptr + (I64(2 * D.MAX_REQ) + q) * 4, I32).to(I64)
+-                        - q * I64(ROWS) + I64(i) % I64(ROWS))
+-            return _ld(pos, i, W["pos"])
++        def P(name):
++            return hx.gload(tab + I64(KEYS.index(name) * 8), I64)
++
++        pos = P("pos")
++        ids = P("ids")
++        breq = P("breq")
+         if b == 0:
+-            if t == 0:   # the launch's start stamp (sample.COM_T0)
+-                hx.gstore(tcom + I64(D.COM_T0 * 8), hx.clock())
+-            if t < n:   # write_step_meta (program 0) and prep_step's rows
+-                batch = _ld(bids, t, W["bids"])
+-                live = batch >= I64(0)
+-                brow = fx.max(batch, I64(0))
+-                slot = _ld(slots, brow, W["slots"])
+-                p = P(t)
+-                if fx.const_expr(adv):
+-                    _st(pos, t, p, W["pos"])
+-                rel = live.select(slot * I64(slot_rows) + p % I64(ring_slots), I64(-1))
+-                _st(kvw, t, rel, 4)
+-                _st(ctxkvw, t, rel, W["ctxkvw"])
+-                first = fx.max(p - I64(wsize) + I64(1), I64(0))
+-                _st(kmeta, t * WORDS, first, 4)
+-                _st(kmeta, t * WORDS + 1, live.select(p + I64(1) - first, I64(0)), 4)
+-                _st(kmeta, t * WORDS + 2, brow * I64(btstride), 4)
+-                _st(kmeta, t * WORDS + 3, slot * I64(slot_rows), 4)
+-                _st(rpos, t, p, W["rpos"])
+-                if t % ROWS == 0:   # (firstp itself: the target's verify, after every reader of the old one here)
+-                    hx.gstore(tcom + (I64(D.COM_FIRST) + I64(t // ROWS)) * 8, p)
+-                _st(tids, t, _ld(ids, t, W["ids"]), W["tids"])
+-                _st(ibat, t, batch, W["ibat"])
++            kmeta = P("kmeta")
++            ibat = P("ibat")
++            if t < n:
++                p = _i64(pos, t)
++                q = _i32(breq, t)
++                first = fx.max(p - I64(D.WINDOW - 1), I64(0))
++                hx.gstore(kmeta + I64(t * WORDS) * 4, first.to(I32))
++                hx.gstore(kmeta + I64(t * WORDS + 1) * 4, (p + I64(1) - first).to(I32))
++                hx.gstore(kmeta + I64(t * WORDS + 2) * 4, q)
++                hx.gstore(kmeta + I64(t * WORDS + 3) * 4, I32(0))
++                hx.gstore(P("rpos") + I64(t) * 8, p)
++                hx.gstore(P("tids") + I64(t) * 4, _i32(ids, t))
++                hx.gstore(ibat + I64(t) * 4, q)
++                hx.gstore(P("vis1") + I64(t) * 4, ((p + I64(1)) // I64(RA)).to(I32))
++                hx.gstore(P("vis2") + I64(t) * 4, ((p + I64(1)) // I64(RB)).to(I32))
++            if (t >= n) & (t < cap):   # the pad rows: no window, no scorer row
++                for u in range_constexpr(WORDS):
++                    hx.gstore(kmeta + I64(t * WORDS + u) * 4, I32(0))
++                hx.gstore(ibat + I64(t) * 4, I32(-1))
+             if t < req * (ROWS - 1):
+-                _st(dids, t, _ld(ids, (t // (ROWS - 1)) * ROWS + 1 + t % (ROWS - 1), W["ids"]), W["dids"])
++                hx.gstore(P("dids") + I64(t) * 4, _i32(ids, (t // (ROWS - 1)) * ROWS + 1 + t % (ROWS - 1)))
+             if t < req:
+-                _st(dgeom, t + 8, _ld(slots, t, W["slots"]), 4)
+-            if t < nbt:
+-                _st(slotsd, t, _ld(slots, t, W["slots"]), W["slotsd"])
+-            if t < ncom:   # the commit's slots (sample.commit: ATOM's _commit_cursors' slots = history_index)
+-                hx.gstore(tcom + (I64(D.COM_SLOT) + I64(t)) * 8, _ld(ehidx, t, W["ehidx"]) if ENG else I64(0))
+-            if t == 0:   # sample.COM_*: N, CUR, CAND, CST, CS0, CS1, W, FIRSTP, ..., REQ
+-                hdr = [I64(ncom), ccur, ecand, I64(hstride), I64(cs0), I64(cs1), I64(cw), firstp]
+-                for z in range_constexpr(8):
+-                    hx.gstore(tcom + I64(z * 8), hdr[z])
+-                hx.gstore(tcom + I64(D.COM_REQ * 8), I64(req))
+-        if b == 1:   # the draft context's RoPE rows (f32 tables, 32 a row)
+-            for k0 in range_constexpr(0, D.T_MAX * 32, THREADS):
++                for s in range_constexpr(nstate):
++                    blk = _i32(P(f"ring{s}"), I64(t) * P(f"rstr{s}"))
++                    hx.gstore(P(f"slots{s}") + I64(t) * 4, blk)
++        if b == 1:   # the draft context's RoPE rows (f32: the table's 32 cos, then 32 sin a position)
++            rope = P("rope")
++            half = D.RCS // 2
++            for k0 in range_constexpr(0, cap * half, THREADS):
+                 k = t + k0
+-                if k < n * 32:
+-                    src = P(k // 32) * I64(32) + I64(k % 32)
+-                    hx.gstore(ctxcos + I64(k) * 4, hx.gload(cos + src * 4, fx.Float32))
+-                    hx.gstore(ctxsin + I64(k) * 4, hx.gload(sin + src * 4, fx.Float32))
+-        if b == 2:   # fill_step_plans: the visible counts, every plan row -1, then the live rows in order
+-            if t < n:
+-                p = P(t).to(I32)
+-                _st(vis1, t, (p + I32(1)) // I32(RA), W["vis"])
+-                _st(vis2, t, (p + I32(1)) // I32(RB), W["vis"])
++                if k < n * half:
++                    src = _i64(pos, k // half) * I64(D.RCS) + I64(k % half)
++                    hx.gstore(P("ctxcos") + I64(k) * 4, hx.gload(rope + src * 4, fx.Float32))
++                    hx.gstore(P("ctxsin") + I64(k) * 4, hx.gload(rope + (src + I64(half)) * 4, fx.Float32))
++        if b == 2:   # the plans: every row -1, then the kept rows [row, request, position, window] in order
++            pls = [P("cp1"), P("wp1"), P("cp2"), P("wp2")]
+             for f0 in range_constexpr(0, 4 * cap, THREADS):
+                 f = t + f0
+                 if f < 4 * cap:
+-                    pls = [cp1, wp1, cp2, wp2]
+                     for z in range_constexpr(4):
+                         hx.gstore(pls[z] + I64(f) * 4, I32(-1))
+             hx.wait_storecnt0()
+             hx.bar()
+             if t == 0:
+-                plans = [(RA, cp1, wp1), (RB, cp2, wp2)]
++                plans = [(RA, pls[0], pls[1]), (RB, pls[2], pls[3])]
+                 for z in range_constexpr(2):
+                     R, cp, wp = plans[z]
+                     ci = I32(0)
+                     wi = I32(0)
+                     for i_ in range(n):
+                         i = I32(i_)
+-                        p = P(i).to(I32)
++                        p = _i64(pos, i).to(I32)
+                         j = i % ROWS
+-                        bb = i // ROWS
+-                        end = p - j + ROWS
+-                        win = fx.max(I32(R - 1) - j, I32(0))
++                        end = p - j + ROWS   # the request's end: its rows are consecutive positions
+                         cm = ((p + I32(1)) % I32(R)) == I32(0)
+                         wm = (p + I32(R + extra_write)) >= end
+-                        rec = [i, bb, p, win]
++                        rec = [i, _i32(breq, i), p, fx.max(I32(R - 1) - j, I32(0))]
+                         if cm & (ci < I32(cap)):
+                             for u in range_constexpr(4):
+                                 hx.gstore(cp + I64(ci * 4 + u) * 4, rec[u])
+@@ -167,78 +146,51 @@ def build(widths, rows_per_request, bcols, ratios, extra_write, cap, eng=None, a
+                                 hx.gstore(wp + I64(wi * 4 + u) * 4, rec[u])
+                         ci = ci + cm.select(I32(1), I32(0))
+                         wi = wi + wm.select(I32(1), I32(0))
+-        if b == 3:   # the sampling parameters (f32), read from the page-locked host rows
+-            for k0 in range(0, nsp, THREADS):
++        if b == 3:   # the sampling words (f32), from the page-locked host rows
++            spsrc = P("spsrc")
++            spdst = P("spdst")
++            for k0 in range_constexpr(0, nsp, THREADS):
+                 k = t + k0
+                 if k < nsp:
+                     hx.gstore(spdst + I64(k) * 4, hx.gload(spsrc + I64(k) * 4, fx.Float32))
+-        if fx.const_expr(ENG):
+-            if b == 4:   # engram_compress (COUNTED): the live leading rows' compressed ids
+-                tokens = _ld(elive, 0, W["elive"])
+-                if I64(t) < tokens:
+-                    v = hx.gload(lookup + _ld(eids, t, W["eids"]) * 4, I32)
+-                    if fx.const_expr(HAS_MASK):
+-                        v = (_ld(edead, t, W["edead"]) != I64(0)).select(I32(-1), v)
+-                    hx.gstore(ecomp + I64(t) * 4, v)
+-            if b == 5:   # engram_snapshot (COUNTED): rows < nsnap; -2 past the live rows; a verify's cursor candidates
+-                tokens = _ld(elive, 0, W["elive"])
+-                for k0 in range(0, nsnap, THREADS):
+-                    tk = I64(t + k0)
+-                    if tk < I64(nsnap):
+-                        live = tk < tokens
+-                        batch = live.select(_ld(bids, live.select(tk, I64(0)), W["bids"]), I64(0))
+-                        local = tk - _ld(ecu, batch, W["ecu"])
+-                        row = _ld(ehidx, batch, W["ehidx"])
+-                        for shift in range_constexpr(NGR):
+-                            back = local - I64(shift)
+-                            fromc = live & (back >= I64(0))
+-                            x = fromc.select(tk - I64(shift), I64(0))
+-                            cv = hx.gload(lookup + _ld(eids, x, W["eids"]) * 4, I32).to(I64)
+-                            if fx.const_expr(HAS_MASK):
+-                                cv = (_ld(edead, x, W["edead"]) != I64(0)).select(I64(-1), cv)
+-                            fromh = live & (back < I64(0))
+-                            hv = _ld(ehist, fromh.select(row * I64(hstride) + I64(NGR - 1) + back, I64(0)), W["ehist"])
+-                            src = fromc.select(cv, fromh.select(hv, I64(-1)))
+-                            hx.gstore(esnap + (tk * I64(NGR) + I64(shift)) * 8, live.select(src, I64(-2)))
+-                            if fx.const_expr(STAGE and shift < NGR - 1):
+-                                if live:
+-                                    _st(ecand, batch * I64(cs0) + local * I64(cs1) + I64(NGR - 1 - shift), src, W["ecand"])
+-                        if fx.const_expr(STAGE):
+-                            if live:
+-                                position = P(tk - local)
+-                                _st(ecand, batch * I64(cs0) + local * I64(cs1), position + local + I64(1), W["ecand"])
++        if b == 4:   # Engram's lookback snapshot
++            if t < n:
++                tmap = P("tmap")
++                look = P("look")
++                local = t % ROWS
++                q = _i32(breq, t)
++                p = _i64(pos, t)
++                lrow = look + I64(q) * P("lstr") * 4
++                for shift in range_constexpr(ngram):
++                    inb = local >= I32(shift)   # the step's own token
++                    tok = _i32(ids, inb.select(t - I32(shift), I32(0)))
++                    col = fx.min(fx.max(I32(shift - 1) - local, I32(0)), I32(depth - 1))
++                    wt = _i32(lrow, col)
++                    known = (I32(shift - 1) - local < I32(depth)) & (wt >= I32(0))
++                    src = inb.select(tok, fx.max(wt, I32(0)))
++                    cv = (src == I32(dead_token)).select(I64(-1), hx.gload(tmap + I64(src) * 4, I32).to(I64))
++                    v = (inb | known).select(cv, I64(pad_id))
++                    v = (p < I64(shift)).select(I64(-1), v)
++                    if fx.const_expr(shift == 0):
++                        v = (tok == I32(dead_token)).select(I64(-2), v)
++                    hx.gstore(P("snap") + (I64(t) * I64(ngram) + I64(shift)) * 8, v)
+         g = b * THREADS + t
+-        for s in range(0, ncnt, NCTA * THREADS):
++        cnt = P("cnt")
++        ss = P("ss")
++        mbest = P("mbest")
++        for s in range_constexpr(0, ncnt, NCTA * THREADS):
+             if s + g < ncnt:
+                 hx.gstore(cnt + I64(s + g) * 4, I32(0))
+-        for s in range(0, nss, NCTA * THREADS):
++        for s in range_constexpr(0, nss, NCTA * THREADS):
+             if s + g < nss:
+                 hx.gstore(ss + I64(s + g) * 4, I32(0))
+-        for s in range(0, nmbest, NCTA * THREADS):
++        for s in range_constexpr(0, nmbest, NCTA * THREADS):
+             if s + g < nmbest:
+                 hx.gstore(mbest + I64(s + g) * 8, I64(-9223372036854775808))
+-        for s in range(0, nbt * cc, NCTA * THREADS):
+-            e = s + g
+-            if e < nbt * cc:
+-                rr = e // cc
+-                cl = e % cc
+-                _st(btab, rr * bcols + cl, _ld(bt, I64(rr) * I64(btstride) + I64(cl), W["bt"]), W["btab"])
+ 
+     @flyc.jit
+-    def launch(pos: Int64, ids: Int64, bids: Int64, slots: Int64, cos: Int64, sin: Int64, bt: Int64, kvw: Int64,
+-               kmeta: Int64, vis1: Int64, vis2: Int64, cp1: Int64, wp1: Int64, cp2: Int64, wp2: Int64, spsrc: Int64,
+-               spdst: Int64, rpos: Int64, firstp: Int64, tids: Int64, dids: Int64, dgeom: Int64, ctxkvw: Int64,
+-               ctxcos: Int64, ctxsin: Int64, ibat: Int64, btab: Int64, slotsd: Int64, cnt: Int64, ss: Int64, mbest: Int64,
+-               n: fx.Int32, req: fx.Int32, nbt: fx.Int32, cc: fx.Int32, btstride: fx.Int32, slot_rows: fx.Int32,
+-               ring_slots: fx.Int32, wsize: fx.Int32, ncnt: fx.Int32, nss: fx.Int32, nmbest: fx.Int32, nsp: fx.Int32,
+-               lookup: Int64, eids: Int64, elive: Int64, edead: Int64, ecomp: Int64, ecu: Int64, ehist: Int64,
+-               ehidx: Int64, esnap: Int64, ecand: Int64, hstride: fx.Int32, nsnap: fx.Int32, cs0: fx.Int32, cs1: fx.Int32,
+-               tcom: Int64, ccur: Int64, ncom: fx.Int32, cw: fx.Int32, vptr: Int64,
+-               stream: fx.Stream = fx.Stream(None)):
++    def launch(tab: Int64, n: fx.Int32, req: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+         _ = keyed
+-        body(pos, ids, bids, slots, cos, sin, bt, kvw, kmeta, vis1, vis2, cp1, wp1, cp2, wp2, spsrc, spdst, rpos, firstp,
+-             tids, dids, dgeom, ctxkvw, ctxcos, ctxsin, ibat, btab, slotsd, cnt, ss, mbest, n, req, nbt, cc, btstride,
+-             slot_rows, ring_slots, wsize, ncnt, nss, nmbest, nsp, lookup, eids, elive, edead, ecomp, ecu, ehist,
+-             ehidx, esnap, ecand, hstride, nsnap, cs0, cs1, tcom, ccur, ncom, cw, vptr).launch(grid=(NCTA,), block=(THREADS,), smem=0,
+-                                                                        stream=stream)
++        body(tab, n, req).launch(grid=(NCTA,), block=(THREADS,), smem=0, stream=stream)
++
+     return launch
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index b6f4984..9f1531e 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -4,11 +4,12 @@
+ # e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
+ # atom/models/deepseek_v41/mono/gfx1250/{runner,xnack}.py
+ """The step kernel's runner on one TP rank: the builds, the bound tables, the
+-peer buffers, two launches a step.
++peer buffers, three launches a step.
+ 
+-A step is `step()` (the inputs and the target launch: 40 layers, head,
+-sampling, verification; then the draft launch on the same stream: draft
+-context, 3 draft layers, draft head, Markov), `verify_outputs()` (the emitted
++A step is `step()` (the preparation launch: the step's inputs from vLLM's
++tensors; the target launch: Engram's lookup, 40 layers, head, sampling,
++verification; then the draft launch on the same stream: draft context, 3
++draft layers, draft head, Markov), `verify_outputs()` (the emitted
+ tokens and the verdict, copied out behind the target launch so the caller's
+ wait for them overlaps the draft launch) and `draft_ids()` (the next step's
+ drafts).
+@@ -41,18 +42,18 @@ from vllm.logger import init_logger
+ 
+ from . import buffers
+ from .config import ROWS_PER_REQ, TP, admission_refusal
+-from .inputs import OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
++from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
+ from .kernels import dims as D
+ from .poll_watch import StepTimeout
+ from .tables import StepTables, group_agree
+-from .weights import ENG_W, MonoUnsupported
++from .weights import MonoUnsupported
+ 
+ logger = init_logger(__name__)
+ 
+ NL, NDR = D.LAYERS, D.DRAFT_LAYERS
+ KERNELS = __package__ + ".kernels"
+ KERNEL_MODULES = (
+-    "device attention front moe draft_ctx head sample_common sample markov tail step"
++    "device attention front moe draft_ctx head sample_common sample markov tail step prep"
+ ).split()
+ STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP word, [4 + rank] the site + 1 it stopped at
+ IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
+@@ -64,9 +65,9 @@ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ CHECK_REPEATS = 4  # launches of a check-mode cut
+ # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
+ # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
+-# attention metadata was being built, the model's forward was entered, the step's tables were read from the metadata,
+-# the Engram rows were looked up and gathered, the launch was issued
+-HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "tables", "engram", "issue")
++# attention metadata was being built, the model's forward was entered, the launch was issued
++HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "issue")
++PREP, TARGET, DRAFT = 0, 1, 2  # the step's launchers, in stream order
+ 
+ 
+ def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
+@@ -184,6 +185,8 @@ class StepRunner:
+             raise MonoUnsupported(f"pointer catalog out of date: {miss[:4]}")
+         if (SP.OUT_SLOT_ROW, SP.SP_ROWS) != (OUT_SLOT_ROW, SP_ROWS) or SP.COM_NEXIT < D.CTAS:
+             raise MonoUnsupported("sampling layout: the output slot's row, the sampling rows or the exit stamps")
++        if M.ES.NGR != NGRAM:
++            raise MonoUnsupported(f"Engram n-grams of {M.ES.NGR} tokens")
+         self.kv_rec = kv_rec
+         self.softmax_scale = float(target.layers[0].attn.scale)
+         self.draft_rope = draft.layers[0].attn.rotary_emb.cos_sin_cache
+@@ -221,6 +224,10 @@ class StepRunner:
+             cpu_group=self.cpu_group,
+         )
+         self.sampling = SamplingRows(forced)
++        # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
++        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]))
++        self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
++        self._prep_bound = None
+         self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
+         self._graph: tuple | None = None
+         self._seen = None
+@@ -233,7 +240,7 @@ class StepRunner:
+         self._steps = 0
+         t0 = time.perf_counter()
+         self.launchers = self._build()
+-        self._fast: list = [None, None]
++        self._fast: list = [None, None, None]
+         logger.info(
+             "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+@@ -255,16 +262,23 @@ class StepRunner:
+                     sources=self._sources, kv_rec=self.kv_rec)
+             for part in ("target", "draft")
+         ]
+-        launchers = tuple(b[0] for b in built)
++        look, S = self.tables.lookup, self.scratch
++        prep = self.K["prep"].build(
++            ROWS_PER_REQ, ROWS_PER_REQ - 1, buffers.T_MAX, len(self.tables.caches["state"]), NGRAM,
++            look["depth"], look["pad_id"], look["dead_token"],
++            S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
++        )
++        launchers = (prep, *(b[0] for b in built))
+         why = None
+         try:
+             with compile_only():
+-                for launch in launchers:
++                prep(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
++                for launch in launchers[1:]:
+                     launch(*self._launch_args(), stream=torch.cuda.current_stream())
+             props = torch.cuda.get_device_properties(self.device)
+             binaries = [
+                 (elf, entry_symbol(elf), D.CTAS, info["BLOCK"], info["SMEM"], D.CL)
+-                for launch, (_, info) in zip(launchers, built)
++                for launch, (_, info) in zip(launchers[1:], built)
+                 for elf in launcher_code_objects(launch)
+             ]
+             why = admission_refusal(
+@@ -333,48 +347,98 @@ class StepRunner:
+             )
+         return ms
+ 
+-    def _fill(self, input_ids, positions, table_rows, state_blocks) -> None:
+-        """The step buffers of one step, from fixed addresses, on the current stream."""
+-        S = self.tables.step
+-        S["sparam"].copy_(self.sampling.pinned, non_blocking=True)
+-        fill_step(S, self.scratch, positions, input_ids, table_rows, state_blocks, self.draft_rope)
+-
+-    def _copy_engram(self, engram_rows, rows: int) -> None:
+-        """The Engram layers' embedding rows of this step (vLLM's lookup and gather)."""
+-        for k, e in engram_rows.items():
+-            self.tables.engram[k]["engemb"][:rows].copy_(e)
++    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback) -> tuple:
++        """Points the preparation launch at this step's tensors; returns their
++        addresses and strides (the key of the step's CUDA graph: a replay
++        reads the same addresses)."""
++        if (
++            input_ids.dtype != torch.int32 or positions.dtype != torch.int64 or table_rows.dtype != torch.int32
++            or lookback.dtype != torch.int32 or lookback.ndim != 2 or lookback.stride(1) != 1
++            or lookback.shape[1] != self.tables.lookup["depth"]
++            or not (input_ids.is_contiguous() and positions.is_contiguous() and table_rows.is_contiguous())
++        ):
++            raise MonoUnsupported(
++                f"step inputs: ids {input_ids.dtype}, positions {positions.dtype}, rows {table_rows.dtype}, "
++                f"lookback {tuple(lookback.shape)} {lookback.dtype}"
++            )
++        rings = {}
++        for n, (layer, table) in enumerate(state_tables.items()):
++            if table.dtype != torch.int32 or table.ndim != 2:
++                raise MonoUnsupported(f"layer {layer} state block table {tuple(table.shape)} {table.dtype}")
++            rings.update({f"ring{n}": table.data_ptr(), f"rstr{n}": table.stride(0)})
++        key = (
++            input_ids.data_ptr(), positions.data_ptr(), table_rows.data_ptr(), lookback.data_ptr(),
++            lookback.stride(0), tuple(sorted(rings.items())),
++        )
++        if key == self._prep_bound:
++            return key
++        if list(state_tables) != list(self.tables.caches["state"]):
++            raise MonoUnsupported(f"state block tables of layers {list(state_tables)}")
++        S, C = self.tables.step, self.scratch
++        at = {
++            "pos": positions, "ids": input_ids, "breq": table_rows, "rpos": S["rpos"], "tids": S["tids"],
++            "dids": S["dids"], "kmeta": S["kmeta"], "ibat": S["ibat"], "vis1": S["ibound1"], "vis2": S["ibound2"],
++            "cp1": S["cplan1"], "wp1": S["wplan1"], "cp2": S["cplan2"], "wp2": S["wplan2"], "rope": self.draft_rope,
++            "ctxcos": S["ctx_rcos"], "ctxsin": S["ctx_rsin"], "spsrc": self.sampling.pinned, "spdst": S["sparam"],
++            "cnt": C["cnt"], "ss": C["ss"], "mbest": C["mbest"], "tmap": self.tables.lookup["token_map"],
++            "look": lookback, "snap": S["snap"],
++            **{f"slots{n}": S[f"slots{layer}"] for n, layer in enumerate(state_tables)},
++        }
++        values = {"lstr": lookback.stride(0), **rings}
++        words = [values[k] if k in values else at[k].data_ptr() for k in self._prep_keys]
++        self._ptab.copy_(torch.tensor(words, dtype=torch.int64))
++        self._prep_bound = key
++        return key
++
++    def _prepare(self, rows: int) -> None:
++        """The preparation launch of a step of `rows` rows, on the current stream."""
++        self._launch(PREP, (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()))
++
++    def check_inputs(self, input_ids, positions, table_rows, state_tables, lookback) -> list[str]:
++        """Check mode: the step buffers the preparation launch wrote against
++        their definition (`inputs.fill_step`, which leaves the buffers filled).
++        Returns the names of those that differ."""
++        self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
++        S, look = self.tables.step, self.tables.lookup
++        names = [k for k in S if k not in ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")]
++        held = {"cnt": self.scratch["cnt"], "ss": self.scratch["ss"], "mbest": self.scratch["mbest"]}
++        self._prepare(input_ids.numel())
++        torch.cuda.synchronize()
++        got = {k: S[k].clone() for k in names} | {k: v.clone() for k, v in held.items()}
++        fill_step(
++            S, self.scratch, positions, input_ids, table_rows, state_tables, self.draft_rope, lookback,
++            look["token_map"], look["pad_id"], look["dead_token"],
++        )
++        S["sparam"].copy_(self.sampling.pinned)
++        want = {k: S[k] for k in names} | held
++        return [k for k in got if not torch.equal(got[k].view(torch.uint8), want[k].view(torch.uint8))]
+ 
+     def step(
+-        self, input_ids, positions, table_rows, window_tables, compressed_tables, state_blocks,
+-        engram_rows, req_ids, temperatures, top_ps, seeds=None, marks: dict | None = None,
++        self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
++        lookback, req_ids, temperatures, top_ps, seeds=None, marks: dict | None = None,
+     ) -> None:
+-        """One step's inputs and both launches, on the current stream.
++        """One step's three launches, on the current stream.
+ 
+         Args:
+             input_ids, positions, table_rows: `[rows]`, as `inputs.fill_step`.
+             window_tables: the 43 layers' sliding-window block tables.
+             compressed_tables: kv source layer -> its compressed cache's
+                 block table (the index cache's too: one cache group).
+-            state_blocks: kv source layer -> `[requests]` state blocks.
+-            engram_rows: Engram layer -> `[rows, ENG_W]` its embedding rows
+-                (`engram.embed(hashes).flatten(-2)`).
++            state_tables: kv source layer -> its compressor state cache's
++                block table.
++            lookback: `[requests, depth]` the tokens before each request's
++                first row (the runner's Engram lookback window).
+             req_ids, temperatures, top_ps, seeds: the requests' sampling.
+             marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
+                 on the way to this step, for the timeline.
+ 
+-        The step buffers' fill and the target launch read fixed addresses
+-        only: the second step with the same addresses captures them as a CUDA
+-        graph, replayed from then on (the Engram rows, vLLM's own lookup and
+-        gather of this step, are copied ahead of it).
++        The preparation and target launches read fixed addresses only: the
++        second step with the same addresses captures them as a CUDA graph,
++        replayed from then on.
+         """
+         rows = input_ids.numel()
+         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
+             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
+-        if set(engram_rows) != set(self.tables.engram):
+-            raise MonoUnsupported(f"engram rows of layers {sorted(engram_rows)}")
+-        for k, e in engram_rows.items():
+-            if tuple(e.shape) != (rows, ENG_W) or e.dtype != torch.bfloat16:
+-                raise MonoUnsupported(f"engram layer {k}: rows {tuple(e.shape)} {e.dtype}")
+         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
+         self._check_previous()
+         timed = self._timeline is not None
+@@ -383,17 +447,15 @@ class StepRunner:
+             t_issue = time.perf_counter()
+         self.sampling.fill(req_ids, temperatures, top_ps, seeds)
+         self.tables.bind_step(window_tables, compressed_tables)
+-        tensors = [input_ids, positions, table_rows, *state_blocks.values()]
+-        key = (tuple(t.data_ptr() for t in tensors), self.tables._tables_key)
+-        self._copy_engram(engram_rows, rows)
++        key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
+ 
+         def first() -> None:
+-            self._fill(input_ids, positions, table_rows, state_blocks)
+-            self._launch(0, (*self._launch_args(), torch.cuda.current_stream()))
++            self._prepare(rows)
++            self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
+ 
+         if self._graph is not None and self._graph[0] == key:
+             self._graph[1].replay()
+-        elif self._seen == key and self._fast[0] is not None:
++        elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
+             # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
+             # table) captures again.
+             graph = torch.cuda.CUDAGraph()
+@@ -412,7 +474,7 @@ class StepRunner:
+             t0, e0, e1 = self._stamps
+             stamps = self.scratch["tcom"].view(torch.int64)[t0:e1].cpu().numpy()
+             target = step_ms(int(stamps[0]), stamps[e0 - t0 :])
+-        self._launch(1, (*self._launch_args(), torch.cuda.current_stream()))
++        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
+         self._steps += 1
+         self.sampling.launched()
+         if timed:
+@@ -469,7 +531,7 @@ class StepRunner:
+ 
+     def check_step(
+         self, layers: int, input_ids, positions, table_rows, window_tables, compressed_tables,
+-        state_blocks, engram_rows,
++        state_tables, lookback,
+     ) -> dict:
+         """Check mode: the target's first `layers` layers as their own launch
+         (a build of `layers` layers, no draft), collapsed and normed as the
+@@ -491,7 +553,7 @@ class StepRunner:
+         self.tables.bind_step(window_tables, compressed_tables)
+         table = self.tables.truncated(layers)
+         rows = input_ids.numel()
+-        self._copy_engram(engram_rows, rows)
++        self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
+         args = self._launch_args(table, layers)
+         with compile_only():
+             launch(*args, stream=torch.cuda.current_stream())
+@@ -499,7 +561,7 @@ class StepRunner:
+         ms = wall = float("inf")
+         t0, e0, e1 = self._stamps
+         for _ in range(CHECK_REPEATS):
+-            self._fill(input_ids, positions, table_rows, state_blocks)
++            self._prepare(rows)
+             torch.cuda.synchronize()
+             start = time.perf_counter()
+             launch(*args, stream=torch.cuda.current_stream())
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index de9fa67..68d900b 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -137,13 +137,6 @@ def request_refusal(sampler, req_idx: int, params) -> str | None:
+     return None
+ 
+ 
+-class StepQueries:
+-    """The one field of the sliding-window metadata the Engram hashes read."""
+-
+-    def __init__(self, query_start_loc: torch.Tensor) -> None:
+-        self.query_start_loc = query_start_loc
+-
+-
+ class StepSeam:
+     def __init__(self, vllm_config, model, sampler) -> None:
+         global _seam
+@@ -174,7 +167,6 @@ class StepSeam:
+         self.marks: dict[str, float] = {}  # host times on the way to the next step (the runner's timeline)
+         self.check_rows = self.check_same = self.check_first = 0
+         self._aux: list[torch.Tensor] = []
+-        self._state_blocks: dict[int, torch.Tensor] = {}
+         _seam = self
+ 
+     # ------------------------------------------------------------ requests
+@@ -244,10 +236,6 @@ class StepSeam:
+             torch.zeros(self.rows, self.C.D.HID, dtype=torch.bfloat16, device=dev)
+             for _ in base.aux_hidden_state_layers
+         ]
+-        self._state_blocks = {
+-            i: torch.zeros(1, dtype=torch.int64, device=dev)
+-            for i in self.runner.tables.caches["state"]
+-        }
+         # each row's request, its row of the block tables: one request a step
+         self._table_rows = torch.zeros(self.rows, dtype=torch.int32, device=dev)
+         logger.info("gfx1250 step: serving decode (kv %s%s)", self.kv_rec, ", check mode" if self.check else "")
+@@ -259,10 +247,10 @@ class StepSeam:
+         return None
+ 
+     def step_metadata(self, input_batch, block_tables, slot_mappings, attn_groups) -> dict | None:
+-        """A taken batch's attention metadata: what the kernel reads, straight
+-        from the runner's block tables and slot mappings. vLLM's own builders
+-        (a launch or more a cache group, ~1.3 ms of host time a step with the
+-        GPU idle) are not run for it.
++        """A taken batch's attention metadata: none. The kernel reads the
++        runner's block tables, taken here; vLLM's own builders (a launch or
++        more a cache group, ~1.3 ms of host time a step with the GPU idle)
++        are not run for it.
+ 
+         Returns None for a batch the kernel does not take, for tables it
+         cannot address (the regular path then serves, with vLLM's metadata)
+@@ -282,9 +270,7 @@ class StepSeam:
+         self.inputs, self.input_batch = got, input_batch
+         if self.check:
+             return None
+-        # the Engram hashes, vLLM's own, read the batch's request starts from the sliding-window metadata
+-        starts = input_batch.query_start_loc[: input_batch.num_reqs + 1]
+-        return {self.model.model.engram_swa_prefix: StepQueries(starts)}
++        return {}  # a served step reads no attention metadata: the kernel hashes and looks up Engram too
+ 
+     def _groups(self, attn_groups) -> dict:
+         """Cache layer name -> its attention group (vLLM's, fixed after startup)."""
+@@ -294,9 +280,11 @@ class StepSeam:
+         return self._by_layer[1]
+ 
+     def _inputs(self, input_batch, block_tables, slot_mappings, attn_groups) -> tuple | str:
+-        """The step's block tables, state blocks and table rows, or why they
+-        are not what the kernel addresses. A cache's table is its group's,
+-        mapped to the cache's kernel blocks as vLLM's builders map it."""
++        """The step's block tables (the sliding-window caches', the
++        compressed caches', the compressor state caches') and table rows, or
++        why they are not what the kernel addresses. A cache's table is its
++        group's, mapped to the cache's kernel blocks as vLLM's builders map
++        it."""
+         from .inputs import step_refusal
+ 
+         t, groups, mapped = self.runner.tables, self._groups(attn_groups), {}
+@@ -320,13 +308,14 @@ class StepSeam:
+             if main is None or main is not index:
+                 return f"layer {i}: the compressed and index caches are not one cache group"
+             compressed[i] = main
+-            if i in self._state_blocks:
++            if i in t.caches["state"]:
+                 ring = table(attn.compressor.state_cache.prefix)
+                 if ring is None:
+                     return f"layer {i}: the compressor state cache has no attention group"
+                 # a request's ring is one block, the first of its table (vLLM's CompressorMetadataBuilder: a row's
+-                # slot is that block * RING + position % RING; the runner's slot mapping, a paged cache's, is not it)
+-                states[i] = self._state_blocks[i].copy_(ring[:1, 0])
++                # slot is that block * RING + position % RING; the runner's slot mapping, a paged cache's, is not it):
++                # the preparation launch reads it there
++                states[i] = ring
+         end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
+         why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
+         if why is not None:
+@@ -351,8 +340,8 @@ class StepSeam:
+             if i in states:
+                 slots = md[attn.compressor.state_cache.prefix].slot_mapping
+                 theirs = int(slots[0]) // self.C.D.RING
+-                if theirs != int(states[i][0]):
+-                    bad.append(f"state block of layer {i} ({int(states[i][0])}, vLLM's {theirs})")
++                if theirs != int(states[i][0, 0]):
++                    bad.append(f"state block of layer {i} ({int(states[i][0, 0])}, vLLM's {theirs})")
+         rows = md[t.layers[0].attn.swa_cache_layer.prefix].token_to_req_indices
+         if rows is None or bool(rows[: self.rows].any()):
+             bad.append("the rows' request")
+@@ -378,45 +367,46 @@ class StepSeam:
+         if self.check:
+             self._check_inputs(get_forward_context().attn_metadata)
+         windows, compressed, states, table_rows = got
+-        self.marks["tables"] = time.perf_counter()
+-
+-        def engram_rows():
+-            hashes, mask = base.engram_hashes(input_ids, positions, lookback_token_ids)
+-            return hashes, mask, {
+-                k: base.layers[k].engram.embed(hashes).flatten(-2)[:rows]
+-                for k in self.runner.tables.engram
+-            }
+-
+-        if self.check and self.steps < 2:
+-            for n in self.check_layers:
+-                hashes, mask, engram = engram_rows()
+-                ref = self._reference(base, n, input_ids, positions, hashes, mask)
+-                torch.cuda.synchronize()  # a fault past here is the kernel's
+-                logger.info("gfx1250 step check %d: launching %d layers", self.steps, n)
+-                got = self.runner.check_step(
+-                    n, input_ids, positions, table_rows, windows, compressed, states, engram,
+-                )
+-                for what in ("after_attention", "after_ffn", "hidden"):
+-                    self._compare(ref[what], got[what], f"{n} layers, {what}")
+-                logger.info(
+-                    "gfx1250 step check %d, %d layers: %.3f ms by the kernel's stamps, %.3f ms on the host; "
+-                    "norms by row: stream %s, attention output %s, FFN output %s",
+-                    self.steps, n, got["ms"], got["wall_ms"], *(
+-                        " ".join(f"{v:.2f}" for v in ref[k].float().norm(dim=-1).tolist())
+-                        for k in ("after_attention", "attention", "ffn")
+-                    ),
+-                )
+-        ref = base.forward_layers(*args) if self.check else None
+-        _, _, engram = engram_rows()
+-        self.marks["engram"] = time.perf_counter()
++        if lookback_token_ids is None:
++            self.off, self.batch = "a served step reached the model with no lookback window", None
++            logger.warning("gfx1250 step: off, vLLM's regular path serves decode: %s", self.off)
++            self.runner.forget_drafts()
++            return base.forward_layers(*args)
++        ref = None
+         if self.check:
++            if self.steps < 2:
++                torch.cuda.synchronize()
++                bad = self.runner.check_inputs(input_ids, positions, table_rows, states, lookback_token_ids)
++                if bad:
++                    logger.error("gfx1250 step check %d: the preparation launch's %s differ from their definition", self.steps, bad)
++                else:
++                    logger.info("gfx1250 step check %d: the preparation launch wrote the step's inputs as defined", self.steps)
++                for n in self.check_layers:
++                    hashes, mask = base.engram_hashes(input_ids, positions, lookback_token_ids)
++                    cut = self._reference(base, n, input_ids, positions, hashes, mask)
++                    torch.cuda.synchronize()  # a fault past here is the kernel's
++                    logger.info("gfx1250 step check %d: launching %d layers", self.steps, n)
++                    got = self.runner.check_step(
++                        n, input_ids, positions, table_rows, windows, compressed, states, lookback_token_ids,
++                    )
++                    for what in ("after_attention", "after_ffn", "hidden"):
++                        self._compare(cut[what], got[what], f"{n} layers, {what}")
++                    logger.info(
++                        "gfx1250 step check %d, %d layers: %.3f ms by the kernel's stamps, %.3f ms on the host; "
++                        "norms by row: stream %s, attention output %s, FFN output %s",
++                        self.steps, n, got["ms"], got["wall_ms"], *(
++                            " ".join(f"{v:.2f}" for v in cut[k].float().norm(dim=-1).tolist())
++                            for k in ("after_attention", "attention", "ffn")
++                        ),
++                    )
++            ref = base.forward_layers(*args)
+             torch.cuda.synchronize()
+             end = int(self.input_batch.seq_lens_cpu_upper_bound[: self.input_batch.num_reqs].max())
+             logger.info("gfx1250 step check %d: launching the step (request ends at %d)", self.steps, end)
+         states_np = self.sampler.sampling_states
+         idx = batch.idx_mapping_np
+         self.runner.step(
+-            input_ids, positions, table_rows, windows, compressed, states, engram,
++            input_ids, positions, table_rows, windows, compressed, states, lookback_token_ids,
+             batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx],
+             [int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
+             marks=self.marks,
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+index 22a5213..22d1325 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+@@ -40,10 +40,12 @@ CTX_TAPS = (NL - 4, NL - 3, NL - 2)  # rows whose outputs feed the draft context
+ ENTRY_DRAFT, ENTRY_TARGET = NL + NDR, NL + NDR + 1
+ # lflags (`step.py`): bit 0 a selecting layer's body, 1 compressor, 2 ratio 1,
+ # 3 indexer, 4 draft-context tap, 5 produces the candidate blocks, 6 scores
+-# candidates, 7 the next layer has Engram
+-F_BODY, F_COMP, F_RATIO1, F_INDEX, F_TAP, F_CAND, F_REINDEX, F_ENGRAM = (
+-    1, 2, 4, 8, 16, 32, 64, 128,
++# candidates, 7 the next layer has Engram, 9 the target entry runs that
++# Engram's lookup and kv (`step.ENG_ENTRY`: every Engram layer's, here)
++F_BODY, F_COMP, F_RATIO1, F_INDEX, F_TAP, F_CAND, F_REINDEX, F_ENGRAM, F_ENTRY = (
++    1, 2, 4, 8, 16, 32, 64, 128, 512,
+ )
++ENGRAM_ROW = 256  # an Engram table row's FP8 bytes (a UE8M0 scale a 32 of them follows in the scale table)
+ WINDOW_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_WIN_V41}
+ MAIN_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_MAIN_FP4}
+ INDEX_RECORD = D.INDEX_DIM + 4  # an FP8 index key and its fp32 scale
+@@ -52,7 +54,7 @@ ALIGN = 16  # the kernel's widest store into a cache
+ # the kernel tests (a non-zero `ibat` runs the scorer) or never reads there
+ ZERO_KEYS = frozenset(
+     k for k, role in buffers.LKEYS_ROLE.items() if role == buffers.VALUE
+-) | frozenset("engw engws enggw engemb ibat iscale kwd kws kmd kms mkv".split())
++) | frozenset("engw engws enggw engemb ibat iscale kwd kws kmd kms mkv".split())  # (engemb: the entry looks up)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -81,7 +83,7 @@ class LayerPlan:
+             if self.compresses:
+                 f |= F_COMP | (F_RATIO1 if self.ratio == 1 else 0)
+         if self.engram_next:
+-            f |= F_ENGRAM
++            f |= F_ENGRAM | F_ENTRY
+         return f
+ 
+ 
+@@ -263,7 +265,12 @@ class StepTables:
+             "kvw": z32(T, -1),
+             "kvw_d": z32(T, -1),
+             "dgeom": z32(64),
++            # Engram's lookback snapshot [row][n-gram]: the entry hashes it (`inputs.engram_snapshot`)
++            "snap": torch.zeros(T * M.ES.NGR, dtype=torch.int64, device=dev),
+         }
++        look = self._look_words.clone()
++        look[:, M.ES.LW_SNAP] = self.step["snap"].data_ptr()
++        scratch["englook"].view(torch.int64)[: look.numel()].copy_(look.view(-1))
+         for i in self.owners:  # each kv source's state blocks (a request each)
+             self.step[f"slots{i}"] = z32(D.MAX_REQ)
+         # STATE: the draft distribution of the last kernel step, read by the next verification
+@@ -284,7 +291,6 @@ class StepTables:
+         self.engram = {}
+         for k in engram_layers:
+             self.engram[k] = W.engram(layers[k].engram, tp_group)
+-            self.engram[k]["engemb"] = torch.zeros(T, W.ENG_W, dtype=torch.bfloat16, device=dev)
+         rows = [
+             W.layer_row(layers[i], layers[i + 1] if i + 1 < NL else None, None if i + 1 < NL else target.norm)
+             for i in range(NL)
+@@ -383,6 +389,69 @@ class StepTables:
+         self.owners = [i for i, p in enumerate(self.plans) if p.compresses]
+         self.ropes = [rope_table(b.attn.rotary_emb) for b in layers + dlayers]
+         self.caches = self._bind_caches()
++        self._look_words = self._bind_engram(target)
++
++    def _bind_engram(self, target) -> torch.Tensor:
++        """The target entry's Engram lookup inputs, `engram.LW` int64 words a
++        slot (an Engram layer): the layer's hash constants (multipliers,
++        column sizes and offsets, pad id) and this rank's shard of its table
++        (its FP8 rows, their scales, its first row). The entry hashes the
++        step's lookback snapshot and reads the rows itself; `self.lookup` is
++        what the snapshot is made from (`inputs.engram_snapshot`)."""
++        from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
++
++        ES, lids = self.M.ES, self.engram_layers
++        hs = getattr(target, "engram_hash", None)
++        if hs is None or [k - 1 for k in lids] != list(self.M.ENG_ROWS) or len(lids) != ES.NSLOT:
++            raise MonoUnsupported(f"Engram layers {lids} (the step's entry serves the layers after rows {self.M.ENG_ROWS})")
++        if (
++            tuple(hs.multipliers.shape[1:]) != (ES.NGR,)
++            or tuple(hs.primes.shape[1:]) != (ES.NGR - 1, ES.NHC)
++            or tuple(hs.offsets.shape[1:]) != (ES.NCOL,)
++            or hs.lookback_depth < ES.NGR - 1
++            or hs.token_map.dtype != torch.int32
++        ):
++            raise MonoUnsupported(
++                f"Engram hashing: {tuple(hs.primes.shape[1:])} columns of {tuple(hs.multipliers.shape[1:])}-grams, "
++                f"lookback {hs.lookback_depth}"
++            )
++        self.lookup = {
++            "token_map": hs.token_map, "pad_id": int(hs.pad_id), "depth": int(hs.lookback_depth),
++            "dead_token": IMAGE_SENTINEL_BASE_ID,
++        }
++        self.engram_tables = {}
++        words = torch.zeros(ES.NSLOT, ES.LW, dtype=torch.int64)
++        for slot, k in enumerate(lids):
++            op = self.layers[k].engram
++            tab, i = op.embed_tokens, op.layer_hash_index
++            rows, scales = tab.weight.data, tab.weight_scale_inv.data
++            if tab.cpu_offload or tab.packed_fp4 or tab.dp_size != 1 or tab.peer_rows:
++                raise MonoUnsupported(
++                    f"layer {k} Engram table: host memory, MXFP4 rows or a DP-shared table "
++                    "(the step's entry reads this rank's FP8 shard on its device)"
++                )
++            if (
++                rows.dtype != torch.float8_e4m3fn
++                or scales.dtype != torch.uint8
++                or tuple(rows.shape[1:]) != (ENGRAM_ROW,)
++                or tuple(scales.shape) != (rows.shape[0], ENGRAM_ROW // 32)
++                or not (rows.is_contiguous() and scales.is_contiguous())
++                or tab.part_n_hash_cols != ES.HPR
++                or tab.head_start != self.rank * ES.HPR
++            ):
++                raise MonoUnsupported(
++                    f"layer {k} Engram table {tuple(rows.shape)} {rows.dtype}, scales {tuple(scales.shape)}, "
++                    f"columns {tab.head_start} .. +{tab.part_n_hash_cols}"
++                )
++            self.engram_tables[k] = (rows, scales)
++            words[slot, ES.LW_MULT : ES.LW_MULT + ES.NGR] = hs.multipliers[i].cpu().to(torch.int64)
++            words[slot, ES.LW_SIZE : ES.LW_SIZE + ES.NCOL] = hs.primes[i].reshape(-1).cpu().to(torch.int64)
++            words[slot, ES.LW_OFF : ES.LW_OFF + ES.NCOL] = hs.offsets[i].cpu().to(torch.int64)
++            words[slot, ES.LW_PAD] = int(hs.pad_id)
++            words[slot, ES.LW_ROW0] = int(tab.vocab_start_idx)
++            words[slot, ES.LW_WP] = rows.data_ptr()
++            words[slot, ES.LW_SP] = scales.data_ptr()
++        return words
+ 
+     # ------------------------------------------------------------ vLLM's caches
+     def _bind_caches(self) -> dict:
+@@ -542,6 +611,7 @@ class StepTables:
+         add("state", self.state)
+         add("weights", self.keep)
+         add("sel", [self.isel, self.irow, self.ilog, self.ibmax, self.icand])
++        add("engram", [self.engram_tables, self.lookup["token_map"]])
+         add("tables", [self.fptab, self.tp, self.ctxtab])
+         for Ly, b in enumerate(self.layers + self.dlayers):
+             a = b.attn
+@@ -561,13 +631,18 @@ class StepTables:
+         """Check mode: the layer table of a build of the first `layers` target
+         layers. Its last layer ends the model: that row takes the final
+         attention front, and neither stages an Engram layer after it nor taps
+-        the draft context."""
++        the draft context. (The entry still runs every Engram layer's lookup
++        and kv, as the first row asks: a cut before a layer leaves its kv
++        unread.)"""
+         L = self.M.LKEYS
+         rows = [list(r) for r in self.rows]
+         last = rows[layers - 1]
+         for k in ("afnh", "afnl", "ahsc", "ahbs", "anw"):
+             last[L.index(k)] = self.rows[NL - 1][L.index(k)]
+-        last[L.index("lflags")] &= ~F_ENGRAM
++        if layers - 1 != self.M.ENG_ROWS[0]:  # (the entry reads the first Engram row's flags)
++            last[L.index("lflags")] &= ~(F_ENGRAM | F_ENTRY)
++        else:
++            last[L.index("lflags")] &= ~F_ENGRAM
+         for r in rows[:NL]:
+             r[L.index("lflags")] &= ~F_TAP
+         head = self.fptab[: len(self.M.FPTRS) + len(self.M.ATAB)].tolist()
+-- 
+2.43.0
+

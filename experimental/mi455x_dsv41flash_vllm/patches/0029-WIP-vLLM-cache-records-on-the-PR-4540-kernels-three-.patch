@@ -1,7 +1,7 @@
 From 21d4b79443254a78f9bd1263b4772b0ffb8a67d8 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 04:49:27 +0000
-Subject: [PATCH 29/32] WIP: vLLM cache records on the PR 4540 kernels
+Subject: [PATCH 29/33] WIP: vLLM cache records on the PR 4540 kernels
  (three-way merge of the PR 4542 port)
 
 ---

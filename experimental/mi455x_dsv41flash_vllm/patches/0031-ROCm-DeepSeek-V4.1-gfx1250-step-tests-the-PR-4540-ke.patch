@@ -1,7 +1,7 @@
 From 7fa61ed2db18f087580960e4cbfe2f83254ce498 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 05:08:20 +0000
-Subject: [PATCH 31/32] [ROCm][DeepSeek-V4.1] gfx1250 step tests: the PR 4540
+Subject: [PATCH 31/33] [ROCm][DeepSeek-V4.1] gfx1250 step tests: the PR 4540
  kernel's host contract
 
 The launch takes no rotation; the step time is CTA 0's entry to the last
