@@ -37,6 +37,7 @@ else
 fi
 CHECK=${CHECK:-0}
 TIMELINE=${TIMELINE:-}
+PATCHES_DIR=${PATCHES_DIR:-$HERE/patches}   # the patch set applied (A/B: a copy without one patch)
 EXTRA_ENV=${EXTRA_ENV:-}         # more container environment, "K=V K2=V2" (experiments)
 # ROTATION: the step kernel's cluster rotation (ROCm/ATOM #4542): off (default), vote, or a fixed 0..3 (A/B arms)
 ROTATION=${ROTATION:-off}
@@ -75,7 +76,7 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" \
   --device=/dev/kfd --device=/dev/dri --group-add video \
   --ipc=host --network=host --security-opt seccomp=unconfined --cap-add SYS_PTRACE --cap-add SYS_NICE \
-  --shm-size 64g -v /data:/data -v "$OUT":/out -v "$HERE/patches":/patches:ro \
+  --shm-size 64g -v /data:/data -v "$OUT":/out -v "$PATCHES_DIR":/patches:ro \
   -e HIP_VISIBLE_DEVICES="$GPUS" -e HF_HUB_OFFLINE=1 -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
   -e VLLM_ROCM_USE_AITER=1 -e VLLM_ROCM_USE_AITER_MOE=1 -e VLLM_ROCM_USE_AITER_LINEAR=0 \
   -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE -e AITER_TRITON_LOG_LEVEL=ERROR \
