@@ -1,0 +1,185 @@
+From b75e2715e5836823557d4f7524c003f6a186a9b5 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 04:14:29 +0000
+Subject: [PATCH 32/32] [ROCm][DeepSeek-V4.1] gfx1250 step timeline: where the
+ host spends the idle time before a step
+
+Eight host marks between a step's draft launch and the next step's
+issue: outputs taken, drafts taken, the next batch at the worker, its
+attention metadata, the model's forward, the step's tables, the Engram
+rows, the launch.
+---
+ .../amd/test_gfx1250_step_runner.py           |  6 +++---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 20 +++++++++++++++----
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 11 ++++++++++
+ 3 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 57db657..e9ca8c7 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -46,10 +46,10 @@ def test_the_step_times_read_the_stamps():
+ def test_the_timeline_is_a_file_a_rank_when_asked(tmp_path):
+     assert R.open_timeline(None, 0) is None and R.open_timeline("", 0) is None
+     f = R.open_timeline(str(tmp_path / "step"), 2)
+-    f.write("1,0.5,2.4,1.0,2.0,2.3\n")
+-    text = (tmp_path / "step.rank2.csv").read_text()
+-    assert text == "step,idle_ms,target_host_ms,draft_host_ms,layers_ms,target_ms\n1,0.5,2.4,1.0,2.0,2.3\n"
+     f.close()
++    header = (tmp_path / "step.rank2.csv").read_text().strip().split(",")
++    assert header[:6] == ["step", "idle_ms", "target_host_ms", "draft_host_ms", "layers_ms", "target_ms"]
++    assert tuple(header[6:]) == R.HOST_MARKS and R.HOST_MARKS[-1] == "issue"
+ 
+ 
+ def test_the_receive_buffer_holds_the_kernel_layout():
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index b7d0a9b..04edc2e 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -64,6 +64,11 @@ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ # stamp slots of a CTA's 32 (kernels/step.py, tail.py): the first layer's start, the last layer's end, the verify's end
+ ST_SLOTS, ST_START, ST_LAYERS, ST_VERIFY = 32, 0, 18, 21
+ CHECK_REPEATS = 4  # launches of a check-mode cut
++# the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
++# completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
++# attention metadata was being built, the model's forward was entered, the step's tables were read from the metadata,
++# the Engram rows were looked up and gathered, the launch was issued
++HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "tables", "engram", "issue")
+ 
+ 
+ def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
+@@ -116,7 +121,7 @@ def open_timeline(prefix: str | None, rank: int):
+     if not prefix:
+         return None
+     f = open(f"{prefix}.rank{rank}.csv", "w", buffering=1)
+-    f.write("step,idle_ms,target_host_ms,draft_host_ms,layers_ms,target_ms\n")
++    f.write("step,idle_ms,target_host_ms,draft_host_ms,layers_ms,target_ms," + ",".join(HOST_MARKS) + "\n")
+     return f
+ 
+ 
+@@ -287,7 +292,7 @@ class StepRunner:
+ 
+     def step(
+         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_blocks,
+-        engram_rows, req_ids, temperatures, top_ps, seeds=None,
++        engram_rows, req_ids, temperatures, top_ps, seeds=None, marks: dict | None = None,
+     ) -> None:
+         """One step's inputs and both launches, on the current stream.
+ 
+@@ -300,6 +305,8 @@ class StepRunner:
+             engram_rows: Engram layer -> `[rows, ENG_W]` its embedding rows
+                 (`engram.embed(hashes).flatten(-2)`).
+             req_ids, temperatures, top_ps, seeds: the requests' sampling.
++            marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
++                on the way to this step, for the timeline.
+ 
+         The step buffers' fill and the target launch read fixed addresses
+         only: the second step with the same addresses captures them as a CUDA
+@@ -355,11 +362,16 @@ class StepRunner:
+         if timed:
+             torch.cuda.synchronize()
+             t_draft = time.perf_counter()
+-            idle = 0.0 if self._t_done is None else (t_issue - self._t_done) * 1e3
++            done = self._t_done
++            idle = 0.0 if done is None else (t_issue - done) * 1e3
+             self._t_done = t_draft
++            at = dict(marks or {}, issue=t_issue)
++            cols = ",".join(
++                f"{(at[k] - done) * 1e3:.4f}" if done is not None and k in at else "" for k in HOST_MARKS
++            )
+             self._timeline.write(
+                 f"{self._steps},{idle:.4f},{(t_target - t_issue) * 1e3:.4f},{(t_draft - t_target) * 1e3:.4f},"
+-                f"{layers:.4f},{target:.4f}\n"
++                f"{layers:.4f},{target:.4f},{cols}\n"
+             )
+ 
+     def verify_outputs(self, requests: int):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index a12268b..7027387 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -33,6 +33,7 @@ stamps the stages of each layer (`kernels/step.py` `kt`), saved a rank.
+ """
+ 
+ import os
++import time
+ import weakref
+ from typing import Any
+ 
+@@ -160,6 +161,7 @@ class StepSeam:
+         self.staged: Any = None  # its input batch, block tables and groups (`stage`)
+         self.served: Any = None  # the input batch whose target launch ran
+         self.steps = self.fallbacks = 0
++        self.marks: dict[str, float] = {}  # host times on the way to the next step (the runner's timeline)
+         self.check_rows = self.check_same = self.check_first = 0
+         self._aux: list[torch.Tensor] = []
+         self._state_blocks: dict[int, torch.Tensor] = {}
+@@ -191,6 +193,7 @@ class StepSeam:
+         """Whether the kernel serves the scheduled batch (`BatchReqState`).
+         The first served step builds the runner, collectively."""
+         self.served = None
++        self.marks["batch"] = time.perf_counter()
+         why = self._refusal(batch)
+         if why is None and self.runner is None:
+             why = self._build()
+@@ -246,6 +249,7 @@ class StepSeam:
+     def stage(self, input_batch, block_tables, attn_groups) -> None:
+         """The batch's block tables and attention groups, as its attention
+         metadata is built."""
++        self.marks["metadata"] = time.perf_counter()
+         self.staged = (input_batch, block_tables, attn_groups) if self.batch is not None else None
+ 
+     def _draft_tables(self, block_tables, attn_groups) -> list[torch.Tensor] | None:
+@@ -301,6 +305,7 @@ class StepSeam:
+         from vllm.forward_context import get_forward_context
+ 
+         args = (input_ids, positions, intermediate_tensors, inputs_embeds, lookback_token_ids)
++        self.marks["forward"] = time.perf_counter()
+         batch, staged = self.batch, self.staged
+         md = get_forward_context().attn_metadata
+         rows = positions.shape[0]
+@@ -313,6 +318,7 @@ class StepSeam:
+             self.runner.forget_drafts()
+             return base.forward_layers(*args)
+         windows, compressed, states, table_rows = got
++        self.marks["tables"] = time.perf_counter()
+ 
+         def engram_rows():
+             hashes, mask = base.engram_hashes(input_ids, positions, lookback_token_ids)
+@@ -351,6 +357,7 @@ class StepSeam:
+                 )
+         ref = base.forward_layers(*args) if self.check else None
+         _, _, engram = engram_rows()
++        self.marks["engram"] = time.perf_counter()
+         if self.check:
+             torch.cuda.synchronize()
+             end = int(staged[0].seq_lens_cpu_upper_bound[: staged[0].num_reqs].max())
+@@ -361,7 +368,9 @@ class StepSeam:
+             input_ids, positions, table_rows, windows, compressed, states, engram,
+             batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx],
+             [int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
++            marks=self.marks,
+         )
++        self.marks = {}
+         self.served = staged[0]
+         self.steps += 1
+         hidden = self.runner.hidden(rows)
+@@ -431,6 +440,7 @@ class StepSeam:
+         if self.served is None or self.served is not input_batch:
+             return None
+         out, verdict = self.runner.verify_outputs(input_batch.num_reqs)
++        self.marks["take"] = time.perf_counter()
+         return SamplerOutput(
+             sampled_token_ids=out.to(torch.int64),
+             logprobs_tensors=None,
+@@ -445,6 +455,7 @@ class StepSeam:
+         served, self.served = self.served, None
+         if served is None or served is not input_batch:
+             return None
++        self.marks["drafts"] = time.perf_counter()
+         return self.runner.draft_ids(input_batch.num_reqs)
+ 
+ 
+-- 
+2.43.0
+
