@@ -109,9 +109,27 @@ SERVER_LOG=runs/tp4_c1_mono1/server.log MONO=1 ./wait_and_bench.sh     # one hou
 The first requests after startup take seconds to their first token: vLLM compiles prefill kernels
 on first use. The AgentX client's warm-up phase covers it.
 
-## Measured (E13-03, 4 x MI455X, 2026-12-17)
+## Measured (4 x MI455X, 2026-12-17)
 
-RESULTS_TABLE
+AgentX, concurrency 1, one hour, mono decode (`MONO=1`, FP8 KV cache, forced acceptance 3.51), on
+B09-2 with `no_system_mem_limit=Y`, `numa_balancing=0` and the performance governor:
+
+| Metric | p50 | p90 | p95 | mean |
+|---|---|---|---|---|
+| Interactivity (1/TPOT, tok/s) | 1,326 | 1,270 | 1,249 | 1,314 |
+| TPOT (ms) | 0.75 | 0.79 | 0.80 | 0.76 |
+| TTFT (ms) | 145 | 319 | 1,024 | 304 |
+| End-to-end latency (s) | 0.64 | 3.98 | 5.02 | 1.44 |
+| Input length (tokens) | 133,817 | 563,313 | 626,238 | 234,621 |
+| Output length (tokens) | 519 | 4,662 | 5,917 | 1,515 |
+
+521 of 521 requests succeeded (0 errors) in 3,599 s; prefix cache hit 97.7%; 8,546 tok/s a GPU in
+and out. The kernel's own figures: a step every 2.5-2.7 ms (target launch 2.2-2.4 ms), 3.5 tokens a
+step, 1,300-1,400 tok/s.
+
+The same run on E13-03 stepped at 6.2-6.3 ms (561 tok/s p50 interactivity over the 29 minutes it
+ran before that host went down); ATOM's own image measured 9.1 ms a step there, so that host is slow
+for both. Stock vLLM decode (no `--monokernel`) measured 156 tok/s.
 
 ## Known limits
 
