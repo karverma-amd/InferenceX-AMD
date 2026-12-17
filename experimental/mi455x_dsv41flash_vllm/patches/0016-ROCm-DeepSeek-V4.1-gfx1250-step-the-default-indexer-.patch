@@ -1,7 +1,7 @@
 From 26f4572dcfdd9747690c7905ec31e2c2e980c5a1 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 00:32:32 +0000
-Subject: [PATCH 16/19] [ROCm][DeepSeek-V4.1] gfx1250 step: the default indexer
+Subject: [PATCH 16/20] [ROCm][DeepSeek-V4.1] gfx1250 step: the default indexer
  cache dtype is auto
 
 ---

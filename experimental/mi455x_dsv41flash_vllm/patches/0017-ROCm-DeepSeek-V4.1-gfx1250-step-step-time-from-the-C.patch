@@ -1,7 +1,7 @@
 From adb467e9c42591b0b7fdd82731956fba91ab2cfa Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 00:41:49 +0000
-Subject: [PATCH 17/19] [ROCm][DeepSeek-V4.1] gfx1250 step: step time from the
+Subject: [PATCH 17/20] [ROCm][DeepSeek-V4.1] gfx1250 step: step time from the
  CTA stamps, layer-cut check
 
 The target launch's time is its first CTA start to its last CTA exit (the
