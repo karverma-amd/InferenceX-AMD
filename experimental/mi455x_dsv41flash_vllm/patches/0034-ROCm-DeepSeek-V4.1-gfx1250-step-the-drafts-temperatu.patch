@@ -1,0 +1,231 @@
+From 0478d953f1bb81a8854ee0961c26003d0b3b9651 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 06:02:44 +0000
+Subject: [PATCH 34/34] [ROCm][DeepSeek-V4.1] gfx1250 step: the drafts'
+ temperature, a statistics line
+
+The kernel samples a request's drafts at vLLM's draft temperature
+(speculative config draft_temperature_scale times the request's own), as
+the regular DSpark path does; the verify weighs a draft by the q it was
+drawn from.
+
+Every 256 served steps rank 0 logs the step period (a target launch's
+start to the next one's), the target launch's GPU time and the tokens a
+step emitted, read from the launch's stamps and the verdict in
+page-locked memory: no wait and no launch, so it is the figure of a run
+that is not being timed.
+---
+ .../amd/test_gfx1250_step_inputs.py           | 12 +++++
+ .../amd/test_gfx1250_step_runner.py           | 11 ++++
+ .../deepseek_v41/amd/mono/gfx1250/inputs.py   | 15 ++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 54 +++++++++++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     |  2 +-
+ 5 files changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+index 2901df1..e071ed0 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+@@ -164,3 +164,15 @@ def test_forced_acceptance_rides_the_bonus_row():
+     sp, ints = words(rows)
+     assert ints[ROWS - 1, 5] == I.SIM_MAGIC and ints[ROWS - 1, 6] == 3 and sp[ROWS - 1, 7] == np.float32(0.51)
+     assert ints[0, 5] == 0
++
++
++def test_the_drafts_take_their_own_temperature():
++    rows = I.SamplingRows()
++    rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.68])  # draft_temperature_scale 0.85
++    sp, _ = words(rows)
++    assert np.allclose(sp[:ROWS, 0], 1 / 0.8) and np.allclose(sp[:ROWS, 4], 1 / 0.68)
++    rows.fill(["a"], [0.0], [0.9], draft_temperatures=[0.0])  # a greedy request drafts greedily
++    sp, ints = words(rows)
++    assert (sp[:ROWS, 4] == 1.0).all() and ints[:ROWS, 3].all()
++    with pytest.raises(I.MonoUnsupported, match="greedy drafts"):
++        rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.0])
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 74060a9..e588308 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -76,3 +76,14 @@ def test_compile_only_is_scoped(monkeypatch):
+         assert os.environ["COMPILE_ONLY"] == "1"
+         raise RuntimeError
+     assert "COMPILE_ONLY" not in os.environ
++
++
++def test_the_statistics_line_leaves_the_waits_between_requests_out():
++    stats = R.StepStats(every=4)
++    tick = 100_000  # stamps a millisecond
++    assert stats.add(10 * tick, 5.5, 4) is None
++    assert stats.add(18 * tick, 5.5, 6) is None  # 8 ms after the first
++    assert stats.add(5000 * tick, 5.7, 1) is None  # the next request: its wait is not a period
++    line = stats.add(5008 * tick, 5.7, 5)
++    assert line == "4 steps: period 8.000 ms, target launch 5.600 ms, 4.00 tokens a step, 500 tokens/s"
++    assert stats.steps == 0 and stats.add(5016 * tick, 5.5, 1) is None and stats.periods == [8.0]
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+index 84c6fe3..556e26f 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+@@ -198,9 +198,13 @@ class SamplingRows:
+         self.seeded: dict[str, int] = {}  # request id -> its steps so far (this step's requests only)
+         self.pinned = torch.empty(SP_ROWS, 8, dtype=torch.float32, pin_memory=torch.cuda.is_available())
+ 
+-    def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0) -> None:
++    def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
+         """Stages the words of this step's requests (in batch order).
+-        `seeds[i]`: the request's own seed, None for the step counter's."""
++        `seeds[i]`: the request's own seed, None for the step counter's.
++        `draft_temperatures`: the temperature each request's drafts are
++        sampled at (vLLM's `draft_temperature_scale` times its own; None: its
++        own). The verify weighs a draft by the q it was drawn from, so any
++        value keeps the output distribution."""
+         req = len(req_ids)
+         n = req * ROWS
+         if n > T:
+@@ -208,11 +212,16 @@ class SamplingRows:
+         temps = np.asarray(temperatures, dtype=np.float32)[:req]
+         greedy = temps == 0
+         inv_t = np.where(greedy, 1.0, 1.0 / np.maximum(temps, 1e-6)).astype(np.float32)
++        drafts = temps if draft_temperatures is None else np.asarray(draft_temperatures, dtype=np.float32)[:req]
++        if ((drafts == 0) != greedy).any():
++            raise MonoUnsupported("greedy drafts for a sampled request")
++        inv_td = np.where(greedy, 1.0, 1.0 / np.maximum(drafts, 1e-6)).astype(np.float32)
+         sp = np.zeros((SP_ROWS, 8), dtype=np.float32)
+         ints = sp.view(np.int32)
+         sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
+         ints[:, 3] = 1  # rows past the batch: greedy
+-        sp[:n, 0] = sp[:n, 4] = np.repeat(inv_t, ROWS)
++        sp[:n, 0] = np.repeat(inv_t, ROWS)
++        sp[:n, 4] = np.repeat(inv_td, ROWS)
+         sp[:n, 1] = np.repeat(np.where(greedy, 1.0, np.asarray(top_ps, dtype=np.float32)[:req]), ROWS)
+         ints[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS)
+         ints[:n, 5] = np.repeat([int(r in self.drafted) for r in req_ids], ROWS)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 9f1531e..1ceb2c4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -23,6 +23,11 @@ come) writes the STOP word on every rank's receive buffer; it is read behind
+ each target launch and `StepTimeout` raised at the next step: the outputs of a
+ step computed on stale data are not valid.
+ 
++Every `STATS_STEPS` served steps one log line gives the step period, the
++target launch's GPU time and the tokens a step emitted, from what a target
++launch leaves anyway (its stamps, the verdict in page-locked memory): no wait,
++no launch.
++
+ `VLLM_DSV41_MONO_TIMELINE=<prefix>` writes each served step's times to
+ `<prefix>.rank<r>.csv`: the host's (how long the GPU sat idle before the step,
+ the target and the draft launch from issue to completion) and the kernel's
+@@ -59,6 +64,8 @@ STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP wor
+ IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
+ POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
+ STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
++STATS_STEPS = 256  # served steps a statistics line
++STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a request, not a step's period
+ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
+ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+@@ -123,6 +130,40 @@ def step_ms(start: int, exits: np.ndarray) -> float:
+     return max(int(stamped.max()) - int(start), 0) / 1e5
+ 
+ 
++class StepStats:
++    """The served steps' figures over `every` steps: the step period (a target
++    launch's start to the next one's, the waits between requests left out),
++    the target launch's GPU time and the tokens a step emitted."""
++
++    def __init__(self, every: int = STATS_STEPS) -> None:
++        self.every = every
++        self.last = 0
++        self.periods: list[float] = []
++        self.targets: list[float] = []
++        self.tokens = self.steps = 0
++
++    def add(self, start: int, target_ms: float, tokens: int) -> str | None:
++        """One target launch: its start stamp (100 MHz ticks), GPU
++        milliseconds and emitted tokens. Returns the line to log when
++        `every` steps are in, else None."""
++        if self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5:
++            self.periods.append((start - self.last) / 1e5)
++        self.last = start
++        self.targets.append(target_ms)
++        self.tokens += tokens
++        self.steps += 1
++        if self.steps < self.every:
++            return None
++        period = float(np.median(self.periods)) if self.periods else 0.0
++        per_step = self.tokens / self.steps
++        line = (
++            f"{self.steps} steps: period {period:.3f} ms, target launch {float(np.median(self.targets)):.3f} ms, "
++            f"{per_step:.2f} tokens a step" + (f", {per_step / period * 1e3:.0f} tokens/s" if period else "")
++        )
++        self.periods, self.targets, self.tokens, self.steps = [], [], 0, 0
++        return line
++
++
+ def open_timeline(prefix: str | None, rank: int):
+     """The rank's timeline file (line-buffered, with its header), or None
+     when `prefix` is unset or empty."""
+@@ -218,6 +259,9 @@ class StepRunner:
+         self._stop_ready = torch.cuda.Event()
+         self._stop_ready.record()
+         self._owed = False
++        self._stats = StepStats()
++        # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
++        self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
+         self.tables = StepTables(
+             self.K, target, lm_head, draft, text_config, self.scratch, self.recv, self.rank,
+             group.device_group, kv_rec, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16, noise_token_id,
+@@ -345,6 +389,9 @@ class StepRunner:
+                 f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device wait ran out, rank {self.rank}); "
+                 "its outputs are invalid"
+             )
++        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1)
++        if line is not None and self.rank == 0:
++            logger.info("gfx1250 step: %s", line)
+         return ms
+ 
+     def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback) -> tuple:
+@@ -415,7 +462,7 @@ class StepRunner:
+ 
+     def step(
+         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
+-        lookback, req_ids, temperatures, top_ps, seeds=None, marks: dict | None = None,
++        lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
+     ) -> None:
+         """One step's three launches, on the current stream.
+ 
+@@ -428,7 +475,8 @@ class StepRunner:
+                 block table.
+             lookback: `[requests, depth]` the tokens before each request's
+                 first row (the runner's Engram lookback window).
+-            req_ids, temperatures, top_ps, seeds: the requests' sampling.
++            req_ids, temperatures, top_ps, seeds, draft_temperatures: the
++                requests' sampling (`SamplingRows.fill`).
+             marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
+                 on the way to this step, for the timeline.
+ 
+@@ -445,7 +493,7 @@ class StepRunner:
+         if timed:
+             torch.cuda.synchronize()
+             t_issue = time.perf_counter()
+-        self.sampling.fill(req_ids, temperatures, top_ps, seeds)
++        self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+         self.tables.bind_step(window_tables, compressed_tables)
+         key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 68d900b..2de26f8 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -409,7 +409,7 @@ class StepSeam:
+             input_ids, positions, table_rows, windows, compressed, states, lookback_token_ids,
+             batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx],
+             [int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
+-            marks=self.marks,
++            draft_temperatures=states_np.draft_temperature.np[idx], marks=self.marks,
+         )
+         self.marks = {}
+         self.served = self.input_batch
+-- 
+2.43.0
+
