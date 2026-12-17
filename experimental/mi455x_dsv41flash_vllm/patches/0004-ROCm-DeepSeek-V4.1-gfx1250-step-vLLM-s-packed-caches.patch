@@ -1,7 +1,7 @@
 From 7571e5621df605a570dc3796cdcd089d1d89d26a Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:11:07 +0000
-Subject: [PATCH 04/27] [ROCm][DeepSeek-V4.1] gfx1250 step: vLLM's packed
+Subject: [PATCH 04/28] [ROCm][DeepSeek-V4.1] gfx1250 step: vLLM's packed
  caches on the host
 
 The arithmetic of vLLM's DeepSeek-V4.1 caches the step kernel has to read and

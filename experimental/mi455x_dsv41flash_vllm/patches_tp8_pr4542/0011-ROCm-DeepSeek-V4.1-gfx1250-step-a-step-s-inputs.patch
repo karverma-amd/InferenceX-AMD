@@ -1,0 +1,356 @@
+From 1c4957d788e77b00ae7c457140bb283dbbaa77ab Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:52:45 +0000
+Subject: [PATCH 11/27] [ROCm][DeepSeek-V4.1] gfx1250 step: a step's inputs
+
+fill_step writes the step buffers from the step's positions and ids with
+fixed-shape device operations (windows, visible compressed rows, compress
+and write plans, the draft context's RoPE rows, state blocks), so a CUDA
+graph captures it. SamplingRows stages each row's sampling words on the
+host: temperature, top-p, seeds (a seeded request repeats its noise), the
+kernel's own draft distribution when the last launch drew the drafts, and
+forced acceptance. step_refusal names the steps past the kernel's bounds.
+---
+ .../amd/test_gfx1250_step_inputs.py           | 126 +++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/inputs.py   | 196 ++++++++++++++++++
+ 2 files changed, 322 insertions(+)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+new file mode 100644
+index 0000000..4b9df72
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 step's inputs (`inputs`). Host-only, CPU tensors."""
++
++import numpy as np
++import pytest
++import torch
++
++pytest.importorskip("flydsl")
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250 import inputs as I  # noqa: E402
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
++
++T, ROWS = I.T, I.ROWS
++
++
++def buffers():
++    z = lambda n, fill=0: torch.full((n,), fill, dtype=torch.int32)
++    S = {
++        "rpos": torch.zeros(T, dtype=torch.int64), "tids": z(T, 7), "dids": z(40, 7), "kmeta": z(T * 4, 7),
++        "ibat": z(T, 7), "ctx_rcos": torch.ones(T * 32), "ctx_rsin": torch.ones(T * 32),
++        "slots2": z(D.MAX_REQ, 7), "slots20": z(D.MAX_REQ, 7),
++    }
++    for r in (1, 2):
++        S.update({f"ibound{r}": z(T), f"cplan{r}": z(T * 4, 7), f"wplan{r}": z(T * 4, 7)})
++    scratch = {"cnt": torch.ones(64, dtype=torch.int32), "ss": torch.ones(64, dtype=torch.int32),
++               "mbest": torch.ones(16, dtype=torch.int64)}
++    return S, scratch
++
++
++def fill(first_pos, table_row=3):
++    S, scratch = buffers()
++    pos = torch.arange(first_pos, first_pos + ROWS)
++    rope = torch.arange((first_pos + ROWS) * D.RCS, dtype=torch.float32).view(-1, D.RCS)
++    I.fill_step(S, scratch, pos, torch.arange(100, 100 + ROWS), torch.full((ROWS,), table_row),
++                {2: torch.tensor([5]), 20: torch.tensor([9])}, rope)
++    return S, scratch, rope
++
++
++def test_a_step_names_its_rows_windows_and_drafts():
++    S, scratch, rope = fill(1000)
++    assert S["rpos"][:ROWS].tolist() == list(range(1000, 1006))
++    assert S["tids"][:ROWS].tolist() == list(range(100, 106)) and S["dids"][:5].tolist() == list(range(101, 106))
++    meta = S["kmeta"].view(T, 4)
++    # the causal window of vLLM's sliding-window attention: max(p - 127, 0) .. p
++    assert meta[2].tolist() == [1002 - 127, 128, 3, 0] and not meta[ROWS:].any()
++    assert S["ibat"][:ROWS].tolist() == [3] * ROWS and (S["ibat"][ROWS:] == -1).all()
++    assert S["slots2"][0] == 5 and S["slots20"][0] == 9
++    assert torch.equal(S["ctx_rcos"].view(T, 32)[4], rope[1004, :32])
++    assert torch.equal(S["ctx_rsin"].view(T, 32)[4], rope[1004, 32:])
++    assert not scratch["cnt"].any() and not scratch["ss"].any() and (scratch["mbest"] == I.INT64_MIN).all()
++    S, _, _ = fill(10)
++    assert S["kmeta"].view(T, 4)[0].tolist() == [0, 11, 3, 0]
++
++
++@pytest.mark.parametrize("first_pos", [1000, 1001, 0])
++def test_the_plans_are_the_compressor_arithmetic(first_pos):
++    S, _, _ = fill(first_pos)
++    pos = list(range(first_pos, first_pos + ROWS))
++    assert S["ibound1"][:ROWS].tolist() == [p + 1 for p in pos]
++    assert S["ibound2"][:ROWS].tolist() == [(p + 1) // 2 for p in pos]
++    # ratio 2: a group closes at an odd position, with the row before it
++    closing = [(j, 3, p, max(1 - j, 0)) for j, p in enumerate(pos) if p % 2]
++    c2 = S["cplan2"].view(T, 4)
++    assert [tuple(r) for r in c2[: len(closing)].tolist()] == closing and (c2[len(closing):] == -1).all()
++    # ratio 1: every row is a record; every row of the step is rewritten (its positions repeat after a rejection)
++    c1, w2 = S["cplan1"].view(T, 4), S["wplan2"].view(T, 4)
++    assert c1[:ROWS, 2].tolist() == pos and (c1[ROWS:] == -1).all()
++    assert w2[:ROWS, 0].tolist() == list(range(ROWS)) and (w2[ROWS:] == -1).all()
++
++
++def test_steps_past_the_kernel_bounds_are_refused():
++    assert I.step_refusal(ROWS, 1000, 64) is None
++    assert I.step_refusal(ROWS, I.ILW, I.ILW // 32) is None
++    assert "index scorer" in I.step_refusal(ROWS, I.ILW + 1, 1 << 20)
++    assert "block table" in I.step_refusal(ROWS, 2049, 64)
++    assert "whole requests" in I.step_refusal(ROWS + 1, 100, 64)
++    assert "whole requests" in I.step_refusal(0, 100, 64)
++
++
++def words(rows):
++    sp = rows.pinned.numpy()
++    return sp, sp.view(np.int32)
++
++
++def test_the_sampling_rows_follow_the_request():
++    rows = I.SamplingRows()
++    rows.fill(["a"], [0.5], [0.9])
++    sp, ints = words(rows)
++    assert (sp[:ROWS, 0] == 2.0).all() and (sp[:ROWS, 4] == 2.0).all()
++    assert np.allclose(sp[:ROWS, 1], 0.9) and not ints[:ROWS, 3].any()
++    assert not ints[:ROWS, 5].any()  # no kernel q yet: the one-hot rule
++    assert ints[ROWS:, 3].all() and (sp[ROWS:, 0] == 1.0).all()
++    seed0 = ints[0, 2]
++    rows.launched()
++    rows.fill(["a"], [0.5], [0.9], out_slot=1)
++    sp, ints = words(rows)
++    assert ints[:ROWS, 5].all() and not ints[:ROWS, 6].any()
++    assert ints[0, 2] != seed0 and ints[I.OUT_SLOT_ROW, 7] == 1
++    rows.forget(["a"])
++    rows.fill(["a"], [0.0], [0.9])
++    sp, ints = words(rows)
++    assert ints[:ROWS, 3].all() and (sp[:ROWS, 1] == 1.0).all() and not ints[:ROWS, 5].any()
++
++
++def test_a_seeded_request_repeats_its_noise_and_moves_each_step():
++    def run(warm):
++        rows = I.SamplingRows()
++        for _ in range(warm):
++            rows.fill(["other"], [1.0], [1.0])
++        out = []
++        for _ in range(3):
++            rows.fill(["a"], [1.0], [1.0], seeds=[1234])
++            out.append((int(words(rows)[1][0, 2]), int(words(rows)[1][0, 7])))
++        return out
++
++    a, b = run(0), run(5)
++    assert a == b and len(set(a)) == 3
++
++
++def test_forced_acceptance_rides_the_bonus_row():
++    rows = I.SamplingRows(forced=(3, 0.51))
++    rows.fill(["a"], [1.0], [1.0])
++    sp, ints = words(rows)
++    assert ints[ROWS - 1, 5] == I.SIM_MAGIC and ints[ROWS - 1, 6] == 3 and sp[ROWS - 1, 7] == np.float32(0.51)
++    assert ints[0, 5] == 0
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+new file mode 100644
+index 0000000..905f826
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+@@ -0,0 +1,196 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/{inputs,step_plans,step_prep}.py
++"""A step's inputs, written into the step buffers of `tables.StepTables`.
++
++`fill_step` is the device side: fixed-shape tensor operations from the step's
++positions and input ids (no host read, so a CUDA graph captures it).
++`sampling_rows` is the host side: each row's sampling words from its
++request's parameters.
++
++A request has `ROWS` rows at consecutive positions: its last sampled token,
++then its `ROWS - 1` drafts. Row j's logits verify draft j + 1; the last row
++samples the bonus token.
++"""
++
++import numpy as np
++import torch
++
++from . import buffers
++from .config import ROWS_PER_REQ as ROWS
++from .kernels import dims as D
++from .weights import MonoUnsupported
++
++T = buffers.T_MAX
++ILW = buffers.ILW
++RATIOS = (1, 2)
++# forced acceptance's marker in a request's bonus row (`kernels.sample`): that
++# row verifies no draft, so its words 5..7 are free
++SIM_MAGIC = 0x53494D41
++OUT_SLOT_ROW = 47  # the sampling row whose word 7 is the step's output slot
++INT64_MIN = -(1 << 63)
++
++
++def step_refusal(rows: int, end: int, table_words: int) -> str | None:
++    """Why the kernel does not take a step of `rows` rows whose furthest
++    position is `end - 1`, with block tables of `table_words` blocks a
++    request; None when it does. Identical on every rank."""
++    if rows <= 0 or rows % ROWS or rows > T:
++        return f"{rows} rows (whole requests of {ROWS}, at most {T})"
++    if end > ILW:
++        return f"context of {end} tokens (the index scorer holds {ILW})"
++    if -(-end // (1 << D.WBLK_SH)) > table_words:
++        return f"position {end - 1} is past the window block table ({table_words} blocks)"
++    return None
++
++
++def _plan(plan: torch.Tensor, keep: torch.Tensor, rows4: torch.Tensor) -> None:
++    """The kept rows of `rows4` [n][4], in order, at the head of `plan`
++    ([T x 4] flat); every other row -1 (the kernel skips a negative position).
++    Fixed shapes: a stable sort moves the kept rows first."""
++    n = rows4.shape[0]
++    order = torch.sort((~keep).to(torch.int8), stable=True).indices
++    out = torch.where(keep[order][:, None], rows4[order], rows4.new_full((), -1))
++    plan.view(T, 4)[:n].copy_(out)
++    plan.view(T, 4)[n:].fill_(-1)
++
++
++def fill_step(
++    S: dict,
++    scratch: dict,
++    positions: torch.Tensor,
++    input_ids: torch.Tensor,
++    table_rows: torch.Tensor,
++    state_blocks: dict,
++    draft_rope: torch.Tensor,
++    extra_write: int = ROWS - 1,
++) -> None:
++    """Writes one step's device inputs.
++
++    Args:
++        S: `StepTables.step`.
++        scratch: the runner's scratch (`cnt`, `ss`, `mbest` restart a step).
++        positions: `[rows]` each row's position.
++        input_ids: `[rows]` each row's token.
++        table_rows: `[rows]` each row's request: its row of the block tables
++            (vLLM's `token_to_req_indices`).
++        state_blocks: kv source layer -> `[requests]` each request's block of
++            that layer's compressor state cache.
++        draft_rope: the draft layers' RoPE table (`cos_sin_cache`).
++        extra_write: positions past a compression group a step may rewrite
++            (the speculative tokens).
++    """
++    rows = positions.numel()
++    req = rows // ROWS
++    pos = positions.to(torch.int64)
++    pos32 = pos.to(torch.int32)
++    ids = input_ids.reshape(-1).to(torch.int32)
++    breq = table_rows.to(torch.int32)
++    S["rpos"][:rows].copy_(pos)
++    S["tids"][:rows].copy_(ids)
++    S["dids"][: req * (ROWS - 1)].copy_(ids.view(req, ROWS)[:, 1:].reshape(-1))
++    # a row's window: positions max(p - WINDOW + 1, 0) .. p, through its request's block-table row
++    first = (pos32 - (D.WINDOW - 1)).clamp_min(0)
++    meta = S["kmeta"].view(T, 4)
++    meta[:rows].copy_(torch.stack([first, pos32 - first + 1, breq, torch.zeros_like(breq)], 1))
++    meta[rows:].zero_()  # pad rows: no window
++    S["ibat"][:rows].copy_(breq)
++    S["ibat"][rows:].fill_(-1)
++    # the draft context's RoPE rows: the table's row at each position
++    cs = draft_rope.index_select(0, pos)
++    half = D.RCS // 2
++    S["ctx_rcos"].view(T, half)[:rows].copy_(cs[:, :half])
++    S["ctx_rsin"].view(T, half)[:rows].copy_(cs[:, half:])
++    # the visible compressed rows and the compress / write plans of each ratio: [row, request, position, window_len]
++    j = torch.arange(rows, device=pos.device, dtype=torch.int32) % ROWS
++    end = pos32 - j + ROWS  # the request's end: its rows are consecutive positions
++    row = torch.arange(rows, device=pos.device, dtype=torch.int32)
++    for r in RATIOS:
++        S[f"ibound{r}"][:rows].copy_((pos32 + 1) // r)
++        rows4 = torch.stack([row, breq, pos32, (r - 1 - j).clamp_min(0)], 1)
++        _plan(S[f"cplan{r}"], (pos32 + 1) % r == 0, rows4)
++        _plan(S[f"wplan{r}"], pos32 + r + extra_write >= end, rows4)
++    for layer, blocks in state_blocks.items():
++        S[f"slots{layer}"][:req].copy_(blocks.to(torch.int32)[:req])
++    # the launch counts / maxes into these: they restart a step
++    scratch["cnt"].zero_()
++    scratch["ss"].zero_()
++    scratch["mbest"].view(torch.int64).fill_(INT64_MIN)
++
++
++class SamplingRows:
++    """The step's sampling words `[T][8]` (`kernels.sample.SPW`): invT f32,
++    top_p f32, seed i32, greedy i32 | draft invT f32, hasq i32, qsrc i32,
++    seed_acc i32, staged in a pinned buffer for a non-blocking copy.
++
++    A request's rows share its sampling. Temperature 0 is the argmax and the
++    argmax match; else the drafts are sampled from q (logits / temperature)
++    and verified against p (the top-p set) by the probability ratio. q is the
++    kernel's own of the last launch when that launch drew the request's
++    drafts (`hasq`, its row there `qsrc`), else the one-hot rule.
++    """
++
++    def __init__(self, forced: tuple[int, float] | None = None) -> None:
++        self.forced = forced
++        self.step_no = 0
++        self.drafted: dict[str, int] = {}  # request id -> its row of the last launch
++        self.seeded: dict[str, int] = {}  # request id -> its steps so far (this step's requests only)
++        self.pinned = torch.empty(T, 8, dtype=torch.float32, pin_memory=torch.cuda.is_available())
++
++    def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0) -> None:
++        """Stages the words of this step's requests (in batch order).
++        `seeds[i]`: the request's own seed, None for the step counter's."""
++        req = len(req_ids)
++        n = req * ROWS
++        if n > T:
++            raise MonoUnsupported(f"{req} requests")
++        temps = np.asarray(temperatures, dtype=np.float32)[:req]
++        greedy = temps == 0
++        inv_t = np.where(greedy, 1.0, 1.0 / np.maximum(temps, 1e-6)).astype(np.float32)
++        sp = np.zeros((T, 8), dtype=np.float32)
++        ints = sp.view(np.int32)
++        sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
++        ints[:, 3] = 1  # rows past the batch: greedy
++        sp[:n, 0] = sp[:n, 4] = np.repeat(inv_t, ROWS)
++        sp[:n, 1] = np.repeat(np.where(greedy, 1.0, np.asarray(top_ps, dtype=np.float32)[:req]), ROWS)
++        ints[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS)
++        ints[:n, 5] = np.repeat([int(r in self.drafted) for r in req_ids], ROWS)
++        ints[:n, 6] = np.repeat([self.drafted.get(r, 0) for r in req_ids], ROWS)
++        self.step_no += 1
++        # a seeded request draws the same noise on every run: its seed and its own step count replace the launch count
++        self.seeded = {r: self.seeded.get(r, 0) + 1 for r in req_ids}
++        base = np.array(
++            [
++                self.step_no
++                if seeds is None or seeds[i] is None
++                else (int(seeds[i]) * 0x1000193 + self.seeded[r]) & 0x7FFFFFFF
++                for i, r in enumerate(req_ids)
++            ],
++            dtype=np.int64,
++        )
++        rr = np.repeat(np.arange(req, dtype=np.int64), ROWS)
++        b = np.repeat(base, ROWS)
++        ints[:n, 2] = ((b * 0x9E3779B1 + rr * 0x85EBCA77) & 0x7FFFFFFF).astype(np.int32)
++        ints[:n, 7] = ((b * 0xC2B2AE35 + rr * 0x27D4EB2F + 0x165667B1) & 0x7FFFFFFF).astype(np.int32)
++        ints[OUT_SLOT_ROW, 7] = out_slot
++        if self.forced is not None:
++            bonus = slice(ROWS - 1, n, ROWS)
++            ints[bonus, 5] = SIM_MAGIC
++            ints[bonus, 6] = self.forced[0]
++            sp[bonus, 7] = np.float32(self.forced[1])
++        self.pinned.numpy()[:] = sp
++        self._next = {r: i for i, r in enumerate(req_ids)}
++
++    def launched(self) -> None:
++        """The launch drew these requests' next drafts and kept their q."""
++        self.drafted = self._next
++
++    def forget(self, req_ids=None) -> None:
++        """Another path drew these requests' (None: every request's) next
++        drafts: their verification has no kernel q."""
++        if req_ids is None:
++            self.drafted = {}
++        for r in req_ids or ():
++            self.drafted.pop(r, None)
+-- 
+2.43.0
+

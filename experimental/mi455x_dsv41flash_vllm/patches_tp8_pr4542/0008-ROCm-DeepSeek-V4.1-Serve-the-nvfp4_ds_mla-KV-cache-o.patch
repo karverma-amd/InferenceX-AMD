@@ -1,0 +1,679 @@
+From bb019fd29421be06b022d7bee8e2c637cf903f90 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:40:21 +0000
+Subject: [PATCH 08/27] [ROCm][DeepSeek-V4.1] Serve the nvfp4_ds_mla KV cache
+ on gfx1250
+
+--kv-cache-dtype nvfp4_ds_mla (V4.1 sliding-window records and NVFP4
+compressed records) was served on SM100 only. On gfx1250 (MI455X):
+
+- the V4.1 records are selected with that cache dtype, and the ROCm sparse
+  backend accepts it; every other ROCm deployment keeps the V4 record;
+- the NVFP4 record writer packs its E2M1 nibbles with Triton arithmetic
+  (round to nearest even, saturating, sign kept) where the PTX conversion it
+  used does not exist;
+- a decode step gathers each row's sliding-window and selected compressed
+  records into a BF16 workspace, dequantized as the prefill gather does, and
+  runs the BF16 sparse decode over it (amd/ops/v41_records). Prefill already
+  gathers and dequantizes both records.
+
+The gfx1250 step kernel reads these records in place (kv_rec "fp4");
+records.py holds their arithmetic to the writers' formulas.
+---
+ .../amd/test_gfx1250_step_records.py          |  78 +++++
+ .../amd/test_v41_records_decode.py            |  36 +++
+ .../deepseek_v41/amd/mono/gfx1250/records.py  |  75 +++++
+ .../deepseek_v41/amd/ops/v41_records.py       | 274 ++++++++++++++++++
+ vllm/models/deepseek_v41/amd/rocm.py          |  28 ++
+ vllm/models/deepseek_v41/attention.py         |  21 +-
+ .../common/ops/fused_compress_quant_cache.py  |  36 ++-
+ 7 files changed, 546 insertions(+), 2 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/test_v41_records_decode.py
+ create mode 100644 vllm/models/deepseek_v41/amd/ops/v41_records.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+index 9f6c2bd..709b2e9 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+@@ -160,3 +160,81 @@ def test_a_steps_ring_rows_never_alias_the_row_before_it():
+         written = {(first + k) % R.RING for k in range(D.ROWS_PER_REQ)}
+         assert (first - 1) % R.RING not in written
+         assert R.ring_offset(first) == (first % 8) * 1024
++
++
++# ---- the nvfp4_ds_mla family -------------------------------------------------
++
++
++def test_e2m1_is_round_to_nearest_even_with_the_sign_kept():
++    ties = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
++    # a tie goes to the even code: 0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0
++    np.testing.assert_array_equal(R.e2m1_encode(ties), [0, 2, 2, 4, 4, 6, 6])
++    np.testing.assert_array_equal(R.e2m1_encode(-ties), [8, 10, 10, 12, 12, 14, 14])
++    v = rng.uniform(-7, 7, 100000).astype(np.float32)
++    got = R.e2m1_decode(R.e2m1_encode(v))
++    nearest = R.E2M1[np.abs(np.abs(v)[:, None] - R.E2M1[None, :]).argmin(axis=1)]
++    np.testing.assert_array_equal(np.abs(got), nearest)
++    np.testing.assert_array_equal(np.signbit(got), np.signbit(v))
++    assert R.e2m1_encode(np.float32(100.0)) == 7 and R.e2m1_encode(np.float32(-0.0)) == 8
++
++
++def vllm_window_v41(rotated: np.ndarray) -> np.ndarray:
++    """`_rope_quant_insert_mxfp8_kernel`'s record bytes of a rotated row."""
++    quant = rotated.reshape(16, 32).astype(np.float32)
++    amax = np.maximum(np.abs(quant).max(axis=1), np.float32(1e-4))
++    exponent = np.ceil(np.log2(amax.astype(np.float64) / 448.0))
++    scaled = np.clip(quant * np.exp2(-exponent)[:, None].astype(np.float32), -448, 448)
++    fp8 = torch.from_numpy(scaled.astype(np.float32)).to(torch.float8_e4m3fn)
++    out = np.empty(528, dtype=np.uint8)
++    out[:512] = fp8.view(torch.uint8).numpy().reshape(512)
++    out[512:] = np.clip(exponent + 127, 0, 255)
++    return out
++
++
++def vllm_main_fp4(rotated: np.ndarray) -> np.ndarray:
++    """`_rope_quant_insert_nvfp4_kernel`'s record bytes of a rotated row."""
++    tiles = rotated.reshape(32, 16).astype(np.float32)
++    amax = np.abs(tiles).max(axis=1)
++    scale = torch.from_numpy(np.clip(amax * np.float32(1.0 / 6.0), 0.001953125, 448.0))
++    scale = scale.to(torch.float8_e4m3fn)
++    scaled = tiles / scale.float().numpy()[:, None]
++    nib = R.e2m1_encode(scaled.astype(np.float32)).reshape(256, 2)
++    out = np.empty(288, dtype=np.uint8)
++    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
++    out[256:] = scale.view(torch.uint8).numpy()
++    return out
++
++
++@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
++def test_the_v41_records_are_vllms_bytes(magnitude):
++    for _ in range(50):
++        row = rng.normal(0, magnitude, 512).astype(np.float32)
++        np.testing.assert_array_equal(R.encode_window_v41(row), vllm_window_v41(row))
++        np.testing.assert_array_equal(R.encode_main_fp4(row), vllm_main_fp4(row))
++
++
++@pytest.mark.parametrize("magnitude", [1e-3, 0.05, 1.0, 30.0])
++def test_the_v41_records_decode_to_what_they_encode(magnitude):
++    for _ in range(50):
++        row = rng.normal(0, magnitude, 512).astype(np.float32)
++        window = R.decode_window_v41(R.encode_window_v41(row))
++        # e4m3: within half a unit of the value's binade at the block's scale
++        assert np.abs(window - row).max() <= np.abs(row).max() / 16 + 1e-6
++        np.testing.assert_array_equal(bf16(window), window)  # exact in the kernel's bf16 key row
++        main = R.decode_main_fp4(R.encode_main_fp4(row))
++        tiles, back = row.reshape(32, 16), main.reshape(32, 16)
++        # e2m1 of a group scaled to 6: within a quarter of the group's maximum,
++        # or of the smallest scale (2^-9) for a group below it
++        bound = np.abs(tiles).max(axis=1) / 4 + 2.0**-9
++        assert (np.abs(back - tiles).max(axis=1) <= bound).all()
++        np.testing.assert_array_equal(bf16(main), main)
++
++
++def test_v41_record_addresses_are_vllms():
++    for records, shift in ((32, 5), (64, 6)):
++        for slot in (0, 1, records - 1, records, 7 * records + 3):
++            for row_bytes in (528, 288):
++                block, offset = R.row_offset(slot, shift, row_bytes)
++                # values = page + (slot % CACHE_BLOCK) * row_bytes, scales after them
++                assert block == slot // records
++                assert offset == (slot % records) * row_bytes
+diff --git a/tests/models/deepseek_v41/amd/test_v41_records_decode.py b/tests/models/deepseek_v41/amd/test_v41_records_decode.py
+new file mode 100644
+index 0000000..0e9864e
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_v41_records_decode.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The workspace layout of ROCm's sparse decode over V4.1 KV records
++(`amd/ops/v41_records.interleave_rows`). Host-only."""
++
++import pytest
++import torch
++
++v41_records = pytest.importorskip("vllm.models.deepseek_v41.amd.ops.v41_records")
++
++
++def test_each_querys_window_keys_come_before_its_compressed_keys():
++    swa_counts = torch.tensor([3, 0, 2, 5])
++    topk_counts = torch.tensor([4, 1, 0, 2])
++    swa_indptr = torch.cat([torch.zeros(1, dtype=torch.long), swa_counts.cumsum(0)])
++    topk_indptr = torch.cat([torch.zeros(1, dtype=torch.long), topk_counts.cumsum(0)])
++    swa_dest, topk_dest, indptr = v41_records.interleave_rows(
++        swa_indptr.to(torch.int32), topk_indptr.to(torch.int32)
++    )
++    assert indptr.tolist() == [0, 7, 8, 10, 17]
++    want_swa, want_topk, at = [], [], 0
++    for s, k in zip(swa_counts.tolist(), topk_counts.tolist()):
++        want_swa += range(at, at + s)
++        want_topk += range(at + s, at + s + k)
++        at += s + k
++    assert swa_dest.tolist() == want_swa and topk_dest.tolist() == want_topk
++    # every workspace row is written once
++    assert sorted(swa_dest.tolist() + topk_dest.tolist()) == list(range(17))
++    assert swa_dest.dtype == topk_dest.dtype == indptr.dtype == torch.int32
++
++
++def test_a_window_only_layer_keeps_its_own_order():
++    swa_indptr = torch.tensor([0, 2, 2, 6], dtype=torch.int32)
++    swa_dest, topk_dest, indptr = v41_records.interleave_rows(swa_indptr, None)
++    assert swa_dest.tolist() == list(range(6)) and topk_dest is None
++    assert indptr.tolist() == [0, 2, 2, 6]
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+index 44a2491..4f2c3ad 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+@@ -13,6 +13,10 @@ decodes what a step wrote.
+   `stride(0)`): a block's records' 576 data bytes first (448 e4m3 dims, then
+   the 64 RoPE dims as bf16), then 8 scale bytes a record (a UE8M0 code a
+   64-block of the e4m3 dims, the eighth zero).
++- The nvfp4_ds_mla family keeps a record's scales after its values: a V4.1
++  sliding-window record (528 bytes: 512 e4m3 dims with the RoPE dims, then a
++  UE8M0 code a 32 dims) and an NVFP4 compressed record (288 bytes: 512 e2m1
++  dims, the even dim in a byte's low nibble, then an e4m3 scale a 16 dims).
+ - The FP8 indexer K cache (`[blocks, keys, 132]` uint8): a block's keys as
+   16-key x 16-dim value tiles, then an fp32 power-of-two scale a key.
+ - The compressor state cache (`[blocks, RING, 1024]` fp32): a request's ring,
+@@ -149,3 +153,74 @@ def decode_record(data: np.ndarray, scales: np.ndarray) -> tuple[np.ndarray, np.
+     data = np.asarray(data, dtype=np.uint8)
+     codes = np.repeat(np.asarray(scales, dtype=np.uint8)[:7], 64)
+     return e4m3_decode(data[:NOPE], codes), data[NOPE:REC].copy().view(np.uint16)
++
++
++# ---- the nvfp4_ds_mla family ------------------------------------------------
++WIN_V41, MAIN_FP4 = D.REC_WIN_V41, D.REC_MAIN_FP4
++E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=_f32)
++
++
++def row_offset(slot: int, shift: int, row_bytes: int) -> tuple[int, int]:
++    """`(block, byte offset from the block's start)` of record `slot` of a
++    cache whose blocks hold `1 << shift` adjacent records of `row_bytes`."""
++    return slot >> shift, (slot & ((1 << shift) - 1)) * row_bytes
++
++
++def e2m1_encode(v: np.ndarray) -> np.ndarray:
++    """fp32 values as E2M1 nibbles: round to nearest even, saturating at 6,
++    the value's sign bit kept (the kernel's `e2m1`, vLLM's `_e2m1_nibble`)."""
++    v = np.asarray(v, dtype=_f32)
++    ax = np.abs(v)
++    code = (
++        (ax > 0.25).astype(np.uint8) + (ax >= 0.75) + (ax > 1.25) + (ax >= 1.75)
++        + (ax > 2.5) + (ax >= 3.5) + (ax > 5.0)
++    ).astype(np.uint8)
++    return code | (np.signbit(v).astype(np.uint8) << 3)
++
++
++def e2m1_decode(nibble: np.ndarray) -> np.ndarray:
++    n = np.asarray(nibble).astype(np.uint8)
++    return np.where(n & 8, -E2M1[n & 7], E2M1[n & 7]).astype(_f32)
++
++
++def encode_window_v41(row: np.ndarray) -> np.ndarray:
++    """A V4.1 sliding-window record `[528]` uint8 of a rotated row `[512]`
++    fp32: e4m3 a 32-dim block, its UE8M0 code after the values."""
++    blocks = np.asarray(row, dtype=_f32).reshape(16, 32)
++    codes = code_of(np.abs(blocks).max(axis=1))
++    inv = ((254 - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
++    out = np.empty(WIN_V41, dtype=np.uint8)
++    out[:512] = e4m3_encode(np.clip(blocks * inv[:, None], -FP8_MAX, FP8_MAX)).reshape(512)
++    out[512:] = codes
++    return out
++
++
++def decode_window_v41(record: np.ndarray) -> np.ndarray:
++    """The 512 dims of a V4.1 sliding-window record as fp32."""
++    record = np.asarray(record, dtype=np.uint8)
++    return e4m3_decode(record[:512], np.repeat(record[512:WIN_V41], 32))
++
++
++def encode_main_fp4(row: np.ndarray) -> np.ndarray:
++    """An NVFP4 compressed record `[288]` uint8 of a rotated row `[512]` fp32:
++    scale = e4m3(clamp(amax / 6, 2^-9, 448)) a 16-dim group, values
++    e2m1(x / scale) with an IEEE divide."""
++    tiles = np.asarray(row, dtype=_f32).reshape(32, 16)
++    amax = np.abs(tiles).max(axis=1)
++    scale_bytes = e4m3_encode(np.clip(amax * _f32(1.0 / 6.0), _f32(2.0**-9), FP8_MAX))
++    scale = e4m3_decode(scale_bytes, np.full(32, 127))
++    nib = e2m1_encode((tiles / scale[:, None]).astype(_f32)).reshape(256, 2)
++    out = np.empty(MAIN_FP4, dtype=np.uint8)
++    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
++    out[256:] = scale_bytes
++    return out
++
++
++def decode_main_fp4(record: np.ndarray) -> np.ndarray:
++    """The 512 dims of an NVFP4 compressed record as fp32: e2m1 times its
++    group's e4m3 scale."""
++    record = np.asarray(record, dtype=np.uint8)
++    packed = record[:256]
++    values = np.stack([e2m1_decode(packed & 0xF), e2m1_decode(packed >> 4)], axis=1)
++    scale = e4m3_decode(record[256:MAIN_FP4], np.full(32, 127))
++    return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
+diff --git a/vllm/models/deepseek_v41/amd/ops/v41_records.py b/vllm/models/deepseek_v41/amd/ops/v41_records.py
+new file mode 100644
+index 0000000..38c0613
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/ops/v41_records.py
+@@ -0,0 +1,274 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Sparse decode attention over the V4.1 KV records on ROCm (gfx1250).
++
++`--kv-cache-dtype nvfp4_ds_mla` stores the sliding-window cache as V4.1 records
++(528 bytes: 512 E4M3 dims with the RoPE dims, then a UE8M0 scale per 32 dims)
++and the compressed cache as NVFP4 records (288 bytes: 512 E2M1 dims, then an
++E4M3 scale per 16 dims). ROCm's Triton sparse decode reads only the V4 record
++in place, so a decode step over these records gathers each row's keys into a
++BF16 workspace, dequantized as `dequantize_and_gather_k_cache` does for
++prefill, and runs the BF16 sparse decode over it.
++
++The gfx1250 step kernel (`amd/mono/gfx1250`) reads the records in place; this
++is the path of the steps it does not take.
++"""
++
++import torch
++
++from vllm.models.deepseek_v41.common.ops.cache_utils import (
++    V41_BYTES_PER_TOKEN,
++    V41_NVFP4_BYTES_PER_TOKEN,
++    V41_NVFP4_QUANT_BLOCK,
++    V41_QUANT_BLOCK,
++)
++from vllm.triton_utils import tl, triton
++from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
++    rocm_sparse_attn_decode_bf16,
++    rocm_sparse_decode_bf16_num_splits,
++)
++from vllm.v1.worker.workspace import current_workspace_manager
++
++HEAD_DIM = 512
++
++
++@triton.jit
++def _gather_mxfp8_records_kernel(
++    cache,
++    slots,
++    dest,
++    out,
++    CACHE_STRIDE: tl.constexpr,
++    CACHE_BLOCK: tl.constexpr,
++    HEAD: tl.constexpr,
++    QUANT_BLOCK: tl.constexpr,
++):
++    """Key `i`: the V4.1 record at `slots[i]` as a BF16 row at `out[dest[i]]`
++    (E4M3 times 2^(code - 127), a code per `QUANT_BLOCK` dims). A slot of -1
++    writes a zero row."""
++    i = tl.program_id(0)
++    slot = tl.load(slots + i)
++    row = out + tl.load(dest + i).to(tl.int64) * HEAD
++    d = tl.arange(0, HEAD)
++    if slot < 0:
++        tl.store(row + d, tl.zeros((HEAD,), dtype=tl.bfloat16))
++        return
++    scale_dim: tl.constexpr = HEAD // QUANT_BLOCK
++    page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
++    record = page + (slot % CACHE_BLOCK) * (HEAD + scale_dim)
++    values = tl.load(record + d).to(tl.float8e4nv, bitcast=True).to(tl.float32)
++    encoded = tl.load(record + HEAD + tl.arange(0, scale_dim))
++    scale = tl.exp2(encoded.to(tl.float32) - 127.0)
++    tiles = tl.reshape(values, (scale_dim, QUANT_BLOCK)) * tl.reshape(
++        scale, (scale_dim, 1)
++    )
++    tl.store(row + d, tl.reshape(tiles, (HEAD,)).to(tl.bfloat16))
++
++
++@triton.jit
++def _gather_nvfp4_records_kernel(
++    cache,
++    slots,
++    dest,
++    out,
++    CACHE_STRIDE: tl.constexpr,
++    CACHE_BLOCK: tl.constexpr,
++    HEAD: tl.constexpr,
++    QUANT_BLOCK: tl.constexpr,
++):
++    """Key `i`: the NVFP4 record at `slots[i]` as a BF16 row at `out[dest[i]]`.
++    Byte b packs dims 2b (low nibble) and 2b + 1; a nibble placed as fp16 bits
++    (sign at 15, exponent and mantissa at 11:9) reads as e2m1 * 2^-14, and
++    times its group's E4M3 scale * 2^14 the fp32 product is exact
++    (`_dequantize_and_gather_k_nvfp4_kernel`'s decode). A slot of -1 writes a
++    zero row."""
++    i = tl.program_id(0)
++    slot = tl.load(slots + i)
++    row = out + tl.load(dest + i).to(tl.int64) * HEAD
++    d = tl.arange(0, HEAD)
++    if slot < 0:
++        tl.store(row + d, tl.zeros((HEAD,), dtype=tl.bfloat16))
++        return
++    packed_bytes: tl.constexpr = HEAD // 2
++    scale_dim: tl.constexpr = HEAD // QUANT_BLOCK
++    group_bytes: tl.constexpr = QUANT_BLOCK // 2
++    page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
++    record = page + (slot % CACHE_BLOCK) * (packed_bytes + scale_dim)
++    byte = (
++        tl.arange(0, scale_dim)[:, None] * group_bytes
++        + tl.arange(0, group_bytes)[None, :]
++    )
++    packed = tl.load(record + byte).to(tl.int32)
++    sf = tl.load(record + packed_bytes + tl.arange(0, scale_dim))
++    scale = sf.to(tl.float8e4nv, bitcast=True).to(tl.float32) * 16384.0
++    scale = scale[:, None]
++    lo = packed & 0xF
++    hi = packed >> 4
++    lo = ((lo & 7) << 9) | ((lo & 8) << 12)
++    hi = ((hi & 7) << 9) | ((hi & 8) << 12)
++    lo = lo.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * scale
++    hi = hi.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * scale
++    tl.store(row + d, tl.reshape(tl.join(lo, hi), (HEAD,)).to(tl.bfloat16))
++
++
++def gather_records(
++    cache: torch.Tensor, slots: torch.Tensor, dest: torch.Tensor, out: torch.Tensor
++) -> None:
++    """Dequantize the records at `slots` of a paged V4.1 cache into the BF16
++    rows `out[dest]`.
++
++    Args:
++        cache: uint8 `[blocks, records, 528]` (V4.1 sliding-window records) or
++            `[blocks, records, 288]` (NVFP4 compressed records).
++        slots: int32 `[n]` global record slots; -1 writes a zero row.
++        dest: int32 `[n]` rows of `out`.
++        out: bfloat16 `[rows, 512]`, contiguous.
++    """
++    assert cache.dtype == torch.uint8 and cache.ndim == 3 and cache.stride(-1) == 1
++    assert slots.dtype == dest.dtype == torch.int32
++    assert slots.is_contiguous() and dest.is_contiguous() and out.is_contiguous()
++    assert out.dtype == torch.bfloat16 and out.shape[-1] == HEAD_DIM
++    assert slots.numel() == dest.numel()
++    if slots.numel() == 0:
++        return
++    kernel, quant_block = {
++        V41_BYTES_PER_TOKEN: (_gather_mxfp8_records_kernel, V41_QUANT_BLOCK),
++        V41_NVFP4_BYTES_PER_TOKEN: (
++            _gather_nvfp4_records_kernel,
++            V41_NVFP4_QUANT_BLOCK,
++        ),
++    }[cache.shape[-1]]
++    kernel[(slots.numel(),)](
++        cache,
++        slots,
++        dest,
++        out,
++        CACHE_STRIDE=cache.stride(0),
++        CACHE_BLOCK=cache.shape[1],
++        HEAD=HEAD_DIM,
++        QUANT_BLOCK=quant_block,
++        num_warps=4,
++    )
++
++
++def interleave_rows(
++    swa_indptr: torch.Tensor, topk_indptr: torch.Tensor | None
++) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
++    """Where each query's keys go in one workspace that holds, query after
++    query, its sliding-window keys and then its selected compressed keys.
++
++    Args:
++        swa_indptr: `[queries + 1]` offsets of the queries' window keys.
++        topk_indptr: `[queries + 1]` offsets of their compressed keys, or None
++            for a layer without a compressed cache.
++
++    Returns:
++        `(window key rows [n_swa] int32, compressed key rows [n_topk] int32 or
++        None, the workspace's indptr [queries + 1] int32)`.
++    """
++    swa_indptr = swa_indptr.to(torch.int64)
++    swa_counts = swa_indptr[1:] - swa_indptr[:-1]
++    n_swa = int(swa_indptr[-1])
++    swa_keys = torch.arange(n_swa, device=swa_indptr.device)
++    if topk_indptr is None:
++        return (
++            swa_keys.to(torch.int32),
++            None,
++            swa_indptr.to(torch.int32),
++        )
++    topk_indptr = topk_indptr.to(torch.int64)
++    topk_counts = topk_indptr[1:] - topk_indptr[:-1]
++    n_topk = int(topk_indptr[-1])
++    # window key g of query t lands at g + (compressed keys before query t);
++    # compressed key g at g + (window keys through query t)
++    swa_dest = swa_keys + torch.repeat_interleave(topk_indptr[:-1], swa_counts)
++    topk_dest = torch.arange(
++        n_topk, device=swa_indptr.device
++    ) + torch.repeat_interleave(swa_indptr[1:], topk_counts)
++    return (
++        swa_dest.to(torch.int32),
++        topk_dest.to(torch.int32),
++        (swa_indptr + topk_indptr).to(torch.int32),
++    )
++
++
++def sparse_attn_decode(
++    q: torch.Tensor,
++    swa_cache: torch.Tensor,
++    swa_ragged_indices: torch.Tensor,
++    swa_ragged_indptr: torch.Tensor,
++    compressed_cache: torch.Tensor | None,
++    topk_ragged_indices: torch.Tensor | None,
++    topk_ragged_indptr: torch.Tensor | None,
++    attn_sink: torch.Tensor | None,
++    scale: float,
++    head_dim: int,
++    nope_head_dim: int,
++    rope_head_dim: int,
++    output: torch.Tensor,
++) -> None:
++    """Sparse decode attention of `q` over V4.1 records: each query's
++    sliding-window keys and its selected compressed keys, gathered into a BF16
++    workspace. The output is not inverse-RoPE'd.
++
++    Args:
++        q: `[queries, heads, 512]`.
++        swa_cache: the layer's sliding-window cache, `[blocks, 32, 528]` uint8.
++        swa_ragged_indices: the queries' window key slots, flattened.
++        swa_ragged_indptr: `[queries + 1]` offsets into them.
++        compressed_cache: the kv source's compressed cache,
++            `[blocks, records, 288]` uint8, or None for a window-only layer.
++        topk_ragged_indices: the queries' selected compressed slots, flattened.
++        topk_ragged_indptr: `[queries + 1]` offsets into them.
++        attn_sink: per-head sink logits.
++        scale: softmax scale.
++        head_dim: 512.
++        nope_head_dim: 448.
++        rope_head_dim: 64.
++        output: `[queries, heads, head_dim]`, written in place.
++    """
++    assert head_dim == HEAD_DIM
++    num_queries = q.shape[0]
++    assert swa_ragged_indptr.numel() >= num_queries + 1
++    swa_indptr = swa_ragged_indptr[: num_queries + 1]
++    has_topk = compressed_cache is not None
++    topk_indptr = None
++    if has_topk:
++        assert topk_ragged_indices is not None and topk_ragged_indptr is not None
++        topk_indptr = topk_ragged_indptr[: num_queries + 1]
++    swa_dest, topk_dest, indptr = interleave_rows(swa_indptr, topk_indptr)
++    total = int(indptr[-1])
++    (workspace,) = current_workspace_manager().get_simultaneous(
++        ((max(total, 1), HEAD_DIM), torch.bfloat16)
++    )
++    gather_records(
++        swa_cache,
++        swa_ragged_indices[: swa_dest.numel()].to(torch.int32).contiguous(),
++        swa_dest,
++        workspace,
++    )
++    if has_topk:
++        assert topk_dest is not None and topk_ragged_indices is not None
++        gather_records(
++            compressed_cache,
++            topk_ragged_indices[: topk_dest.numel()].to(torch.int32).contiguous(),
++            topk_dest,
++            workspace,
++        )
++    counts = indptr[1:] - indptr[:-1]
++    longest = int(counts.max()) if num_queries else 0
++    rocm_sparse_attn_decode_bf16(
++        q=q,
++        kv=workspace.unsqueeze(1),
++        scale=scale,
++        head_dim=head_dim,
++        nope_head_dim=nope_head_dim,
++        rope_head_dim=rope_head_dim,
++        attn_sink=attn_sink,
++        output=output,
++        ragged_indices=torch.arange(total, dtype=torch.int32, device=q.device),
++        ragged_indptr=indptr,
++        num_splits=rocm_sparse_decode_bf16_num_splits(
++            num_queries, q.shape[1], longest
++        ),
++    )
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index 80babc9..6358185 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -692,9 +692,12 @@ def _gfx942_monokernel() -> bool:
+ class DeepseekV41ROCMAiterMLASparseBackend(DeepseekV4SparseMLABackend):
+     # fp8_e4m3 selects plain per-tensor fp8 KV rows instead of the UE8M0
+     # block-scaled fp8_ds_mla record; aiter sparse MLA only.
++    # nvfp4_ds_mla: the V4.1 sliding-window records and NVFP4 compressed
++    # records; the Triton sparse attention decodes them on gfx1250 only.
+     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+         *DeepseekV4SparseMLABackend.supported_kv_cache_dtypes,
+         "fp8_e4m3",
++        "nvfp4_ds_mla",
+     ]
+ 
+     @classmethod
+@@ -1598,6 +1601,31 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+             )
+             return q.shape[0]
+ 
++        if self.kv_mxfp8:
++            # nvfp4_ds_mla (gfx1250): the V4.1 sliding-window records and the
++            # NVFP4 compressed records, gathered into a BF16 workspace
++            from vllm.models.deepseek_v41.amd.ops import v41_records
++
++            assert output is not None and output_mxfp8 is None
++            assert swa_metadata.decode_swa_ragged_indices is not None
++            assert swa_metadata.decode_swa_ragged_indptr is not None
++            v41_records.sparse_attn_decode(
++                q,
++                self.swa_cache_layer.kv_cache,
++                swa_metadata.decode_swa_ragged_indices,
++                swa_metadata.decode_swa_ragged_indptr,
++                None if swa_only else kv_cache,
++                topk_ragged_indices,
++                topk_ragged_indptr,
++                self.attn_sink,
++                self.scale,
++                self.head_dim,
++                self.nope_head_dim,
++                self.rope_head_dim,
++                output,
++            )
++            return 0
++
+         fuse_inv_rope = not on_gfx1250()
+         assert output_mxfp8 is None or fuse_inv_rope, (
+             "MXFP8 decode output needs the fused inverse RoPE; only gfx950 "
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index 5dc7437..856516f 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -201,6 +201,8 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
+ # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
+ # too (nvidia/specialized_decode/ampere).
+ def _use_v41_mxfp8_kv_record() -> bool:
++    if current_platform.is_rocm():
++        return _rocm_serves_nvfp4_ds_mla()
+     if current_platform.is_device_capability_family(100):
+         return True
+     if not current_platform.is_cuda():
+@@ -210,6 +212,22 @@ def _use_v41_mxfp8_kv_record() -> bool:
+     return is_ampere()
+ 
+ 
++def _rocm_serves_nvfp4_ds_mla() -> bool:
++    """Whether this ROCm deployment stores the nvfp4_ds_mla family: asked for
++    with `--kv-cache-dtype nvfp4_ds_mla` on gfx1250 (MI455X), where the Triton
++    sparse attention decodes its V4.1 sliding-window records and NVFP4
++    compressed records. Every other ROCm deployment keeps the V4 record."""
++    from vllm.config import get_current_vllm_config_or_none
++    from vllm.platforms.rocm import on_gfx1250
++
++    vllm_config = get_current_vllm_config_or_none()
++    return (
++        vllm_config is not None
++        and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
++        and on_gfx1250()
++    )
++
++
+ def _indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
+     """Whether the index K cache is MXFP4. The Ampere kernels decide it
+     themselves (nvidia/specialized_decode/ampere)."""
+@@ -626,7 +644,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
+         if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
+             raise ValueError(
+                 "nvfp4_ds_mla needs the V4.1 KV records, which FlashMLA "
+-                "decodes only on SM100."
++                "decodes only on SM100 and the ROCm Triton sparse attention "
++                "only on gfx1250 (MI455X)."
+             )
+ 
+         swa_bounded_replay = cache_config.swa_bounded_replay
+diff --git a/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py b/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
+index 70ea32e..8b14697 100644
+--- a/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
++++ b/vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
+@@ -4,10 +4,44 @@
+ 
+ import torch
+ 
+-from vllm.models.deepseek_v4.common.ops.fused_indexer_q import _fp32x2_to_fp4x2
++from vllm.models.deepseek_v4.common.ops.fused_indexer_q import (
++    _fp32x2_to_fp4x2 as _fp32x2_to_fp4x2_ptx,
++)
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
++
++@triton.jit
++def _e2m1_nibble(x):
++    """E2M1 code of an fp32, round to nearest even, saturating at 6, with x's
++    sign bit: what `cvt.rn.satfinite.e2m1x2.f32` gives a value. The magnitudes
++    are 0, 0.5, 1, 1.5, 2, 3, 4, 6; a tie goes to the even code."""
++    ax = tl.abs(x)
++    code = (
++        (ax > 0.25).to(tl.uint8)
++        + (ax >= 0.75).to(tl.uint8)
++        + (ax > 1.25).to(tl.uint8)
++        + (ax >= 1.75).to(tl.uint8)
++        + (ax > 2.5).to(tl.uint8)
++        + (ax >= 3.5).to(tl.uint8)
++        + (ax > 5.0).to(tl.uint8)
++    )
++    sign = (x.to(tl.uint32, bitcast=True) >> 28).to(tl.uint8) & 8
++    return code | sign
++
++
++@triton.jit
++def _fp32x2_to_fp4x2_portable(x_lo, x_hi):
++    """Two fp32 as one byte of E2M1: `x_lo` in the low nibble. The PTX
++    conversion `_fp32x2_to_fp4x2` uses exists on NVIDIA only."""
++    return _e2m1_nibble(x_lo) | (_e2m1_nibble(x_hi) << 4)
++
++
++# The NVFP4 record writer's nibble packer: the PTX instruction on NVIDIA.
++_fp32x2_to_fp4x2 = (
++    _fp32x2_to_fp4x2_ptx if current_platform.is_cuda() else _fp32x2_to_fp4x2_portable
++)
++
+ if current_platform.is_rocm():
+     from vllm.platforms.rocm import _ON_GFX950
+ else:
+-- 
+2.43.0
+

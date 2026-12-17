@@ -1,0 +1,60 @@
+From c536307532ac64a3cfd8a96c9893c7bf856f48a7 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:20:22 +0000
+Subject: [PATCH 21/27] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: compare
+ the sublayer outputs (y1, y2)
+
+---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py | 6 +++---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py   | 6 +++---
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 6255c6d..6b50c21 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -454,8 +454,8 @@ class StepRunner:
+         """Check mode: the target's first `layers` layers as their own launch
+         (a build of `layers` layers, no draft), collapsed and normed as the
+         model's end. Returns `[rows, hidden]` each: `hidden` (those hidden
+-        states) and, of the last of those layers, `attention` (its attention
+-        output) and `ffn_input` (its normed FFN input). The cache records of
++        states) and, of the last of those layers, `attention` and `ffn` (the
++        two sublayers' outputs, summed over the TP group). The cache records of
+         those layers are written as a step writes them. Collective: every
+         rank calls it with the same `layers`."""
+         launch = self._check_builds.get(layers)
+@@ -489,7 +489,7 @@ class StepRunner:
+         def rows_of(name: str) -> torch.Tensor:
+             return self.scratch[name].view(torch.bfloat16).view(-1, D.HID)[:rows].clone()
+ 
+-        return {"hidden": rows_of("xh"), "attention": rows_of("y"), "ffn_input": rows_of("xn")}
++        return {"hidden": rows_of("xh"), "attention": rows_of("y1"), "ffn": rows_of("y2")}
+ 
+     def launch_draft(self) -> None:
+         """The step's draft launch, held back until the caller queued its
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index b0a15f8..e61a0bf 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -352,14 +352,14 @@ class StepSeam:
+     def _reference(base, layers: int, input_ids, positions, hashes, mask) -> dict:
+         """The regular path cut after `layers` layers, collapsed and normed as
+         the model's end (`hidden`), with the last of those layers' attention
+-        output and FFN input."""
++        and FFN outputs."""
+         last, seen = base.layers[layers - 1], {}
+         hooks = [
+             last.attn.register_forward_hook(
+                 lambda m, a, out: seen.__setitem__("attention", out.detach().clone())
+             ),
+-            last.ffn.register_forward_pre_hook(
+-                lambda m, a: seen.__setitem__("ffn_input", a[0].detach().clone())
++            last.ffn.register_forward_hook(
++                lambda m, a, out: seen.__setitem__("ffn", out.detach().clone())
+             ),
+         ]
+         try:
+-- 
+2.43.0
+

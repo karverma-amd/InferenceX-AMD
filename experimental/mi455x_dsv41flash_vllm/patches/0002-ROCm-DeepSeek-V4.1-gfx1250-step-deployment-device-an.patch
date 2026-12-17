@@ -1,7 +1,7 @@
 From 44a6a172f00859b90cde69126a30a89359ce415f Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 22:21:11 +0000
-Subject: [PATCH 02/27] [ROCm][DeepSeek-V4.1] gfx1250 step: deployment, device
+Subject: [PATCH 02/28] [ROCm][DeepSeek-V4.1] gfx1250 step: deployment, device
  and admission refusals
 
 The refusals of the gfx1250 single-launch decode step, adapted from ROCm/ATOM

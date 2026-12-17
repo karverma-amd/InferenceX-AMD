@@ -1,0 +1,47 @@
+From 4181ad70cd09e488e28ff52a4db3b29d90915835 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:37:38 +0000
+Subject: [PATCH 23/27] [ROCm][DeepSeek-V4.1] gfx1250 step check mode:
+ top-token agreement with the regular path
+
+---
+ .../models/deepseek_v41/amd/mono/gfx1250/seam.py | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 5dccb04..9caf5f0 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -157,6 +157,7 @@ class StepSeam:
+         self.staged: Any = None  # its input batch, block tables and groups (`stage`)
+         self.served: Any = None  # the input batch whose target launch ran
+         self.steps = self.fallbacks = 0
++        self.check_rows = self.check_same = self.check_first = 0
+         self._aux: list[torch.Tensor] = []
+         self._state_blocks: dict[int, torch.Tensor] = {}
+         _seam = self
+@@ -345,7 +346,20 @@ class StepSeam:
+         self.steps += 1
+         hidden = self.runner.hidden(rows)
+         if ref is not None:
+-            self._compare(ref[0] if isinstance(ref, tuple) else ref, hidden, "model")
++            ref = (ref[0] if isinstance(ref, tuple) else ref)[:rows]
++            self._compare(ref, hidden, "model")
++            # what the difference means for the output: the two paths' top tokens, through the same LM head
++            top = [self.model.compute_logits(h).argmax(-1) for h in (ref, hidden)]
++            same = top[0] == top[1]
++            self.check_rows += rows
++            self.check_same += int(same.sum())
++            self.check_first += int(same[0])
++            logger.info(
++                "gfx1250 step check %d: top token agrees on %d of %d rows (%s | %s); so far %d of %d rows, "
++                "%d of %d first rows",
++                self.steps, int(same.sum()), rows, top[0].tolist(), top[1].tolist(),
++                self.check_same, self.check_rows, self.check_first, self.steps,
++            )
+         return hidden, self._aux
+ 
+     @staticmethod
+-- 
+2.43.0
+

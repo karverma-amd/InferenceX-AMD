@@ -1,0 +1,296 @@
+From 96813089ce71ea213973a5cb6d956a273311ffd7 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:32:22 +0000
+Subject: [PATCH 07/27] [ROCm][DeepSeek-V4.1] gfx1250 step: vLLM's nvfp4_ds_mla
+ caches (FP4 KV)
+
+kv_rec "fp4": the step reads and writes vLLM's nvfp4_ds_mla family -- the
+sliding-window cache's V4.1 records (512 E4M3 dims with the RoPE dims and a
+UE8M0 code a 32 dims, 528 bytes) and the compressed cache's NVFP4 records
+(512 E2M1 dims with an E4M3 scale a 16 dims, 288 bytes). These are the
+encodings of the kernel's FP4 KV with a record's data and scales adjacent
+instead of in two planes, so a staged record is FP4 KV's staged row and the
+decode is shared; the writers store a record's bytes at its slot. The
+compressed record is quantized from the fp32 rotated latent, as vLLM's
+writer does. kv_rec "fp8" (fp8_ds_mla) is unchanged.
+---
+ .../amd/test_gfx1250_step_build.py            | 17 +++++-
+ .../amd/mono/gfx1250/kernels/attention.py     | 60 +++++++++++++++++--
+ .../amd/mono/gfx1250/kernels/compressor.py    | 24 ++++++--
+ .../amd/mono/gfx1250/kernels/dims.py          |  2 +
+ .../amd/mono/gfx1250/kernels/draft_ctx.py     | 14 ++++-
+ .../amd/mono/gfx1250/kernels/step.py          |  2 +
+ 6 files changed, 103 insertions(+), 16 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index f433584..389f458 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -29,7 +29,7 @@ def compile_only(monkeypatch):
+     monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
+ 
+ 
+-def build(rows, part, rank=0, kv_rec=True):
++def build(rows, part, rank=0, kv_rec="fp8"):
+     launch, info = step.build(
+         rows,
+         rank,
+@@ -46,8 +46,10 @@ def build(rows, part, rank=0, kv_rec=True):
+ 
+ @pytest.mark.parametrize("rows", WIDTHS)
+ @pytest.mark.parametrize("part", ["target", "draft"])
+-def test_the_step_builds_for_gfx1250_wave32(rows, part):
+-    launch, info = build(rows, part)
++@pytest.mark.parametrize("kv_rec", ["fp8", "fp4"])
++def test_the_step_builds_for_gfx1250_wave32(rows, part, kv_rec):
++    """Over vLLM's fp8_ds_mla caches and over its nvfp4_ds_mla family."""
++    launch, info = build(rows, part, kv_rec=kv_rec)
+     elfs = launcher_code_objects(launch)
+     assert len(elfs) == 1
+     (elf,) = elfs
+@@ -78,6 +80,15 @@ def test_the_vendored_bf16_pool_build_still_compiles(part):
+     assert launcher_code_objects(launch)
+ 
+ 
++def test_the_two_packed_formats_are_two_builds():
++    a, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp8")
++    fp8 = launcher_code_objects(a)[0]
++    b, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp4")
++    assert launcher_code_objects(b)[0] != fp8
++    with pytest.raises(AssertionError):
++        step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
++
++
+ def test_every_rank_builds_its_own_specialization():
+     names = set()
+     for rank in range(C.TP):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
+index 8f6a1aa..f9464cd 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
+@@ -120,10 +120,26 @@ def kv_fp4_of(c):
+ 
+ 
+ def kv_rec_of(c):
+-    """Whether the stage context's build reads and writes vLLM's fp8_ds_mla records (trace-time)."""
++    """Whether the stage context's build reads and writes vLLM's caches (trace-time): c["kvrec"] "fp8" -- fp8_ds_mla
++    records in both caches -- or "fp4" (kv_rec4_of)."""
+     return bool(c.get("kvrec", False))
+ 
+ 
++def kv_rec4_of(c):
++    """Whether the build's caches are vLLM's nvfp4_ds_mla family (trace-time): the sliding-window cache holds V4.1
++    records (D.REC_WIN_V41 bytes: 512 E4M3 dims with the RoPE dims, then a UE8M0 code a 32 dims) and the compressed
++    cache NVFP4 records (D.REC_MAIN_FP4 bytes: 512 E2M1 dims, then an E4M3 scale a 16 dims) -- the encodings of the
++    kernel's FP4 KV (a window row MXFP8, a main row FP4), a record's data and scales adjacent where FP4 KV keeps them
++    in two planes, so a staged record is byte for byte FP4 KV's staged row."""
++    return c.get("kvrec", False) == "fp4"
++
++
++def row_addr(base, stride, shift, slot, rowb):
++    """The byte address of record `slot` of a cache of `rowb`-byte records at `base`: its block slot >> shift starts at
++    base + block * stride (bytes), its records adjacent (a V4.1 / NVFP4 record keeps its scales after its values)."""
++    return base + i64(slot >> shift) * stride + i64((slot & ((I32(1) << shift) - 1)) * rowb)
++
++
+ def rec_addr(base, stride, shift, slot):
+     """(data, scales) byte addresses of record `slot` of a packed fp8_ds_mla cache at `base`: its block slot >> shift
+     starts at base + block * stride (bytes: the cache tensor's stride(0), a padded page); the block's 1 << shift records
+@@ -706,7 +722,7 @@ def stage_kv(c):
+                     x1 = o8v[e + 1].to(F32)
+                     rot.append(is_r.select(x0 * cs - x1 * sn, x0).to(BF16))
+                     rot.append(is_r.select(x0 * sn + x1 * cs, x1).to(BF16))
+-                if fx.const_expr(kv_rec_of(c)):
++                if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+                     _kv_rec_store(c, kw, c8, is_r, rot)
+                 # the product's window row: e4m3 QAT a 32-group (rope_window._quantized_row)
+                 code, wds = kv_fp8_lane8([rot[e].to(F32) for e in range(8)])
+@@ -717,7 +733,15 @@ def stage_kv(c):
+                     a0, a1 = hx.fp8x2_to_f32(wd, False)
+                     a2, a3 = hx.fp8x2_to_f32(wd, True)
+                     rot += [(a0 * stp).to(BF16), (a1 * stp).to(BF16), (a2 * stp).to(BF16), (a3 * stp).to(BF16)]
+-                if fx.const_expr(kv_rec_of(c)):
++                if fx.const_expr(kv_rec4_of(c)):
++                    # the V4.1 window record (vLLM's _rope_quant_insert_mxfp8 form): the row's E4M3 bytes, then the
++                    # UE8M0 code a 32 dims, at its slot of the layer's sliding-window cache
++                    wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), fx.max(kw, I32(0)), D.REC_WIN_V41)
++                    if kw >= 0:
++                        c["stx"](wrec + i64(c8), fx.Vector.from_elements(wds, I32))
++                    if (kw >= 0) & (c8 % 32 == 0):
++                        c["stx"](wrec + i64(KG_WIN_DATA + c8 // 32), code.to(fx.Int8))
++                elif fx.const_expr(kv_rec_of(c)):
+                     pass   # (the record is out: _kv_rec_store)
+                 elif fx.const_expr(kv_fp4_of(c)):
+                     # FP4 KV: the window ring holds the MXFP8 row itself (rope_quant_window's): E4M3 bytes in the layer's
+@@ -796,7 +820,7 @@ def stage_kv_h(c, wh, lh, hwoff, tok):
+                     x1 = o8v[e + 1].to(F32)
+                     rot.append(is_r.select(x0 * cs - x1 * sn, x0).to(BF16))
+                     rot.append(is_r.select(x0 * sn + x1 * cs, x1).to(BF16))
+-                if fx.const_expr(kv_rec_of(c)):
++                if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+                     _kv_rec_store(c, kw, c8, is_r, rot)
+                 # the product's window row: e4m3 QAT a 32-group (rope_window._quantized_row)
+                 code, wds = kv_fp8_lane8([rot[e].to(F32) for e in range(8)])
+@@ -807,7 +831,15 @@ def stage_kv_h(c, wh, lh, hwoff, tok):
+                     a0, a1 = hx.fp8x2_to_f32(wd, False)
+                     a2, a3 = hx.fp8x2_to_f32(wd, True)
+                     rot += [(a0 * stp).to(BF16), (a1 * stp).to(BF16), (a2 * stp).to(BF16), (a3 * stp).to(BF16)]
+-                if fx.const_expr(kv_rec_of(c)):
++                if fx.const_expr(kv_rec4_of(c)):
++                    # the V4.1 window record (vLLM's _rope_quant_insert_mxfp8 form): the row's E4M3 bytes, then the
++                    # UE8M0 code a 32 dims, at its slot of the layer's sliding-window cache
++                    wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), fx.max(kw, I32(0)), D.REC_WIN_V41)
++                    if kw >= 0:
++                        c["stx"](wrec + i64(c8), fx.Vector.from_elements(wds, I32))
++                    if (kw >= 0) & (c8 % 32 == 0):
++                        c["stx"](wrec + i64(KG_WIN_DATA + c8 // 32), code.to(fx.Int8))
++                elif fx.const_expr(kv_rec_of(c)):
+                     pass   # (the record is out: _kv_rec_store)
+                 elif fx.const_expr(kv_fp4_of(c)):
+                     # FP4 KV: the window ring holds the MXFP8 row itself (rope_quant_window's): E4M3 bytes in the layer's
+@@ -1110,6 +1142,22 @@ def _kg_fetch(c, t, sm, o, rr):
+     (lanes 16, 17)."""
+     w = t // 32
+     l = t % 32
++    if fx.const_expr(kv_rec4_of(c)):
++        # vLLM's nvfp4_ds_mla family: a record's bytes are FP4 KV's staged row (data, then scales) -- a V4.1 window
++        # record 33 chunks (lane l chunk l, lane 0 also its 16 scale bytes), an NVFP4 compressed record 18 (lanes 0..17)
++        for it in range(hx.opaque_s(I32(KDQ_IT))):
++            key = w + it * (THREADS // 32)
++            idv = hx.lload(sm + o["ids"] + (rr * KC + key) * 4, I32)
++            slot = sm + o["stg"] + (rr * KC + key) * KG_STG
++            if (idv & I32(1)) != I32(0):
++                wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), idv >> 1, D.REC_WIN_V41)
++                hx.async_to_lds_b128(wrec + i64(l * 16), slot + l * 16, 0)
++                if l == 0:
++                    hx.async_to_lds_b128(wrec + i64(KG_WIN_DATA), slot + KG_WIN_DATA, 0)
++            if ((idv & I32(1)) == I32(0)) & (l < 18):
++                hx.async_to_lds_b128(row_addr(c["mkv"], c["mstr"], c["msh"], idv >> 1, D.REC_MAIN_FP4) + i64(l * 16),
++                                     slot + l * 16, 0)
++        return
+     if fx.const_expr(kv_rec_of(c)):
+         # vLLM's records: a wave a key (its cache wave-uniform), lane l the record's 16-byte chunk l, lanes 0..3 also
+         # chunks 32..35 and lane 4 its scale bytes -> the LDS slot's bytes REC .. (the 8 past them: the next record's)
+@@ -1210,7 +1258,7 @@ def _kg_decode(c, t, sm, o, rr):
+     l = t % 32
+     for it in range(hx.opaque_s(I32(KDQ_IT))):
+         key = w + it * (THREADS // 32)
+-        if fx.const_expr(kv_rec_of(c)):
++        if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+             _kg_store_rec(sm, o, rr, key, l, key < I32(KC))
+         else:
+             _kg_store(sm, o, rr, key, l, _kg_load(sm, o, rr, key, l), key < I32(KC))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
+index c38c40e..d0f7cd4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
+@@ -36,7 +36,7 @@ from flydsl.expr import gpu, range_constexpr
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import (HID, NOPE, T, e8m0_of, expf, inv_pow2, kv_fp4_of,
+-                                                                        kv_rec_of, rec_addr, rec_code, rope_ld, rsq)
++                                                                        kv_rec4_of, kv_rec_of, rec_addr, rec_code, rope_ld, row_addr, rsq)
+ 
+ F32, I32, I64, BF16 = fx.Float32, fx.Int32, fx.Int64, fx.BFloat16
+ LAT = D.KV_DIM                  # the compressed latent (head dim)
+@@ -226,12 +226,12 @@ def _projn(c, r1, row, d0, col0, n):
+     return [r1.select(v[e].to(BF16).to(F32), v[e]) for e in range(n)]
+ 
+ 
+-def fp4_main_lane4(rot):
++def fp4_main_lane4(rot, bf16=True):
+     """(FP4 KV) a lane's 4 adjacent dims of a main row (f32, 4 lanes a 16-dim group) -> (on even lanes: the pair's 4
+     bytes of E2M1 nibbles, even dim low; the group's E4M3 scale byte): fused_compress "planar_fp4" ==
+     quantization.fp4_groups(E4M3_SCALE=True) on the BF16-rounded row -- scale = e4m3(max(amax, 6 * 2^-9) * f32(1 / 6)),
+     E2M1(x / scale) with an IEEE divide, the sign bit x's."""
+-    x = [rot[e].to(BF16).to(F32) for e in range(4)]
++    x = [rot[e].to(BF16).to(F32) if bf16 else rot[e] for e in range(4)]   # (bf16 False: vLLM's writer quantizes the fp32 row)
+     am = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
+     am = fx.max(am, am.shuffle_xor(1, 32))
+     am = fx.max(am, am.shuffle_xor(2, 32))
+@@ -336,7 +336,23 @@ def stage_crow(c, r1):
+             rot.append(isr.select(nrm[e] * cs - nrm[e + 1] * sn, nrm[e]))
+             rot.append(isr.select(nrm[e + 1] * cs + nrm[e] * sn, nrm[e + 1]))
+         mrow = i64(phys) * i64(c["cprow"]) + i64(c["cmain"] + ci % c["crpp"])
+-        if fx.const_expr(kv_rec_of(c)):
++        if fx.const_expr(kv_rec4_of(c)):
++            # vLLM's NVFP4 compressed record (_rope_quant_insert_nvfp4_kernel): the bf16 latent rotated in fp32, then
++            # E2M1 with an E4M3 scale a 16 dims (4 lanes) -- scale = e4m3(max(amax, 6 * 2^-9) / 6), E2M1(x / scale) with
++            # an IEEE divide: FP4 KV's main row, its 256 bytes of nibbles and 32 scale bytes adjacent at slot mrow
++            lat4 = [nrm[e].to(BF16).to(F32) for e in range(4)]
++            rot4 = []
++            for e in range_constexpr(0, 4, 2):
++                cs, sn = rps[e // 2]
++                rot4.append(isr.select(lat4[e] * cs - lat4[e + 1] * sn, lat4[e]))
++                rot4.append(isr.select(lat4[e + 1] * cs + lat4[e] * sn, lat4[e + 1]))
++            mword, msbyte = fp4_main_lane4(rot4, bf16=False)
++            mrec = row_addr(c["mkv"], c["mstr"], c["msh"], I32(mrow), D.REC_MAIN_FP4)
++            if live & (w < 4) & (l % 2 == 0):
++                c["stx"](mrec + i64(d0 // 2), mword)
++            if live & (w < 4) & (l % 4 == 0):
++                c["stx"](mrec + i64(256 + d0 // 16), msbyte.to(fx.Int8))
++        elif fx.const_expr(kv_rec_of(c)):
+             # vLLM's compressed cache (_store_v4_record): the bf16 latent's record at slot mrow (block * records a block
+             # + id % records a block: cprow = crpp, cmain 0) -- the 448 NoPE dims as E4M3 with a UE8M0 scale a 64-block
+             # (16 lanes) taken from the unrotated latent, the 64 RoPE dims rotated in fp32 from it, as bf16
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/dims.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/dims.py
+index c13fecf..3038533 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/dims.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/dims.py
+@@ -27,6 +27,8 @@ REC = 576  # an fp8_ds_mla record's data bytes: NOPE e4m3 dims, then the 64 RoPE
+ NOPE = 448  # (7 blocks of 64, a UE8M0 scale byte each: a block's records, then 8 scale bytes a record)
+ REC_FLOOR = 1e-4  # the amax floor of a record's 64-block and of an index key
+ WBLK_SH = 5  # log2 of the tokens a sliding-window cache block holds (32)
++REC_WIN_V41 = 528  # a V4.1 sliding-window record: 512 e4m3 dims (RoPE included), then a UE8M0 scale a 32 dims
++REC_MAIN_FP4 = 288  # an NVFP4 compressed record: 512 e2m1 dims (256 bytes, even dim low), then an e4m3 scale a 16 dims
+ RCS = 64  # f32 words a position of a RoPE table (cos_sin_cache): 32 cos, then 32 sin
+ RING = 8  # rows a request's compressor state ring holds: [kv 512 | score 512] f32 each
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/draft_ctx.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/draft_ctx.py
+index 6962211..fe45971 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/draft_ctx.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/draft_ctx.py
+@@ -28,7 +28,7 @@ from flydsl.expr import gpu, range_constexpr
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import e8m0_of, inv_pow2, ld_op, q8words, rsq
+-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import KMETA, NOPE, WBLK_SH, rec_addr, rec_code
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import KMETA, NOPE, WBLK_SH, rec_addr, rec_code, row_addr
+ 
+ F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
+ H, NTAP, KVD, ROPE0, NDL = D.HID, 3, D.KV_DIM, 448, D.DRAFT_LAYERS
+@@ -168,8 +168,16 @@ def stage_kvrow(c, T):
+             live = hx.gload(c["kmeta"] + i64(r * KMETA + 1) * 4, I32) > 0
+             breq = hx.gload(c["kmeta"] + i64(r * KMETA + 2) * 4, I32)
+             blk = hx.gload(wbt + i64(breq * wbts + (pos >> WBLK_SH)) * 4, I32)
+-            rdata, rscales = rec_addr(wdp, i64(roff), I32(WBLK_SH), (blk << WBLK_SH) + (pos & ((1 << WBLK_SH) - 1)))
+-            if live:
++            rslot = (blk << WBLK_SH) + (pos & ((1 << WBLK_SH) - 1))
++            rdata, rscales = rec_addr(wdp, i64(roff), I32(WBLK_SH), rslot)
++            if fx.const_expr(c["kvrec"] == "fp4"):
++                # the V4.1 window record: the row's E4M3 bytes (a 32-group is 2 lanes), then its UE8M0 codes
++                wrec = row_addr(wdp, i64(roff), I32(WBLK_SH), rslot, D.REC_WIN_V41)
++                if live:
++                    hx.gstore(wrec + i64(c0), fx.Vector.from_elements(ctx_fp8_lane16(ro, inv), I32), align=4)
++                if live & (l % 2 == 0):
++                    hx.gstore(wrec + i64(512 + l // 2), e8m0_of(am).to(fx.Int8))
++            elif live:
+                 if is_r:
+                     rdst = rdata + i64(NOPE + (c0 - NOPE) * 2)
+                     hx.gstore(rdst, fx.Vector.from_elements([ro[i].to(BF16) for i in range(8)], BF16))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 1a58138..f544477 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -275,6 +275,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     the cache walk does not reach still rebuilds)."""
+     assert part in ("all", "target", "draft")
+     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
++    kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
++    assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+-- 
+2.43.0
+

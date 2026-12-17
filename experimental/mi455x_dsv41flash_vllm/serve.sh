@@ -12,8 +12,7 @@
 # which needs the gfx1250 mono decode patches.
 #
 #   ./serve.sh                        # TP4 C1 stock-path baseline
-#   MONO=1 ./serve.sh                 # TP4 C1 with mono decode, FP4 KV cache (nvfp4_ds_mla)
-#   MONO=1 KV_DTYPE=fp8 ./serve.sh    # ... with the FP8 KV cache (fp8_ds_mla)
+#   MONO=1 ./serve.sh                 # TP4 C1 with mono decode (FP8 KV cache, fp8_ds_mla)
 #   MONO=1 CHECK=1 SYNTHETIC=0 ./serve.sh   # regular forward before each served step, distance logged
 #   MONO=1 TIMELINE=/out/step ./serve.sh    # each served step's target-launch GPU time, a file a rank
 set -euo pipefail
@@ -30,13 +29,12 @@ OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
 # The step kernel reads the FlyDSL MXFP4 experts in place; the stock path keeps the image's backend.
 if [ "$MONO" = 1 ]; then
   MOE_BACKEND=${MOE_BACKEND:-aiter_flydsl_mxfp4_bf16}
-  KV_DTYPE=${KV_DTYPE:-nvfp4_ds_mla}
+  KV_DTYPE=${KV_DTYPE:-fp8}
 else
   MOE_BACKEND=${MOE_BACKEND:-aiter_triton_mxfp4_mxfp4}
   KV_DTYPE=${KV_DTYPE:-}
 fi
 CHECK=${CHECK:-0}
-CHECK_TRACE=${CHECK_TRACE:-0}     # with CHECK_LAYERS: the cuts stamp every stage of every layer (/out/step.*.trace.npz)
 CHECK_LAYERS=${CHECK_LAYERS:-}   # e.g. 1,2,4,8: with CHECK=1, also compare the model cut after these layer counts
 TIMELINE=${TIMELINE:-}
 EXTRA_ENV=${EXTRA_ENV:-}         # more container environment, "K=V K2=V2" (experiments)
@@ -68,7 +66,7 @@ docker run -d --name "$NAME" \
   -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE -e AITER_TRITON_LOG_LEVEL=ERROR \
   -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
   -e VLLM_USE_RUST_FRONTEND=1 -e OMP_NUM_THREADS=1 -e PYTHONUNBUFFERED=1 -e VLLM_PORT=20000 \
-  -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_CHECK_MAP=/out/step -e VLLM_DSV41_MONO_CHECK_TRACE="$CHECK_TRACE" -e VLLM_DSV41_MONO_CHECK_LAYERS="$CHECK_LAYERS" -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
+  -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_CHECK_MAP=/out/step -e VLLM_DSV41_MONO_CHECK_LAYERS="$CHECK_LAYERS" -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
   $ENVS --entrypoint bash "$IMAGE" -lc "
     set -eo pipefail
     SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')

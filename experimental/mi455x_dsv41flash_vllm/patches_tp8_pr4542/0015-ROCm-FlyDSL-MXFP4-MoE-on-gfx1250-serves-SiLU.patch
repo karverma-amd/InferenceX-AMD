@@ -1,0 +1,69 @@
+From 642a070c59a20d469c437958618d06b69fbf45e5 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:28:21 +0000
+Subject: [PATCH 15/27] [ROCm] FlyDSL MXFP4 MoE on gfx1250 serves SiLU
+
+AITER's gfx1250 fused_moe takes SiLU as well as SiTU over the same
+gate/up-interleaved experts. DeepSeek-V4.1's step kernel reads those
+experts in place, so its regular path needs this backend.
+---
+ .../experts/aiter_flydsl_mxfp4_moe.py         | 22 +++++++++++++------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
+index c59f183..4da71b6 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/aiter_flydsl_mxfp4_moe.py
+@@ -1,8 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""MXFP4 SiTU MoE via AITER's FlyDSL grouped GEMM (gfx1250). Routes through
+-`aiter.fused_moe` with gate/up-interleaved w13; weights are preshuffled in
+-`convert_weight_to_mxfp4_moe_kernel_format`.
++"""MXFP4 SiTU and SiLU MoE via AITER's FlyDSL grouped GEMM (gfx1250). Routes
++through `aiter.fused_moe` with gate/up-interleaved w13; weights are
++preshuffled in `convert_weight_to_mxfp4_moe_kernel_format`.
++
++SiLU is DeepSeek-V4.1's: its gfx1250 step kernel (`--monokernel`) reads these
++experts in place, so the regular path has to serve them in the same layout.
+ """
+ 
+ import torch
+@@ -90,7 +93,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+ 
+     @staticmethod
+     def _supports_activation(activation: MoEActivation) -> bool:
+-        return activation == MoEActivation.SITU
++        return activation in (MoEActivation.SITU, MoEActivation.SILU)
+ 
+     @staticmethod
+     def is_supported_config(
+@@ -100,7 +103,11 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+             cls, moe_config, weight_key, activation_key, activation_format
+         )
+         situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
+-        if is_supported and situv2 not in ("a8w4", "a4w4"):
++        if (
++            is_supported
++            and moe_config.activation == MoEActivation.SITU
++            and situv2 not in ("a8w4", "a4w4")
++        ):
+             return False, (
+                 "gfx1250 FlyDSL SiTU MoE only has a8w4 and a4w4 kernels; got "
+                 f"VLLM_ROCM_USE_AITER_MOE_SITUV2={situv2}"
+@@ -127,9 +134,10 @@ class AiterFlydslMxfp4Experts(AiterExperts):
+     ):
+         from aiter.ops.flydsl.moe_common import GateMode
+ 
+-        activation_method = rocm_aiter_ops.get_aiter_activation_type("situ")
++        name = "silu" if activation == MoEActivation.SILU else "situ"
++        activation_method = rocm_aiter_ops.get_aiter_activation_type(name)
+         if activation_method is None:
+-            raise ValueError("AITER does not support activation: situ")
++            raise ValueError(f"AITER does not support activation: {name}")
+         moe_config = self.moe_config
+         quant_config = self.quant_config
+         assert moe_config.hidden_dim_unpadded is not None
+-- 
+2.43.0
+
