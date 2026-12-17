@@ -155,27 +155,3 @@ artifacts, client / benchmark / server logs, run script and log) and `..._c1_gsm
 The same run on E13-03 stepped at 6.2-6.3 ms (561 tok/s p50 interactivity over the 29 minutes it
 ran before that host went down); ATOM's own image measured 9.1 ms a step there, so that host is slow
 for both. Stock vLLM decode (no `--monokernel`) measured 156 tok/s.
-
-## Known limits
-
-- **Greedy output is not bit-repeatable.** The same temperature-0 request diverges between runs
-  within the first few tokens. ATOM's own mono kernel does the same on this machine (same test,
-  same divergence points), and vLLM's regular path diverges too, later in the text. Accuracy and
-  draft acceptance match the regular path.
-- **Kernel-versus-regular distance.** Check mode shows a relative error of about 0.1 and a cosine of
-  0.98-0.995 on the final hidden states, with the same top token on about 96-98% of rows.
-- **Context.** Validated to 396K tokens (one request, a record quoted back exactly). The scorer is
-  sized for 1M; ATOM ships this kernel at 512K.
-- **FP4 KV cache and FP4 indexer** are not validated (patch 0006 and the kernel's `nvfp4_ds_mla`
-  build compile and pass the host tests only).
-- **A wait that runs out in the kernel** raises `StepTimeout` at the next step and ends the engine.
-  ATOM's output guard (hold that step's tokens back) and its safe drain are not ported. It has
-  happened once: B09-2, AgentX C1, after 27.5 minutes (about 500K steps), rank 1 at a request
-  boundary, first expired wait `nb_park` (a helper wave waiting for its own CTA's wave 0). Each rank
-  now logs the expired wait sites, its STOP area and the CTAs that exited last before it raises
-  (`gfx1250 step: rank N, launch M failed: ...`).
-- **Engram tables in host memory** (`cpu_offload`) are refused; images are not served
-  (`--language-model-only`).
-- **Per-layer and per-stage profiling** of this kernel is not available: the layer-cut check builds
-  of the earlier series do not run past one layer here and were removed.
-- **One request a step.** Wider steps and TP8 are not part of this series.
