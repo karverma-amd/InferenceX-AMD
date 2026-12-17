@@ -1,0 +1,79 @@
+From 336fd472194b2a6d995cd33249e45dc9a1afa191 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:55:11 +0000
+Subject: [PATCH 37/37] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: do
+ repeated launches repeat
+
+A layer cut is launched several times on the same inputs: the largest
+difference of their hidden states from the first launch's is logged (0:
+the kernel repeats bit for bit).
+---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py       | 15 ++++++++++++---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py |  4 ++--
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 5208259..c4b23a9 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -592,9 +592,11 @@ class StepRunner:
+         layers' attention (`after_attention`) and FFN (`after_ffn`), `ms`, the
+         launch's GPU time by the kernel's stamps, and `wall_ms`, the host's
+         time for the launch (each the fastest of `CHECK_REPEATS` launches:
+-        the first runs cold code). The cache records of those layers are
+-        written as a step writes them. Collective: every rank calls it with
+-        the same arguments."""
++        the first runs cold code), and `repeat_diff`, the largest difference
++        of those launches' hidden states from the first one's (0.0: the
++        kernel repeats bit for bit on the same inputs). The cache records of
++        those layers are written as a step writes them. Collective: every
++        rank calls it with the same arguments."""
+         launch = self._check_builds.get(layers)
+         if launch is None:
+             launch, _ = self.K["step"].build(
+@@ -612,6 +614,7 @@ class StepRunner:
+         torch.distributed.barrier(group=self.cpu_group)  # no rank launches while another compiles
+         ms = wall = float("inf")
+         t0, e0, e1 = self._stamps
++        first, repeat_diff = None, 0.0
+         for _ in range(CHECK_REPEATS):
+             self._prepare(rows)
+             torch.cuda.synchronize()
+@@ -623,6 +626,11 @@ class StepRunner:
+                 raise StepTimeout(f"gfx1250 step check of {layers} layers: a device wait ran out (rank {self.rank})")
+             stamps = self.scratch["tcom"].view(torch.int64)[t0:e1].cpu().numpy()
+             ms = min(ms, step_ms(int(stamps[0]), stamps[e0 - t0 :]))
++            hidden = self.scratch["xh"][: rows * D.HID * 2].view(torch.bfloat16).float()
++            if first is None:
++                first = hidden.clone()
++            else:
++                repeat_diff = max(repeat_diff, float((hidden - first).abs().max()))
+ 
+         def rows_of(name: str, width: int) -> torch.Tensor:
+             return self.scratch[name][: rows * width * 2].view(torch.bfloat16).view(rows, width).clone()
+@@ -633,6 +641,7 @@ class StepRunner:
+             "after_ffn": rows_of("aRout", D.HC * D.HID),
+             "ms": ms,
+             "wall_ms": wall,  # the host's time for the launch, issue to completion
++            "repeat_diff": repeat_diff,  # 0.0: the launches' hidden states are the first one's, bit for bit
+         }
+ 
+     def forget_drafts(self, req_ids=None) -> None:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 94f7708..85b3459 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -418,8 +418,8 @@ class StepSeam:
+                         self._compare(cut[what], got[what], f"{n} layers, {what}")
+                     logger.info(
+                         "gfx1250 step check %d, %d layers: %.3f ms by the kernel's stamps, %.3f ms on the host; "
+-                        "norms by row: stream %s, attention output %s, FFN output %s",
+-                        self.steps, n, got["ms"], got["wall_ms"], *(
++                        "repeated launches differ by %.3g; norms by row: stream %s, attention output %s, FFN output %s",
++                        self.steps, n, got["ms"], got["wall_ms"], got["repeat_diff"], *(
+                             " ".join(f"{v:.2f}" for v in cut[k].float().norm(dim=-1).tolist())
+                             for k in ("after_attention", "attention", "ffn")
+                         ),
+-- 
+2.43.0
+

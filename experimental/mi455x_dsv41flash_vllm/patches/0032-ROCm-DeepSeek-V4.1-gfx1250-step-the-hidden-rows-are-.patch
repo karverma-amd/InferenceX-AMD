@@ -1,7 +1,7 @@
 From 462aede6e9a6690462aa9d48fafcd7f18fef2322 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 05:14:53 +0000
-Subject: [PATCH 32/36] [ROCm][DeepSeek-V4.1] gfx1250 step: the hidden rows are
+Subject: [PATCH 32/37] [ROCm][DeepSeek-V4.1] gfx1250 step: the hidden rows are
  the head input's first
 
 The head's input buffer holds the bf16 rows, then their MXFP8 rows and

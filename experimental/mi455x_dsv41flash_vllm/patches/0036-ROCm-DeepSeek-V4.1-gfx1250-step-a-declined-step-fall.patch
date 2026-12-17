@@ -1,7 +1,7 @@
 From 5c22e0043a8d2523a1c5743f26cd84619a6e8950 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 07:41:16 +0000
-Subject: [PATCH 36/36] [ROCm][DeepSeek-V4.1] gfx1250 step: a declined step
+Subject: [PATCH 36/37] [ROCm][DeepSeek-V4.1] gfx1250 step: a declined step
  falls back on vLLM's metadata
 
 A taken step skips vLLM's attention-metadata builders. When the kernel
