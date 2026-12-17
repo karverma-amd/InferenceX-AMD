@@ -1,7 +1,7 @@
 From 1c4957d788e77b00ae7c457140bb283dbbaa77ab Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:52:45 +0000
-Subject: [PATCH 11/17] [ROCm][DeepSeek-V4.1] gfx1250 step: a step's inputs
+Subject: [PATCH 11/18] [ROCm][DeepSeek-V4.1] gfx1250 step: a step's inputs
 
 fill_step writes the step buffers from the step's positions and ids with
 fixed-shape device operations (windows, visible compressed rows, compress
