@@ -1,7 +1,7 @@
 From bf5d07db93e17a888e32895aedf1190261389688 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 04:58:48 +0000
-Subject: [PATCH 30/35] WIP: host side of the PR 4540 step (buffers, tables,
+Subject: [PATCH 30/36] WIP: host side of the PR 4540 step (buffers, tables,
  inputs, runner, seam)
 
 ---

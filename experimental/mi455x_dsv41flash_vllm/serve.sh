@@ -48,9 +48,10 @@ ATTN_CONFIG=${ATTN_CONFIG:-}
 
 # DRAFT_TSCALE: vLLM's draft_temperature_scale (the drafts' temperature over the request's). ATOM's MI455X recipe
 # sets 0.85 at concurrency 1 for real verification of sampled requests; the verify keeps the output distribution.
+SYNTH_AL=${SYNTH_AL:-3.51}   # the forced acceptance length of SYNTHETIC=1 (InferenceX's golden value)
 TSCALE=${DRAFT_TSCALE:+,\"draft_temperature_scale\":$DRAFT_TSCALE}
 if [ "$SYNTHETIC" = 1 ]; then
-  SPEC="{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":3.51,\"enable_adaptive_verification\":false$TSCALE}"
+  SPEC="{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":$SYNTH_AL,\"enable_adaptive_verification\":false$TSCALE}"
 else
   SPEC="{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":false$TSCALE}"
 fi

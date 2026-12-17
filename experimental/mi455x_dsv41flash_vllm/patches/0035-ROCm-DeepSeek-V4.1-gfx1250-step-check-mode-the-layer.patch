@@ -1,7 +1,7 @@
 From 5eec3c7ff61b4fce74152c56f2ee73f1cc758c32 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 07:11:38 +0000
-Subject: [PATCH 35/35] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: the
+Subject: [PATCH 35/36] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: the
  layer cuts at a chosen position
 
 VLLM_DSV41_MONO_CHECK_FROM=<position> runs the layer cuts on the first two
