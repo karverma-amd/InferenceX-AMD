@@ -206,9 +206,3 @@ unzip dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip
 python3 -c "import json; print(json.load(open('dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217/gsm8k.json'))['summary'])"
 # {'n': 1319, 'correct': 1264, 'accuracy': 0.9583..., ...}
 ```
-
-### Other hosts
-
-The same run on E13-03 stepped at 6.2-6.3 ms (561 tok/s p50 interactivity over the 29 minutes it
-ran before that host went down); ATOM's own image measured 9.1 ms a step there, so that host is slow
-for both. Stock vLLM decode (no `--monokernel`) measured 156 tok/s.
