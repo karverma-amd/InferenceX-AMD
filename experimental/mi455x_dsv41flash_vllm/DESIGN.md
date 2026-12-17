@@ -1,11 +1,11 @@
 # gfx1250 (MI455X) mono decode for DeepSeek-V4.1-Flash in vLLM: port design
 
-Status: on ATOM's C1 kernels (draft pull request 4542), patches 0001-0008 are written and pass
-their host-only tests (`./run_tests.sh`, 127 passing): the kernels are vendored, read and write
-vLLM's caches in two formats (fp8 records, and the FP4 family), take synthetic acceptance, and
-vLLM's regular gfx1250 path has the FP4 family's writer and decode reader. Engram, the host
-binding and the runner seam are not written, and nothing has been launched on a GPU: the kernels
-are compile-checked only, and the new Triton kernels of 0008 have not been compiled at all.
+Status: the port is written end to end as patches 0001-0014 on ATOM's C1 kernels (draft pull
+request 4542) and passes its host-only tests (`./run_tests.sh`, 182 passing); the series applies
+to the image's vLLM and every touched module compiles there. **Nothing has been launched on a
+GPU.** The kernels are compile-checked, the host side is tested against stand-in modules, and the
+seam with vLLM's model runner is written from reading vLLM's code, not from running it. The first
+GPU session is bring-up, not a benchmark: see "First GPU session" below.
 
 Goal: `--monokernel` at TP4, concurrency 1, on 4x MI455X in vLLM, by porting ATOM's gfx1250
 single-launch step (ATOM `cb55b491b`, `atom/models/deepseek_v41/mono/gfx1250/`) and applying the
@@ -122,6 +122,9 @@ for redoing those changes on the new kernels.
 | 0009 | `weights.py`: the kernel's weights by table name from vLLM's modules (FP8 linears and FlyDSL MXFP4 experts in place; fp32 norms, mHC halves, folded router gate, shared-expert plane, MXFP8 head tiles and the TP-gathered embedding, Markov head and Engram projection as copies); `buffers.py`: every table name's owner and the scratch sizes | layouts tested on CPU (head tiles decode to the weights, the plane holds every byte once); other layouts refused; the catalog covers every kernel table name |
 | 0010 | `tables.py`: `StepTables` binds FPTRS / ATAB / LKEYS / TPTRS / CTPTRS to vLLM's sliding-window, compressed, index and compressor-state caches and RoPE tables; layer flags from the checkpoint topology; block tables bound per step, refilled only on a change | rows checked against stand-in modules for both formats; wrong record size, unaligned base or stride, non-power-of-two block refused |
 | 0011 | `inputs.py`: `fill_step` (windows, visible rows, compress and write plans, draft RoPE rows; fixed-shape device operations a CUDA graph captures), `SamplingRows` (temperature, top-p, seeds, kernel draft distribution, forced acceptance), `step_refusal` (1M-token index bound, block-table reach) | plans equal the compressor arithmetic at even, odd and zero positions; a seeded request repeats its noise |
+| 0012 | `runner.py`: `StepRunner` (builds with `kv_rec`, fine-grained HIP-IPC receive buffers, tables, the step as a CUDA graph a cluster rotation, draft launch after the outputs are handed out, STOP word and stamp timeout, xnack-off code generation, per-request rotation vote); `PeerBuffer(fine_grained=True)` | the host decisions (code generation, rotation classes and vote, timeout reading, receive layout); rank-local failures are agreed over the TP group before any collective |
+| 0013 | The seam: `--monokernel` on CDNA5 (`seam.py`, `mono_decode.py`), `ModelState.step_runs_eagerly` (new hook; `model_runner.py`), `DeepseekV4Model.forward` -> the step, samplers and `DSparkSpeculator.propose` return the kernel's tokens, verdict and drafts; `VLLM_DSV41_MONO_CHECK` | which batches are taken, whose outputs are returned, with a stand-in runner; the series applies and compiles in the image |
+| 0014 | `VLLM_DSV41_MONO_TIMELINE`: each served step's target-launch GPU time and rotation, a file a rank | file format |
 
 What "verified" means here: the kernels compile and the host arithmetic matches vLLM's formulas.
 No device stage has run.
@@ -162,13 +165,62 @@ LDS-kept residual streams, device-scope hand-offs. Nothing of the gfx950 path's 
 tiling or two-launches-a-layer structure is carried over. From MI355X come only the cache formats
 (so the step shares vLLM's caches) and the runner seam.
 
-## Remaining patches
+## How a step is served
 
-| Patch | Content | Notes |
+| Stage | Who | Where |
 |---|---|---|
-| 0012 | Runner: fine-grained HIP-IPC peer buffers, the two builds with `kv_rec`, admission, TP agreement, graph of `fill_step` + target launch, draft launch, STOP word, Engram rows (`engram.embed` output copied to `engemb`: the per-layer mode, as vLLM gathers them) | vLLM's `PeerBuffer` is uncached memory; the step's few-word pushes need fine-grained. The index cache must share the compressed cache's block table (checked at bind) |
-| 0013 | Runner seam: `--monokernel` on CDNA5, sampled ids and draft counts through the `MonoLmHead` seam, DSpark `propose` returning the kernel's drafts, check mode | the step sits inside vLLM's FULL decode graph, so a per-request feature the kernel lacks (top-k, logprobs, penalties) has to fall back from the step's hidden states, not by skipping the step |
-| later | TP8 | needs the second tray |
+| Is this batch the kernel's? | host, alike on every rank: one request, no prefill, five drafts, sampling the kernel holds (temperature, top-p, seed) | `seam.StepSeam.takes`, asked through `ModelState.step_runs_eagerly`; a taken step runs outside vLLM's CUDA graph |
+| Inputs | vLLM's attention metadata: 43 sliding-window block tables, the kv sources' block tables and state blocks, Engram rows from vLLM's own lookup and gather | `seam.StepSeam.forward` -> `runner.StepRunner.step` |
+| Target launch | 40 layers, head, sampling, verification; cache writes in vLLM's formats | the runner's own graph, one a cluster rotation |
+| Tokens and verdict | `SamplerOutput` from the kernel's output slot | `seam.step_sampler` |
+| Draft launch | draft context KV, 3 draft layers, draft head, Markov | `DSparkSpeculator.propose` -> `seam.StepSeam.drafts` |
+| Anything else | vLLM's regular path, same caches; the kernel forgets its draft distribution | prefill, more requests, top-k / logprobs / penalties / logit bias / min_tokens / structured outputs / thinking budget |
+
+A deployment the step is not built for is an error at load (`--monokernel on gfx1250: ...`). A
+model or cache layout it cannot bind turns it off with a warning at the first decode step, on every
+rank together, and vLLM's regular path serves.
+
+## First GPU session (bring-up, in this order)
+
+Each item is something only a device can settle. None is known to fail; none is known to pass.
+
+1. `MONO=1 KV_DTYPE=fp8 SYNTHETIC=0 CHECK=1 ./serve.sh`, one short request. Expect the load to
+   pass the deployment check, the first decode step to build (two compiles a rank) and bind.
+   A refusal message names what did not match (cache record size, alignment, a module layout).
+2. Check mode's log line a step: the hidden states' distance from the regular forward. This is
+   the first evidence that the weights, tables and cache formats are bound right. The candidate
+   indexer (layers 24-36 score layer 20's blocks) is expected to differ from vLLM's dense
+   scoring at long contexts, not at short ones.
+3. The same with `KV_DTYPE=nvfp4_ds_mla` (default). This also compiles patch 0008's Triton
+   kernels for the first time.
+4. GSM8K with block verification (`SYNTHETIC=0`), fp8 and fp4, against the stock path.
+5. `TIMELINE=/out/step`: the target launch's GPU time a step, and whether the rotation vote
+   settles. Then AgentX TP4 C1 (`bench.sh`) against the baseline above.
+
+Things to look at first if a step is wrong or slow:
+
+- The seam assumes a taken step reaches the model unpadded (6 rows). If vLLM pads eager batches,
+  the seam turns itself off with "a served step's inputs"; the fix is to slice the rows.
+- The index cache and the compressed cache of a kv source must share a block table (one cache
+  group). The seam checks the address and turns itself off otherwise.
+- With `--monokernel`, vLLM keeps MXFP8 linears off AITER's shuffled layout (the step reads
+  32x32 block scales in place). Prefill then runs the other linear backend; compare TTFT with
+  the baseline.
+- The Engram rows are vLLM's lookup and TP gather, run eagerly before each launch. ATOM does
+  this lookup inside the kernel's entry; if the gather shows in the step time, that is the next
+  port (`ENG_ENTRY`, lflags bit 512, against vLLM's GPU-resident FP8 table).
+- The target launch spills VGPRs to scratch (688 B at `kv_rec="fp8"`; ATOM's own build: 632 B).
+- FP4 KV accuracy has no reference: ATOM validated FP8 KV only.
+
+## Remaining
+
+| Item | Notes |
+|---|---|
+| GPU bring-up and validation | the list above |
+| FP4 indexer cache | vLLM's MXFP4 indexer is gfx950-only (AITER's MQA FP4 kernel); the step has `index_fp4`, vLLM's regular path on gfx1250 has no writer |
+| Engram lookup in the kernel's entry | only if the eager gather costs step time |
+| TP8 | needs the second tray; `dims.TP` follows vLLM's TP group, the receive layout is TP-sized, `config.TP` admits 4 |
+| Push `karverma-dsv4-vllm` | the available GitHub account has read-only access to `karverma-amd/InferenceX-AMD`; the branch is local |
 
 Facts settled while reading vLLM for the binding:
 
@@ -188,13 +240,14 @@ Facts settled while reading vLLM for the binding:
 | ATOM | vLLM port | Notes |
 |---|---|---|
 | `ATOM_MONO_ENABLE` (default on) | `--monokernel` (off by default; an opt-in that cannot run is an error) | same switch as MI355X |
-| `ATOM_MONO_CHECK=1` | `VLLM_DSV41_MONO_CHECK=1` (to add with the runner) | stock path serves, the step runs beside it and is compared |
-| `ATOM_MONO_TIMELINE=<prefix>` | `VLLM_DSV41_MONO_TIMELINE=<prefix>` (to add with the runner) | per-stage stamps of a served step |
+| `ATOM_MONO_CHECK=1` | `VLLM_DSV41_MONO_CHECK=1` (`CHECK=1 ./serve.sh`) | the regular forward runs before each served step; the hidden states' distance is logged |
+| `ATOM_MONO_TIMELINE=<prefix>` | `VLLM_DSV41_MONO_TIMELINE=<prefix>` (`TIMELINE=... ./serve.sh`) | a served step's target-launch GPU time and rotation, `<prefix>.rank<r>.csv` |
 | `SLOAD_INV` | `SLOAD_INV` (kernel build switch, kept) | scalar-load invalidate behaviour |
 | `HSA_CU_MASK` | refused when set | clusters of 16 do not dispatch on a masked device |
 | `FLYDSL_GPU_ARCH` / `ARCH` | must be unset or `gfx1250` | compile target; tests set `FLYDSL_GPU_ARCH=gfx1250` |
-| `FLYDSL_RUNTIME_CACHE_DIR` | kept | disk cache of the 16 builds a rank |
-| `kv_cache_dtype bf16`, `index_cache_dtype fp8` | `--kv-cache-dtype fp8` (`fp8_ds_mla`), default FP8 indexer | KV format follows vLLM's MI355X lane |
+| `FLYDSL_RUNTIME_CACHE_DIR` | kept | disk cache of the 2 builds a rank |
+| `LLVM_GFX1250_ANY_XNACK_CODEGEN` | set by the runner | xnack-off code where the device and driver retry nothing |
+| `kv_cache_dtype fp4` / `bf16`, `index_cache_dtype fp8` | `--kv-cache-dtype nvfp4_ds_mla` (default with `MONO=1`) or `fp8` (`fp8_ds_mla`), default FP8 indexer | the step is built for the format served (`kv_rec`) |
 | aiter FlyDSL fused MoE | `--moe-backend aiter_flydsl_mxfp4_bf16` | required; the Triton W4A4 backend is refused |
 
 Serving environment carried over from the MI355X AgentX recipe: `VLLM_ROCM_USE_AITER=1`,

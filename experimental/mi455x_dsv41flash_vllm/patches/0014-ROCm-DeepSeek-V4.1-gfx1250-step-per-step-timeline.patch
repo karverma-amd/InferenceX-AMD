@@ -1,0 +1,93 @@
+From f58057cf2d7521d2a8ee2fae64e5dfe9ec2c3ba2 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:12:16 +0000
+Subject: [PATCH 14/14] [ROCm][DeepSeek-V4.1] gfx1250 step: per-step timeline
+
+VLLM_DSV41_MONO_TIMELINE=<prefix> writes each served step's target-launch
+GPU time and cluster rotation to <prefix>.rank<r>.csv, from the stamps the
+launch already leaves for the timeout check.
+---
+ .../amd/test_gfx1250_step_runner.py           |  8 +++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 22 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 96ea2f4..bc30ff9 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -76,6 +76,14 @@ def test_the_step_time_reads_the_stamps():
+     assert R.step_ms(t) == 4.5 and R.step_ms(t) < R.STEP_MS_LIMIT
+ 
+ 
++def test_the_timeline_is_a_file_a_rank_when_asked(tmp_path):
++    assert R.open_timeline(None, 0) is None and R.open_timeline("", 0) is None
++    f = R.open_timeline(str(tmp_path / "step"), 2)
++    f.write("1,4.5000,0\n")
++    assert (tmp_path / "step.rank2.csv").read_text() == "step,target_ms,rotation\n1,4.5000,0\n"
++    f.close()
++
++
+ def test_the_receive_buffer_holds_the_kernel_layout():
+     M = importlib.import_module(R.KERNELS + ".step")
+     n = R.recv_bytes()
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index a285e90..4f40aad 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -17,6 +17,10 @@ Construction is collective over the TP group: every rank reaches the same
+ agreements in the same order, so `MonoUnsupported` is raised on every rank or
+ on none.
+ 
++`VLLM_DSV41_MONO_TIMELINE=<prefix>` writes each served step's target-launch
++GPU time and cluster rotation to `<prefix>.rank<r>.csv`, from the stamps the
++launch leaves anyway (no event on the step's stream).
++
+ A poll that times out in the kernel (a peer's message never came) writes the
+ STOP word on every rank; the next `step()` raises `StepTimeout`: the outputs
+ of the step before it are not valid.
+@@ -52,6 +56,17 @@ ROT_VOTE = 5  # steps of a request whose cluster classes vote its rotation
+ STEP_MS_LIMIT = 18000.0  # a timed-out poll costs its launch >= 20 s; a step is a few ms
+ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
+ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
++TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
++
++
++def open_timeline(prefix: str | None, rank: int):
++    """The rank's timeline file (line-buffered, with its header), or None
++    when `prefix` is unset or empty."""
++    if not prefix:
++        return None
++    f = open(f"{prefix}.rank{rank}.csv", "w", buffering=1)
++    f.write("step,target_ms,rotation\n")
++    return f
+ 
+ 
+ def recv_bytes() -> int:
+@@ -235,6 +250,8 @@ class StepRunner:
+             cpu_group=self.cpu_group,
+         )
+         self.sampling = SamplingRows(forced)
++        self._timeline = open_timeline(os.environ.get(TIMELINE_ENV), self.rank)
++        self._steps = 0
+         self.vote = RotationVote()
+         self._graphs: dict = {}
+         self._seen: dict = {}
+@@ -334,6 +351,9 @@ class StepRunner:
+         if self._owed:
+             self._owed = False
+             ms = step_ms(self._stamps_host)
++            self._steps += 1
++            if self._timeline is not None:
++                self._timeline.write(f"{self._steps},{ms:.4f},{self.vote.rot}\n")
+             if ms > STEP_MS_LIMIT:
+                 raise StepTimeout(
+                     f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device poll timed out, rank {self.rank}); "
+@@ -481,3 +501,5 @@ class StepRunner:
+     def close(self) -> None:
+         """Frees the peer buffers; only once no rank's kernel can touch them."""
+         self.peer.close()
++        if self._timeline is not None:
++            self._timeline.close()
+-- 
+2.43.0
+
