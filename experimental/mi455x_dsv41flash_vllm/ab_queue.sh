@@ -1,7 +1,7 @@
 #!/bin/bash
 # The ATOM #4542 A/B arms (patch 0007), one after another, each an AgentX C1 run with mono decode:
 #   control   patches 0001-0006 (the measured build)
-#   p7        + 0007: the held draft launch and the STOP check after the host preparation
+#   p7        + 0007 with ROTATION=off: the held draft launch and the STOP check after the host preparation
 #   p7_rot    + ROTATION=vote
 #   p7_env    + ATOM_ENV=1
 #   p7_both   + ROTATION=vote ATOM_ENV=1
@@ -50,9 +50,9 @@ host_settings() {
 for arm in $ARMS; do
   case $arm in
     control) env=(PATCHES_DIR="$NOP7") ;;
-    p7)      env=() ;;
+    p7)      env=(ROTATION=off) ;;
     p7_rot)  env=(ROTATION=vote) ;;
-    p7_env)  env=(ATOM_ENV=1) ;;
+    p7_env)  env=(ROTATION=off ATOM_ENV=1) ;;
     p7_both) env=(ROTATION=vote ATOM_ENV=1) ;;
     *) echo "unknown arm $arm"; continue ;;
   esac

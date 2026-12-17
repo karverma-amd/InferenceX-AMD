@@ -15,7 +15,7 @@
 #   MONO=1 ./serve.sh                 # TP4 C1 with mono decode (FP8 KV cache, fp8_ds_mla)
 #   MONO=1 CHECK=1 SYNTHETIC=0 ./serve.sh   # regular forward before each served step, distance logged
 #   MONO=1 TIMELINE=/out/step ./serve.sh    # each served step's target-launch GPU time, a file a rank
-#   MONO=1 ROTATION=vote ATOM_ENV=1 ./serve.sh   # ATOM's cluster rotation and runtime environment (A/B)
+#   MONO=1 ROTATION=off ATOM_ENV=1 ./serve.sh    # no cluster rotation; ATOM's runtime environment (A/B)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
@@ -39,8 +39,9 @@ CHECK=${CHECK:-0}
 TIMELINE=${TIMELINE:-}
 PATCHES_DIR=${PATCHES_DIR:-$HERE/patches}   # the patch set applied (A/B: a copy without one patch)
 EXTRA_ENV=${EXTRA_ENV:-}         # more container environment, "K=V K2=V2" (experiments)
-# ROTATION: the step kernel's cluster rotation (ROCm/ATOM #4542): off (default), vote, or a fixed 0..3 (A/B arms)
-ROTATION=${ROTATION:-off}
+# ROTATION: the step kernel's cluster rotation (ROCm/ATOM #4542): vote (default: ~1% ITL in the 12-17 A/B), off, or a
+# fixed 0..3 (A/B arms)
+ROTATION=${ROTATION:-vote}
 # ATOM_ENV=1: the runtime environment of ATOM's MI455X C1 job on top of this one (A/B experiments): SDMA copies (not
 # blit kernels queued behind the step), async scratch reclaim, SVM / XNACK, 4 OpenMP threads, Python GC threshold
 ATOM_ENV=${ATOM_ENV:-0}

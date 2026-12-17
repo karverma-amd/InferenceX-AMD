@@ -54,7 +54,7 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 | 0004 | `--monokernel` on gfx1250: the seam with vLLM's model runner, sampler and DSpark proposer |
 | 0005 | Host-only tests |
 | 0006 | The regular path's side of the `nvfp4_ds_mla` KV cache on gfx1250 (inert unless that dtype is asked for; not validated on a GPU with the kernel) |
-| 0007 | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, and opt-in cluster rotation (`ROTATION`). Host-tested and compile-checked only, not yet measured on a GPU |
+| 0007 | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, and cluster rotation (`ROTATION`, on by default in `serve.sh`). About 1.2% ITL p50 together (see the A/B below) |
 
 ### Pull requests
 
@@ -89,7 +89,7 @@ MONO=1 SYNTHETIC=0 CHECK=1 ./serve.sh       # check mode: vLLM's regular forward
 | `DRAFT_TSCALE` | unset | vLLM's `draft_temperature_scale` (ATOM's recipe uses 0.85 at C1; no measurable gain here) |
 | `CHECK` | 0 | 1: check mode (slow; logs the kernel's distance from the regular forward and top-token agreement) |
 | `TIMELINE` | unset | A path prefix: per-step CSV a rank. It waits for every launch, so its idle column is not a real run's |
-| `ROTATION` | off | The step kernel's cluster rotation (0007): `vote` picks each request's rotation from its first 5 steps' CTA start stamps (ATOM's default); `0`..`3` fixes one (A/B arms). Off builds the kernel unchanged |
+| `ROTATION` | vote | The step kernel's cluster rotation (0007): `vote` picks each request's rotation from its first 5 steps' CTA start stamps (ATOM's default); `0`..`3` fixes one (A/B arms); `off` builds the kernel unchanged |
 | `ATOM_ENV` | 0 | 1 adds the runtime environment of ATOM's C1 job: `HSA_ENABLE_SDMA=1`, `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1`, `HSA_USE_SVM=1`, `HSA_XNACK=1`, `OMP_NUM_THREADS=4`, GC threshold 20000,50,50 (`GC_THRESHOLD` sets it alone) |
 | `EXTRA_ENV` | unset | More container environment, `"K=V K2=V2"` |
 | `NAME`, `OUT`, `GPUS`, `PORT`, `TP`, `IMAGE`, `MODEL` | | Container name, run directory, devices, port, TP size, image, model path |
@@ -194,6 +194,23 @@ step, 1,300-1,400 tok/s.
 Accuracy, the same host and serving with real block verification (`MONO=1 SYNTHETIC=0`): full GSM8K
 test split, 1,319 questions, greedy, one request at a time (`gsm8k.py --n 1319`): 1,264 correct,
 **95.8%**, 0 step failures; mean acceptance 3.8 tokens a step at 2.45 ms a step.
+
+### Patch 0007 A/B (2026-12-17)
+
+`ab_queue.sh`: five 20-minute AgentX runs (`AIPERF_EXPERIMENTAL_FAST=1`, 179 requests each) back to back on
+B09-2, same host settings, mono decode, forced acceptance 3.51:
+
+| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | TTFT p50 (ms) | Target launch (ms) |
+|---|---|---|---|---|---|---|
+| control: 0001–0006 | 0.748 | 0.813 | 0.763 | 1,337 | 141 | 2.302 |
+| p7: + 0007, `ROTATION=off` | 0.743 | 0.803 | 0.756 | 1,346 | 142 | 2.281 |
+| p7_rot: + `ROTATION=vote` | 0.739 | 0.798 | 0.753 | 1,353 | 143 | 2.268 |
+| p7_env: + `ATOM_ENV=1` | 0.747 | 0.797 | 0.758 | 1,339 | 141 | 2.284 |
+| p7_both: rotation + `ATOM_ENV=1` | 0.740 | 0.797 | 0.752 | 1,351 | 140 | 2.266 |
+
+0007 with rotation is about 1.2% ITL p50 (1.8% p90) over the control, so `serve.sh` turns rotation on by
+default. ATOM's runtime environment is neutral and stays opt-in. The target launch is the same within 2%
+in every arm, and that is where the remaining gap to ATOM's C1 kernel (#4542) lies.
 
 ## Results (zip folders)
 
