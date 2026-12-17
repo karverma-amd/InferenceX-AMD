@@ -1,7 +1,7 @@
 From 5380ffd6a09082d6c84e69694159c5dd36677f66 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 02:24:23 +0000
-Subject: [PATCH 26/26] [ROCm][DeepSeek-V4.1] gfx1250 step: receive buffer
+Subject: [PATCH 26/27] [ROCm][DeepSeek-V4.1] gfx1250 step: receive buffer
  memory kind by environment (experiment)
 
 ---

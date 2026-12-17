@@ -1,7 +1,7 @@
 From 1c371e69c9b4664af7d5df8b1748b0a1177787fb Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 02:07:33 +0000
-Subject: [PATCH 25/26] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: a cut's
+Subject: [PATCH 25/27] [ROCm][DeepSeek-V4.1] gfx1250 step check mode: a cut's
  launch time
 
 ---
