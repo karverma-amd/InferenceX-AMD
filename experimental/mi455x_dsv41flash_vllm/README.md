@@ -55,6 +55,23 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 | 0005 | Host-only tests |
 | 0006 | The regular path's side of the `nvfp4_ds_mla` KV cache on gfx1250 (inert unless that dtype is asked for; not validated on a GPU with the kernel) |
 
+### Pull requests
+
+Patches 0001–0005 are open as a stack of pull requests in [karverma-amd/vllm](https://github.com/karverma-amd/vllm),
+rebased on the fork's `main`. Each one targets the previous one's branch, so merge them in order. 0006 (FP4 KV) is not
+part of the stack.
+
+| PR | Patch | What it optimizes |
+|---|---|---|
+| [#1](https://github.com/karverma-amd/vllm/pull/1) | 0001 FlyDSL MXFP4 MoE serves SiLU with MXFP8 activations | DeepSeek-V4.1's SiLU experts run on AITER's FlyDSL MXFP4 grouped GEMM instead of being refused. They stay in the preshuffled MXFP4 layout, so the step kernel reads the same expert weights in place: no second copy in VRAM. FP8 activations match the kernel's numerics, so prefill and decode compute the same expert outputs. |
+| [#2](https://github.com/karverma-amd/vllm/pull/2) | 0002 ATOM's TP4 C1 step kernels over vLLM's caches | One persistent FlyDSL kernel per rank replaces vLLM's per-layer launches. The target launch runs the Engram lookup, 40 layers, LM head, sampling and block verification; the draft launch runs the 3 draft layers and draft head. The TP exchange happens inside the kernel through peer buffers. It reads vLLM's `fp8_ds_mla` caches, index keys, compressor ring and RoPE table in place: no KV copy or repack. One prep launch builds the step's inputs from vLLM's tensors. |
+| [#3](https://github.com/karverma-amd/vllm/pull/3) | 0003 The host side | Weight layouts and pointer tables are built once at load, so each step's host work is just writing the step inputs and issuing three launches. The previous step's completion is checked lazily on the next step, so the host doesn't sync on the hot path. A STOP word and wait timeouts turn a stuck kernel into a `StepTimeout` instead of a silent hang, and the failure report names the expired wait site and the CTAs involved. |
+| [#4](https://github.com/karverma-amd/vllm/pull/4) | 0004 `--monokernel` seam with vLLM's model runner | A C1 decode batch (one request, five drafts) skips vLLM's CUDA graph replay and attention-metadata builders. The kernel's sampled and verified tokens go straight to the samplers and its drafts to the DSpark proposer, so no logits tensor is materialized. Any other batch, or any step the kernel declines, takes vLLM's regular path over the same caches, so there is no warm-up or cache conversion when switching between the two. |
+| [#5](https://github.com/karverma-amd/vllm/pull/5) | 0005 Host-only tests | No optimization of its own. 184 GPU-free tests cover the gates the speed relies on: the config checks, the compile-only kernel builds, the cache record codecs, weight layouts, pointer tables, step inputs, runner decisions and the seam. |
+
+Together: a 2.5–2.7 ms step that yields about 3.5 tokens, which gives p90 interactivity of 1,270 tok/s on AgentX at C1
+(see Measured below).
+
 ## Serve
 
 ```bash
