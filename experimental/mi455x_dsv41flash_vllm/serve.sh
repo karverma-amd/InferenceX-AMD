@@ -36,6 +36,7 @@ else
   KV_DTYPE=${KV_DTYPE:-}
 fi
 CHECK=${CHECK:-0}
+CHECK_LAYERS=${CHECK_LAYERS:-}   # e.g. 1,2,4,8: with CHECK=1, also compare the model cut after these layer counts
 TIMELINE=${TIMELINE:-}
 # The MI355X lane's '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' with block size 128 is
 # refused on gfx1250; the fp8 indexer needs 64-token blocks.
@@ -63,7 +64,7 @@ docker run -d --name "$NAME" \
   -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE -e AITER_TRITON_LOG_LEVEL=ERROR \
   -e VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True -e VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
   -e VLLM_USE_RUST_FRONTEND=1 -e OMP_NUM_THREADS=1 -e PYTHONUNBUFFERED=1 -e VLLM_PORT=20000 \
-  -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
+  -e VLLM_DSV41_MONO_CHECK="$CHECK" -e VLLM_DSV41_MONO_CHECK_LAYERS="$CHECK_LAYERS" -e VLLM_DSV41_MONO_TIMELINE="$TIMELINE" \
   --entrypoint bash "$IMAGE" -lc "
     set -eo pipefail
     SITE=\$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
