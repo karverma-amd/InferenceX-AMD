@@ -1,4 +1,4 @@
-From 10865c6efb6d927bcd5c1f438a5eb11311ae774c Mon Sep 17 00:00:00 2001
+From 3f6c34eb9b0275d366b8e2d217fd2c5f7b2babc1 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 08:15:18 +0000
 Subject: [PATCH 3/6] [ROCm][DeepSeek-V4.1] gfx1250 step: the host side
@@ -22,10 +22,10 @@ line.
  .../deepseek_v41/amd/mono/gfx1250/inputs.py   | 264 +++++++
  .../amd/mono/gfx1250/numa_opt_out.py          |  75 ++
  .../deepseek_v41/amd/mono/gfx1250/records.py  | 226 ++++++
- .../deepseek_v41/amd/mono/gfx1250/runner.py   | 592 ++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 640 +++++++++++++++++
  .../deepseek_v41/amd/mono/gfx1250/tables.py   | 644 ++++++++++++++++++
  .../deepseek_v41/amd/mono/gfx1250/weights.py  | 419 ++++++++++++
- 12 files changed, 3131 insertions(+), 3 deletions(-)
+ 12 files changed, 3179 insertions(+), 3 deletions(-)
  create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/__init__.py
  create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
  create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/code_objects.py
@@ -1586,10 +1586,10 @@ index 0000000..4f2c3ad
 +    return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
 diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
 new file mode 100644
-index 0000000..83d3db7
+index 0000000..9c8efe7
 --- /dev/null
 +++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
-@@ -0,0 +1,592 @@
+@@ -0,0 +1,640 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
@@ -1656,6 +1656,8 @@ index 0000000..83d3db7
 +IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
 +POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
 +STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
++EXPIRY_WORDS = 64  # the kernel's wait-expiry words at POLL_EXPIRY_OFF: one a site id below 64 (device.poll_fail)
++STOP_GRACE_S = 60.0  # longer than a stuck peer's remaining bounded waits (~20 s each)
 +STATS_STEPS = 256  # served steps a statistics line
 +STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a request, not a step's period
 +NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
@@ -1696,6 +1698,32 @@ index 0000000..83d3db7
 +class StepTimeout(RuntimeError):
 +    """A wait of the step kernel ran out (a hand-off or a peer's tag did not
 +    arrive in time): the step's results were computed on stale data."""
++
++
++def failure_report(
++    expiry: list[int], stop: list[int], start: int, exits: np.ndarray, site_names: dict[int, str], wait0: int,
++) -> str:
++    """What a failed target launch left: the wait sites whose expiry word it
++    wrote (site name: the launch epoch it wrote), the STOP area's nonzero words,
++    and the CTAs that never stamped their exit or stamped it last (ms past
++    CTA 0's entry)."""
++    def name(i: int) -> str:
++        if i in site_names:
++            return site_names[i]
++        return f"global wait {i - wait0}" if i >= wait0 else f"site {i}"
++
++    expired = ", ".join(f"{name(i)} (site {i}): {w:#x}" for i, w in enumerate(expiry) if w) or "none"
++    words = ", ".join(f"[{i}] {w & 0xFFFFFFFF:#x}" for i, w in enumerate(stop) if w) or "none"
++    unstamped = np.flatnonzero(exits == 0)
++    stamped = np.flatnonzero(exits != 0)
++    last = ""
++    if start and stamped.size:
++        order = stamped[np.argsort(exits[stamped])[::-1][:6]]
++        last = ", ".join(f"{int(c)}: {(int(exits[c]) - start) / 1e5:.1f}" for c in order)
++    return (
++        f"expired waits: {expired}; STOP area: {words}; CTAs without an exit stamp: "
++        f"{unstamped.size} {unstamped[:16].tolist()}; last exits (CTA: ms): {last or 'none'}"
++    )
 +
 +
 +def recv_bytes(stop_off: int, ixr_off: int) -> int:
@@ -1962,6 +1990,23 @@ index 0000000..83d3db7
 +        """`inputs.step_refusal` of a step over these block tables."""
 +        return step_refusal(rows, end, min(t.shape[1] for t in window_tables))
 +
++    def _report_failure(self, stop: list[int]) -> None:
++        """Logs what the failed launch left on this rank, after `STOP_GRACE_S`:
++        a rank still in its stuck launch ends it (its waits are bounded) and
++        reports its own sites before this rank's exit unmaps the buffers it
++        polls."""
++        time.sleep(STOP_GRACE_S)
++        hx = self.K["device"]
++        expiry = self.scratch["outh"][POLL_EXPIRY_OFF : POLL_EXPIRY_OFF + 4 * EXPIRY_WORDS].view(torch.int32).tolist()
++        t0, e0, _ = self._stamps
++        stamps = self._stamps_host.numpy()
++        report = failure_report(expiry, stop, int(stamps[0]), stamps[e0 - t0 :], hx._SITE_NAMES, hx.SITE_WAIT0)
++        positions, req_ids = self._last_step
++        logger.error(
++            "gfx1250 step: rank %d, launch %d failed: %s; the next step's requests %s at positions %s",
++            self.rank, self._steps, report, req_ids, positions.tolist(),
++        )
++
 +    def _check_previous(self) -> float:
 +        """Raises `StepTimeout` when the previous target launch ran out a
 +        wait: its STOP area and stamps were copied behind it. Returns that
@@ -1970,6 +2015,7 @@ index 0000000..83d3db7
 +        words = self._stop_host.tolist()
 +        if words[0]:
 +            sites = {r: w - 1 for r, w in enumerate(words[4 : 4 + TP]) if w}
++            self._report_failure(words)
 +            raise StepTimeout(
 +                f"gfx1250 step: a device wait ran out (STOP {words[0] & 0x7FFFFFFF:#x}, rank {self.rank}, "
 +                f"stopped sites by rank {sites}); the step's outputs are invalid"
@@ -1981,6 +2027,7 @@ index 0000000..83d3db7
 +        stamps = self._stamps_host.numpy()
 +        ms = step_ms(int(stamps[0]), stamps[e0 - t0 : e1 - t0])
 +        if ms > STEP_MS_LIMIT:
++            self._report_failure(self._stop_host.tolist())
 +            raise StepTimeout(
 +                f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device wait ran out, rank {self.rank}); "
 +                "its outputs are invalid"
@@ -2084,6 +2131,7 @@ index 0000000..83d3db7
 +        if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
 +            raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
 +        self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
++        self._last_step = (positions, req_ids)
 +        self._check_previous()
 +        timed = self._timeline is not None
 +        if timed:

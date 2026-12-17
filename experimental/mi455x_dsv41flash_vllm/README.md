@@ -126,7 +126,11 @@ RESULTS_TABLE
 - **FP4 KV cache and FP4 indexer** are not validated (patch 0006 and the kernel's `nvfp4_ds_mla`
   build compile and pass the host tests only).
 - **A wait that runs out in the kernel** raises `StepTimeout` at the next step and ends the engine.
-  ATOM's output guard (hold that step's tokens back) and its safe drain are not ported.
+  ATOM's output guard (hold that step's tokens back) and its safe drain are not ported. It has
+  happened once: B09-2, AgentX C1, after 27.5 minutes (about 500K steps), rank 1 at a request
+  boundary, first expired wait `nb_park` (a helper wave waiting for its own CTA's wave 0). Each rank
+  now logs the expired wait sites, its STOP area and the CTAs that exited last before it raises
+  (`gfx1250 step: rank N, launch M failed: ...`).
 - **Engram tables in host memory** (`cpu_offload`) are refused; images are not served
   (`--language-model-only`).
 - **Per-layer and per-stage profiling** of this kernel is not available: the layer-cut check builds

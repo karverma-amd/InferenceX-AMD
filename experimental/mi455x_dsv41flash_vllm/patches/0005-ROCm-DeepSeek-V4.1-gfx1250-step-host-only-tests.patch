@@ -1,4 +1,4 @@
-From ccf1e5af93e9d7deca5bf57b7314ed28c8b557b6 Mon Sep 17 00:00:00 2001
+From 1bd55049fe09220b2b2805abbfeda402d642db42 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 08:15:18 +0000
 Subject: [PATCH 5/6] [ROCm][DeepSeek-V4.1] gfx1250 step: host-only tests
@@ -11,11 +11,11 @@ the step inputs' definition, the runner's host decisions and the seam.
  .../amd/test_gfx1250_step_config.py           | 242 ++++++++++++++++
  .../amd/test_gfx1250_step_inputs.py           | 178 ++++++++++++
  .../amd/test_gfx1250_step_records.py          | 240 ++++++++++++++++
- .../amd/test_gfx1250_step_runner.py           | 125 +++++++++
+ .../amd/test_gfx1250_step_runner.py           | 144 ++++++++++
  .../amd/test_gfx1250_step_seam.py             | 263 ++++++++++++++++++
  .../amd/test_gfx1250_step_tables.py           | 256 +++++++++++++++++
  .../amd/test_gfx1250_step_weights.py          | 139 +++++++++
- 8 files changed, 1559 insertions(+)
+ 8 files changed, 1578 insertions(+)
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
@@ -827,10 +827,10 @@ index 0000000..709b2e9
 +                assert offset == (slot % records) * row_bytes
 diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
 new file mode 100644
-index 0000000..38e490c
+index 0000000..68f551b
 --- /dev/null
 +++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,144 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The gfx1250 step runner's host decisions (`runner`): code generation, the
@@ -901,6 +901,25 @@ index 0000000..38e490c
 +    params = WP.params_from()
 +    assert R.expiry_bytes(params) >= 16896
 +    assert R.expiry_bytes(dict(params, barstamp=True)) > R.expiry_bytes(dict(params, barstamp=False, awsplit=True))
++
++
++def test_the_failure_report_names_the_expired_sites_and_the_last_ctas():
++    hx = importlib.import_module(R.KERNELS + ".device")
++    assert R.EXPIRY_WORDS * 4 <= R.expiry_bytes(importlib.import_module(R.KERNELS + ".attention").WP.params_from())
++    expiry = [0] * R.EXPIRY_WORDS
++    expiry[hx.SITE_NB_PARK] = 0x33320
++    expiry[hx.SITE_WAIT0 + 3] = 0x33320
++    stop = [0x80033320 - (1 << 32)] + [0] * 4 + [1] + [0] * 10  # the STOP word as int32, rank 1 stopped at site 0
++    start = 1 << 40
++    exits = np.full(D.CTAS, start + 250_000, dtype=np.int64)
++    exits[17] = start + 2_000_000
++    exits[200] = 0
++    report = R.failure_report(expiry, stop, start, exits, hx._SITE_NAMES, hx.SITE_WAIT0)
++    assert "nb_park (site 0): 0x33320" in report and "global wait 3 (site 35): 0x33320" in report
++    assert "[0] 0x80033320, [5] 0x1" in report
++    assert "without an exit stamp: 1 [200]" in report and "last exits (CTA: ms): 17: 20.0, " in report
++    empty = R.failure_report([0] * R.EXPIRY_WORDS, [0] * 16, 0, np.zeros(D.CTAS, dtype=np.int64), {}, 32)
++    assert empty.startswith("expired waits: none; STOP area: none;") and empty.endswith("last exits (CTA: ms): none")
 +
 +
 +def test_compile_only_is_scoped(monkeypatch):

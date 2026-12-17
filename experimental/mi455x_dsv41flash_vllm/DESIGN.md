@@ -79,6 +79,9 @@ Each check is agreed over the TP group, so every rank serves or none does.
 A wait that runs out inside the kernel (a hand-off or a peer's message that never came) writes a
 STOP word on every rank's receive buffer. It is copied behind each target launch and read at the
 next step, which raises `StepTimeout`: the outputs of a step computed on stale data are not valid.
+Before it raises, a rank waits 60 s (a peer still in its stuck launch ends it: every wait is bounded,
+and its buffers stay mapped until then), then logs the wait sites whose expiry words the launch
+wrote, its STOP area, and the CTAs that never stamped their exit or stamped it last.
 
 ## Diagnostics
 
