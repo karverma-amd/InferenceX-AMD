@@ -126,6 +126,49 @@ SERVER_LOG=runs/tp4_c1_mono1/server.log MONO=1 ./wait_and_bench.sh     # one hou
 The first requests after startup take seconds to their first token: vLLM compiles prefill kernels
 on first use. The AgentX client's warm-up phase covers it.
 
+## Accuracy (GSM8K, full test split, concurrency 1)
+
+Serve with **real block verification** (`SYNTHETIC=0`). The default `SYNTHETIC=1` forces the drafts'
+acceptance to 3.51 for throughput runs, so its answers are not the model's, and scoring them is
+meaningless. Nothing else is changed for the accuracy run: same patches, same kernel, no extra
+environment variables.
+
+```bash
+# 1. the GSM8K test split (1,319 questions; md5 6493e22fc90d491ae8da0b88ffcfebae)
+curl -fL -o gsm8k_test.jsonl \
+  https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
+
+# 2. the server: mono decode, real block verification
+MONO=1 SYNTHETIC=0 OUT=runs/gsm8k_c1_mono ./serve.sh
+until curl -sf localhost:8000/health >/dev/null; do sleep 15; done   # about 10 minutes the first time
+
+# 3. run and score all 1,319 questions, one request at a time (about 7 minutes; tmux recommended)
+python3 gsm8k.py --data gsm8k_test.jsonl --n 1319 --out runs/gsm8k_c1_mono/gsm8k.json
+
+# 4. check that the kernel served the steps, with no failures
+grep "gfx1250 step: [0-9]* steps" runs/gsm8k_c1_mono/server.log | tail -1
+grep -cE "launch [0-9]+ failed|StepTimeout|Traceback" runs/gsm8k_c1_mono/server.log   # expect 0
+
+# 5. stop the server
+docker rm -f dsv41f_mi455x_vllm_agentx_tp4_c1
+```
+
+How `gsm8k.py` scores (stdlib only, no extra packages):
+
+- Each question is sent as one chat request at temperature 0 (greedy), `max_tokens` 2048, with
+  the prompt "Solve the problem. Give the final numeric answer on the last line as
+  'Answer: <number>'."
+- The reply's **last number** (commas removed) is compared with the reference after `####` in the
+  dataset; equal to within 1e-6 counts as correct. A failed request counts as wrong and is recorded.
+- It prints a running score every 20 questions and writes `--out` as JSON: `summary` (`n`,
+  `correct`, `accuracy`, completion tokens, seconds, tokens/s) and `records`, one per question
+  (`want`, `got`, `ok`, tokens, seconds).
+- `--n` takes the first N questions (200 for a quick check); `--url` and `--model` point it at
+  another server.
+
+Expected on 4x MI455X: about 95.8% (1,264/1,319). Greedy decoding on this kernel is not
+bit-repeatable between runs, so expect a few questions of run-to-run difference.
+
 ## Measured (4 x MI455X, 2026-12-17)
 
 AgentX, concurrency 1, one hour, mono decode (`MONO=1`, FP8 KV cache, forced acceptance 3.51), on
@@ -148,9 +191,23 @@ Accuracy, the same host and serving with real block verification (`MONO=1 SYNTHE
 test split, 1,319 questions, greedy, one request at a time (`gsm8k.py --n 1319`): 1,264 correct,
 **95.8%**, 0 step failures; mean acceptance 3.8 tokens a step at 2.45 ms a step.
 
-Both runs' data are in `results/`: `..._c1_agentx_perf_20261217.zip` (the AgentX results JSON, aiperf
-artifacts, client / benchmark / server logs, run script and log) and `..._c1_gsm8k_accuracy_20261217.zip`
-(`gsm8k.json` with every question's reply, the server log, the test split used, run script and log).
+## Results (zip folders)
+
+Both runs above are in [`results/`](https://github.com/karverma-amd/InferenceX-AMD/tree/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results)
+on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
+
+| Run | Zip | Contents |
+|---|---|---|
+| Performance: AgentX, C1, 60 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip) (5.9 MB) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts (per-request export, timeslices, server metrics), client and benchmark logs, `server.log.gz`, `patches.log`, final Prometheus metrics, the run script and its log |
+| Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
+
+```bash
+unzip dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip
+python3 -c "import json; print(json.load(open('dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217/gsm8k.json'))['summary'])"
+# {'n': 1319, 'correct': 1264, 'accuracy': 0.9583..., ...}
+```
+
+### Other hosts
 
 The same run on E13-03 stepped at 6.2-6.3 ms (561 tok/s p50 interactivity over the 29 minutes it
 ran before that host went down); ATOM's own image measured 9.1 ms a step there, so that host is slow
