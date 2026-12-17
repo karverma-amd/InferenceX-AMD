@@ -1,7 +1,7 @@
 From 297877b44405bc023002f108d1dd6d572496792c Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:05:19 +0000
-Subject: [PATCH 01/34] [ROCm][DeepSeek-V4.1] Vendor ATOM's gfx1250 C1 step
+Subject: [PATCH 01/31] [ROCm][DeepSeek-V4.1] Vendor ATOM's gfx1250 C1 step
  kernels
 
 FlyDSL kernels of ROCm/ATOM pull request 4542 at c7217c23f

@@ -1,7 +1,7 @@
 From 4181ad70cd09e488e28ff52a4db3b29d90915835 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 01:37:38 +0000
-Subject: [PATCH 23/34] [ROCm][DeepSeek-V4.1] gfx1250 step check mode:
+Subject: [PATCH 23/31] [ROCm][DeepSeek-V4.1] gfx1250 step check mode:
  top-token agreement with the regular path
 
 ---

@@ -1,7 +1,7 @@
 From d52f7f27014b3f1d7b9d4568a5efe5c2b4315f92 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:10:03 +0000
-Subject: [PATCH 03/34] [ROCm][DeepSeek-V4.1] gfx1250 step refusals: one
+Subject: [PATCH 03/31] [ROCm][DeepSeek-V4.1] gfx1250 step refusals: one
  request a step, 512-thread CTAs
 
 The C1 kernels serve one request of 6 rows a step and launch 512-thread

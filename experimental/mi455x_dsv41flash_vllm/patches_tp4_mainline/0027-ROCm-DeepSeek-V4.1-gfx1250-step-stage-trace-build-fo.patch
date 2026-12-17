@@ -1,0 +1,317 @@
+From 8d45f30e356951576fd38f6ef41a623d57ce696b Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:36:26 +0000
+Subject: [PATCH 27/34] [ROCm][DeepSeek-V4.1] gfx1250 step: stage trace build
+ for check mode
+
+build(trace=True) stamps every CTA's arrival at 12 stages of each layer
+(kt); check mode's cuts save them a rank with VLLM_DSV41_MONO_CHECK_TRACE.
+No code in a served build.
+---
+ .../amd/test_gfx1250_step_build.py            | 12 +++++++
+ .../deepseek_v41/amd/mono/gfx1250/buffers.py  |  2 ++
+ .../amd/mono/gfx1250/kernels/step.py          | 36 ++++++++++++++++---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 13 ++++---
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 15 +++++++-
+ 5 files changed, 69 insertions(+), 9 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 389f458..2912015 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -105,3 +105,15 @@ def test_a_launcher_that_compiled_nothing_is_not_read():
+ def test_the_dynamic_lds_fits_a_gfx1250_cu():
+     _, info = step.build(C.MAX_ROWS, 0, part="target", sources="test", trd=40)
+     assert info["SMEM"] <= int(os.environ.get("GFX1250_LDS_BYTES", 320 * 1024))
++
++
++def test_a_trace_build_is_a_different_code_object():
++    """Check mode's cut builds (no draft, fewer layers) with stage stamps."""
++    kw = dict(part="target", sources="test", NL=2, ndr=0, trd=C.SPEC_TOKENS, kv_rec="fp8")
++    sizes = []
++    for trace in (False, True):
++        launch, _ = step.build(C.ROWS_PER_REQ, 0, trace=trace, **kw)
++        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, 2, 0)
++        (elf,) = launcher_code_objects(launch)
++        sizes.append(len(elf))
++    assert sizes[1] > sizes[0]
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+index 3f85bf1..6293fd2 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+@@ -116,6 +116,7 @@ FPTRS_ROLE = {
+     "mroute": SCRATCH,  # a fixed route table (build moe_ids="mroute": the fixture's Zipf routing); unused by the server
+     "mchist": SCRATCH,  # the multi-CTA selection's radix histograms / position counters (step.MC_BYTES, zeroed a step)
+     "englook": SCRATCH,  # (englook) the entry's Engram lookup inputs: engram.LW int64 a slot (runner._englook, once)
++    "ktrace": SCRATCH,  # a check build's stage stamps (step.kt): written by no served build
+ }
+ 
+ # fp table, after FPTRS (ATAB): the attention's
+@@ -359,6 +360,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
+         "mroute": T * FS.TOPK * 4,
+         "mchist": M.MC_BYTES,
+         "englook": 2 * 64 * 8,
++        "ktrace": 256 * M.KT_LAYERS * M.KT * 4,   # a check build's stage stamps (step.kt)
+         # step tail
+         "xh": T * HF.HID * 2,
+         "logits": T * HF.VR * 4,
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index f544477..0c3eb73 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -56,7 +56,7 @@ DSPARK_W = D.DSPARK_W          # the DSpark block width: a build's draft request
+ TENTRY_ROW = LY.TARGET_ENTRY_ROW       # the layer-table row of the target entry's attention front (tables.StepTables: after 40 + 3 layers and the draft entry)
+ 
+ FRONT_LDS_OFF = LY.FRONT_LDS                # keep the TP payload ([TR][20] f32 at LDS 0) intact
+-FPTRS = ['R', 'y', 'pre', 'post', 'comb', 'fnh', 'fnl', 'hsc', 'hbs', 'nw', 'gate', 'gbias', 'Rout', 'xn', 'fx8', 'fxs', 'part', 'plog', 'cand', 'cands', 'npre', 'npost', 'ncomb', 'ids', 'wts', 'mout', 'mid8', 'midc', 'afnh', 'afnl', 'ahsc', 'ahbs', 'anw', 'aRout', 'axn', 'anpre', 'anpost', 'ancomb', 'tp2out', 'cyc', 'y1', 'y2', 'shplane', 'kmeta', 'knsel', 'ksel', 'kvw', 'rpos', 'iq', 'iwp', 'iq_out', 'iqs_out', 'iw_out', 'xh', 'cpart', 'ilvl', 'aux8', 'auxs', 'tpep', 'kmeta_d', 'kvw_d', 'rpos_d', 'dR', 'dy', 'dpre', 'dpost', 'dcomb', 'emb', 'noise', 'x8', 'xs', 'ctxtab', 'dgeom', 'tids', 'eng8', 'engs', 'engkv', 'engpart', 'mroute', 'mchist', 'englook']   # the step's pointers, in a device table (kernel arg `fp`):
++FPTRS = ['R', 'y', 'pre', 'post', 'comb', 'fnh', 'fnl', 'hsc', 'hbs', 'nw', 'gate', 'gbias', 'Rout', 'xn', 'fx8', 'fxs', 'part', 'plog', 'cand', 'cands', 'npre', 'npost', 'ncomb', 'ids', 'wts', 'mout', 'mid8', 'midc', 'afnh', 'afnl', 'ahsc', 'ahbs', 'anw', 'aRout', 'axn', 'anpre', 'anpost', 'ancomb', 'tp2out', 'cyc', 'y1', 'y2', 'shplane', 'kmeta', 'knsel', 'ksel', 'kvw', 'rpos', 'iq', 'iwp', 'iq_out', 'iqs_out', 'iw_out', 'xh', 'cpart', 'ilvl', 'aux8', 'auxs', 'tpep', 'kmeta_d', 'kvw_d', 'rpos_d', 'dR', 'dy', 'dpre', 'dpost', 'dcomb', 'emb', 'noise', 'x8', 'xs', 'ctxtab', 'dgeom', 'tids', 'eng8', 'engs', 'engkv', 'engpart', 'mroute', 'mchist', 'englook', 'ktrace']   # the step's pointers, in a device table (kernel arg `fp`):
+ # as ~30 more kernel args they pushed SGPRs into spills and a 64-bit VGPR spill whose ~45 scratch reloads each waited,
+ # by the in-order loadcnt, for every outstanding load of the stage they sat in
+ ATAB = ("x8 xs wqkv wqkv_s qnw kvnw wqb wqb_s kv sel sink rcos rsin woa woa_s wob wob_s qkv_part qkv ss qr8 qrs kvn q "
+@@ -265,7 +265,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
+ 
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, kv_rec=False):
++          index_fp4=False, kv_fp4=False, kv_rec=False, trace=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -277,7 +277,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
+     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
+     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+-    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
++    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("trace", trace), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -416,7 +416,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 # shape (TRD rows, 128 experts top-3, the draft metadata) and its head input dh
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+-                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF), Ly)
++                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
++                                     trace=fptr(fp, "ktrace") if trace else None), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -517,6 +518,21 @@ CRF_OFF = 1177600        # (B) plog: the compressor rows' new-key flags [parity]
+ 
+ 
+ 
++KT, KT_LAYERS = 16, 48   # (ktrace) stage stamps a layer, layer rows a CTA: the buffer is int32 [CTAS][KT_LAYERS][KT]
++# the stages: 0 A, 1 kv / C, 2 the indexer block, 3 D, 4 wo_a / wo_b / TP1, 5 the FFN post, 6 the MoE block, 7 part 0's end,
++# 8 the routed down (part 1), 9 its push (part 2), 10 the next attention post, 11 the layer's end
++
++
++@ASTRewriter.transform
++def kt(E, Ly, k):
++    """(ktrace: a check build, `build(trace=True)`) thread 0 of the CTA stores the low 32 bits of the 100 MHz steady
++    counter as it reaches stage k of layer Ly, at ktrace [role CTA][Ly][k]. No code in any other build."""
++    if fx.const_expr(E.get("trace") is not None):
++        if hx.opaque_v(fx.thread_idx.x) == 0:
++            hx.gstore(E["trace"] + (i64(hx.opaque_s(hx.rot_bid())) * (KT_LAYERS * KT) + i64(Ly) * KT + i64(k)) * 4,
++                      fx.Int32(hx.clock()))
++
++
+ @ASTRewriter.transform
+ def target_layer(E, Ly):
+     """One target layer in the 16-wave CTA (hx.NB16): waves 0..7 run it as the 8-wave CTA did (layer_part 0: A .. the UG,
+@@ -530,6 +546,7 @@ def target_layer(E, Ly):
+     UD = E["moe_ids"] == "ids" and MS.udir_ok(TR, TR * (D.DRAFT_TOPK if DRS else FS.TOPK))
+     if wv < 8:
+         layer_part(E, Ly, 0)
++        kt(E, Ly, 7)
+         if fx.const_expr(UD):   # (udir: a routed CTA woke them at its UG's entry, in part 0)
+             b = hx.opaque_s(hx.rot_bid())
+             if (wv == 0) & (b >= MS.SC0) & (b < MS.SC0 + MS.NSC):
+@@ -686,6 +703,7 @@ def layer_part(E, Ly, part):
+         if fx.const_expr(moe_ids == "ids" and MS.udir_ok(TR, TR * RTOPK)):
+             cdn = dict(cdn, udir=1, rne=RNE)
+         if fx.const_expr(part == 1):
++            kt(E, Ly, 8)
+             if fx.const_expr("udir" in cdn):
+                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (hx.wave_s() >= 8):   # (udir) the helpers: the UG's second round
+                     MS.ug_union_help(dict(cdn, w13=ltab(fp, Ly, "mw13")(), s13=ltab(fp, Ly, "ms13")(), x8=fptr(fp, "fx8"),
+@@ -693,6 +711,7 @@ def layer_part(E, Ly, part):
+             if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rr_ < TR):
+                 MS.dn_row(cdn, ss_)
+             return
++        kt(E, Ly, 9)
+         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rr_ < TR):
+             MS.push_row(cdn, ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
+         # (tpov2) while the peers' rows are in flight: the FFN mix's Sinkhorn count, then the attention post's TP-independent
+@@ -713,6 +732,7 @@ def layer_part(E, Ly, part):
+         if b >= FS.NOWN:
+             hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
+ 
++        kt(E, Ly, 10)
+         # ---- the attention mHC post of layer Ly + 1 in the 160 owners (-> apflag of Ly + 1); the last layer: xh
+         if b < FS.NOWN:
+             FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), xv=xs_,
+@@ -732,6 +752,7 @@ def layer_part(E, Ly, part):
+         if b < D.HID * 2 // 128:
+             pf_rows(ltab(fp, Ly, "anw")() + i64(b) * 128, 128, 1, 128, t)
+ 
++        kt(E, Ly, 11)
+         # ---- end: a device handoff only before the head and around the tap layers
+         # (tapd) a device handoff only after the last layer: the draft context taps run in the next layer (part 0)
+         if lastL:
+@@ -739,6 +760,7 @@ def layer_part(E, Ly, part):
+         return
+ 
+ 
++    kt(E, Ly, 0)
+     # ---- A: x from the TP2 owners (apflag), wqkv -> latents (A2 flags)
+     keepA = lfl(8 | 128)   # indexer / Engram-next layers: the KV_C handoff (iq / iw partials -> iquant: index-internal, contract 6.4)
+     # (fx-v3) the attention input x8 made once: CTAs 224..255 publish it (global + 32 LL flags), A reads it from global
+@@ -770,12 +792,14 @@ def layer_part(E, Ly, part):
+             # (engentry) the entry ran this row's kv: slot s of engkv (s: the row's place in ENG_ROWS), read in place by the
+             # row's gate (ffn_post_owner's engkv) -- no copy of slot 1 to slot 0 and no KV_C handoff for it
+ 
++    kt(E, Ly, 1)
+     # ---- kv, C (on A2 flags) -> kvflag / cflag
+     preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
+     if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
+         stage_kv(cwith(c, **v3a))
+     stage_C(cwith(c, **v3a, preC=preC))
+ 
++    kt(E, Ly, 2)
+     # ---- indexer layers: iq / iw / compressor GEMM, iquant / compressor rows, scorer + selection
+     if fx.const_expr(not DRS):   # (c1 code size) the draft rows' lflags are 0: no index chain / KV_C handoff in the draft launch
+         isidx = lfl(8)
+@@ -1087,6 +1111,7 @@ def layer_part(E, Ly, part):
+                                      oc=mh + i64(MC_OC_SLOT) * TK.MC_LAYER)
+                     # (no SELECT0 handoff: the picks are tagged data in irow, D polls its keys' words; selown)
+ 
++    kt(E, Ly, 3)
+     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn
+     # (design 8 A/B, 11-12: TileRT's separate A2 merge CTAs +2.1 us; the merge stays in the hardware cluster)
+     if fx.const_expr(not DRS):   # (anchor D) the code past here on a 256-byte boundary
+@@ -1136,6 +1161,7 @@ def layer_part(E, Ly, part):
+             CX.stage_tap1(dict(t=tqp, b=b - FS.RCTA0, aux8=fptr(fp, "aux8"), auxs=fptr(fp, "auxs")), TR, Lp - (NL - 4),
+                           fptr(fp, "aRout"))
+ 
++    kt(E, Ly, 4)
+     # ---- wo_a by head (dflag -> wflag), head fold (-> eflag), wo_b 160 x 32 (eflag), TP1 -> y1
+     v3e = dict(wpart=c["ypart"], wflag=wfl, wtag=wtg, NDF=DCT)
+     if fx.const_expr(not DRS):
+@@ -1172,6 +1198,7 @@ def layer_part(E, Ly, part):
+     if fx.const_expr(not DRS):   # (anchor F) the code past here on a 256-byte boundary
+         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
+ 
++    kt(E, Ly, 5)
+     # ---- FFN mHC post in the 160 owners (-> pflag); the router's gate rows issued first; mix partials
+     if b >= FS.RCTA0:   # (router_v2) the CTA's 4 experts' gate rows -> LDS while the owner post runs
+         FS.router_gate_pre(dict(t=tq6, b=b, sm=sm + FLO, gate=ltab(fp, Ly, "gatef")(), ne=RNE))
+@@ -1207,6 +1234,7 @@ def layer_part(E, Ly, part):
+                             fnh=ltab(fp, Ly, "fnh")(), fnl=ltab(fp, Ly, "fnl")(), Rq=fptr(fp, "Rout"), part2=plog(P2F),
+                             cnt2=lc + i64(LY.MIX_POST), bs=b), TR)   # (S1 m2de: bs -> the helpers' count deferred)
+ 
++    kt(E, Ly, 6)
+     # ---- (design 7) the FFN / MoE block per row (TileRT F0 / top-k wave 0 / H / I / G / G' / J)
+     if fx.const_expr(not DRS):   # (anchor M) the code past here on a 256-byte boundary
+         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index ccd7348..3b04fa1 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -451,7 +451,7 @@ class StepRunner:
+ 
+     def check_step(
+         self, layers: int, input_ids, positions, table_rows, window_tables, compressed_tables,
+-        state_blocks, engram_rows,
++        state_blocks, engram_rows, trace: bool = False,
+     ) -> dict[str, torch.Tensor]:
+         """Check mode: the target's first `layers` layers as their own launch
+         (a build of `layers` layers, no draft), collapsed and normed as the
+@@ -462,15 +462,16 @@ class StepRunner:
+         (the cuts' differences are the layers' times). The cache records of
+         those layers are written as a step writes them. Collective: every
+         rank calls it with the same `layers`."""
+-        launch = self._check_builds.get(layers)
++        launch = self._check_builds.get((layers, trace))
+         if launch is None:
+             from ..common.plan import source_digest
+ 
+             launch, _ = self.K["step"].build(
+                 ROWS_PER_REQ, self.rank, NL=layers, ndr=0, trd=D.DSPARK_W, part="target",
+-                sources=source_digest("gfx1250/kernels"), kv_rec=self.kv_rec,
++                sources=source_digest("gfx1250/kernels"), kv_rec=self.kv_rec, trace=trace,
+             )
+-            self._check_builds[layers] = launch
++            self._check_builds[(layers, trace)] = launch
++        M = self.K["step"]
+         self.tables.bind_step(window_tables, compressed_tables)
+         table = self.tables.truncated(layers)
+         rows = input_ids.numel()
+@@ -486,6 +487,7 @@ class StepRunner:
+         with compile_only():
+             launch(*args, stream=torch.cuda.current_stream())
+         torch.distributed.barrier(group=self.cpu_group)  # no rank launches while another compiles
++        self.scratch["ktrace"].zero_()
+         launch(*args, stream=torch.cuda.current_stream())
+         torch.cuda.synchronize()
+         if int(self._stop[0]):
+@@ -503,6 +505,9 @@ class StepRunner:
+             # the last layer's routed experts of each row
+             "experts": self.scratch["ids"].view(torch.int32).view(-1, D.TOPK)[:rows].clone(),
+             "ms": ms,  # the launch's GPU time
++            # a trace build's stage stamps [CTA][layer][stage] (step.kt), with each CTA's start stamp
++            "trace": self.scratch["ktrace"].view(torch.int32).view(D.CTAS, M.KT_LAYERS, M.KT).cpu().numpy(),
++            "starts": self._lite.cpu().numpy(),
+         }
+ 
+     def launch_draft(self) -> None:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index d19f2a5..be28ce0 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -27,6 +27,8 @@ Check mode also writes every buffer's address range, a file a rank
+ `VLLM_DSV41_MONO_CHECK_LAYERS=1,2,4` also compares, on the first two served
+ steps, the model cut after each of those layer counts (collapsed and normed
+ as its end): the first count that differs names the layer to look at.
++With `VLLM_DSV41_MONO_CHECK_TRACE=1` the cuts are trace builds: every CTA
++stamps the stages of each layer (`kernels/step.py` `kt`), saved a rank.
+ """
+ 
+ import os
+@@ -46,6 +48,7 @@ KV_RECORD = {"auto": "fp8", "fp8": "fp8", "fp8_ds_mla": "fp8", "nvfp4_ds_mla": "
+ CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
+ CHECK_LAYERS_ENV = "VLLM_DSV41_MONO_CHECK_LAYERS"
+ CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
++CHECK_TRACE_ENV = "VLLM_DSV41_MONO_CHECK_TRACE"  # 1: the cuts are trace builds, their stage stamps saved a rank
+ 
+ _draft: Any = None  # the DSpark model of this worker (a weak reference)
+ _seam: "StepSeam | None" = None
+@@ -150,6 +153,7 @@ class StepSeam:
+         self.masked = bool(vllm_config.model_config.masked_token_ids)
+         self.check = os.environ.get(CHECK_ENV, "0") == "1"
+         self.check_layers = [int(n) for n in os.environ.get(CHECK_LAYERS_ENV, "").split(",") if n]
++        self.check_trace = os.environ.get(CHECK_TRACE_ENV, "0") == "1"
+         self.req_ok = torch.zeros(sampler.sampling_states.max_num_reqs, dtype=torch.bool).numpy()
+         self.runner: Any = None
+         self.off: str | None = None  # why the kernel serves nothing more
+@@ -325,8 +329,17 @@ class StepSeam:
+                 torch.cuda.synchronize()  # a fault past here is the kernel's
+                 logger.info("gfx1250 step check %d: launching %d layers", self.steps, n)
+                 got = self.runner.check_step(
+-                    n, input_ids, positions, table_rows, windows, compressed, states, engram
++                    n, input_ids, positions, table_rows, windows, compressed, states, engram,
++                    trace=self.check_trace,
+                 )
++                if self.check_trace:
++                    import numpy as np
++
++                    prefix = os.environ.get(CHECK_MAP_ENV, "/tmp/gfx1250_step")
++                    np.savez(
++                        f"{prefix}.rank{self.runner.rank}.step{self.steps}.cut{n}.trace.npz",
++                        trace=got["trace"], starts=got["starts"],
++                    )
+                 for what in ("after_attention", "after_ffn", "hidden"):
+                     self._compare(ref[what], got[what], f"{n} layers, {what}")
+                 shared = [
+-- 
+2.43.0
+
