@@ -1,7 +1,7 @@
 From 879823c403d89b47cdc1ac5ab15c5316290c2855 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 23:45:00 +0000
-Subject: [PATCH 09/14] [ROCm][DeepSeek-V4.1] gfx1250 step: weights from vLLM's
+Subject: [PATCH 09/15] [ROCm][DeepSeek-V4.1] gfx1250 step: weights from vLLM's
  modules, buffer catalog
 
 weights.py gives the step kernel its weights by table name from vLLM's
