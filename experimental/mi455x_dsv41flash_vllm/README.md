@@ -58,9 +58,9 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 
 ### Pull requests
 
-Patches 0001–0005 are open as a stack of pull requests in [karverma-amd/vllm](https://github.com/karverma-amd/vllm),
-rebased on the fork's `main`. Each one targets the previous one's branch, so merge them in order. 0006 (FP4 KV) is not
-part of the stack.
+Patches 0001–0005 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) (rebased on
+it, merged in order on 2026-12-17). 0007 is open as [#6](https://github.com/karverma-amd/vllm/pull/6) against that
+`main`; it does not depend on 0006 (FP4 KV), which is not in the fork.
 
 | PR | Patch | What it optimizes |
 |---|---|---|
@@ -69,6 +69,7 @@ part of the stack.
 | [#3](https://github.com/karverma-amd/vllm/pull/3) | 0003 The host side | Weight layouts and pointer tables are built once at load, so each step's host work is just writing the step inputs and issuing three launches. The previous step's completion is checked lazily on the next step, so the host doesn't sync on the hot path. A STOP word and wait timeouts turn a stuck kernel into a `StepTimeout` instead of a silent hang, and the failure report names the expired wait site and the CTAs involved. |
 | [#4](https://github.com/karverma-amd/vllm/pull/4) | 0004 `--monokernel` seam with vLLM's model runner | A C1 decode batch (one request, five drafts) skips vLLM's CUDA graph replay and attention-metadata builders. The kernel's sampled and verified tokens go straight to the samplers and its drafts to the DSpark proposer, so no logits tensor is materialized. Any other batch, or any step the kernel declines, takes vLLM's regular path over the same caches, so there is no warm-up or cache conversion when switching between the two. |
 | [#5](https://github.com/karverma-amd/vllm/pull/5) | 0005 Host-only tests | No optimization of its own. 184 GPU-free tests cover the gates the speed relies on: the config checks, the compile-only kernel builds, the cache record codecs, weight layouts, pointer tables, step inputs, runner decisions and the seam. |
+| [#6](https://github.com/karverma-amd/vllm/pull/6) (open) | 0007 ATOM #4542's host overlap and cluster rotation | The draft launch waits until DSpark asks for the drafts, so vLLM's sampled-token copy no longer queues behind the draft kernel. The previous step's STOP check moves after the host preparation. Cluster rotation shifts the kernel's role index by whole 16-CTA clusters; `vote` picks each request's rotation from its first steps' start stamps, away from the slow cluster splits. ITL p50 0.748 to 0.739 ms, target launch 2.302 to 2.268 ms (see the A/B below). |
 
 Together: a 2.5–2.7 ms step that yields about 3.5 tokens, which gives p90 interactivity of 1,270 tok/s on AgentX at C1
 (see Measured below).
