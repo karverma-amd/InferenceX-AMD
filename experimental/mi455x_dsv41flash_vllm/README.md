@@ -340,6 +340,20 @@ What these runs settle:
   (fixed). `docker rm -f` of the leader then left page faults and two dead workers holding VRAM (B09-2 was rebooted);
   `tp8_two_node.sh stop` sends SIGTERM, leader first, and reports VRAM and the kernel log: clean on every stop since.
 
+The one-hour AgentX run (`FAST=0 ./tp8_run.sh`, 2026-12-18 21:52 UTC: the default build, FP8 KV, both host switches and
+`VLLM_DSV41_MONO_HOLD_OUTPUT=1`, described below; 524 requests, 0 errors, InferenceX's scoring), against the one-hour TP4
+run of 2026-12-17 (`patches/0001–0007`, no switches):
+
+| Run | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | ITL p90 (ms) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
+|---|---|---|---|---|---|---|---|
+| TP4, one host, one hour (12-17) | 1,326 | 1,270 | 0.750 | 0.790 | 145 | | |
+| TP8, two hosts, one hour (12-18) | 1,476 | 1,381 | 0.678 | 0.724 | 147 | 2.425 | 2.211 |
+
+11% on the median and 9% on P90, from TP8, the host fixes and the hold-output switch together. Within the hour the step
+follows the context: the trace's requests grow from a median of 120K input tokens in the first ten minutes to 600K in
+minutes 40–50, and the target launch from 2.11 to 2.32 ms (the step period from 2.33 to 2.54 ms, the interactivity
+median from 1,485 to 1,381 tok/s). The 20-minute runs above see only the first, shorter part of the trace.
+
 P90 interactivity is set by short answers. The client's decode time of a request fits a per-token rate plus a fixed
 cost: 0.676 ms a token plus 4.0 ms a request in the 20-minute TP8 run, and the slowest tenth of the requests are answers
 of 10–150 tokens. `stream_probe.py` and the measurement build's first-steps lines (slice `trace`) place most of that
@@ -398,6 +412,7 @@ on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
 |---|---|---|
 | Performance: AgentX, C1, 60 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip) (5.9 MB) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts (per-request export, timeslices, server metrics), client and benchmark logs, `server.log.gz`, `patches.log`, final Prometheus metrics, the run script and its log |
 | Performance: AgentX, C1, 20 min, both host switches on (2026-12-18) | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `server.log.gz`, `patches.log`, `queue.log`, the queue script |
+| Performance: TP8 over two hosts, AgentX, C1, 60 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp8_conc1_mono1.json`), aiperf artifacts, client and benchmark logs, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
 | Performance: TP8 over two hosts, AgentX, C1, 20 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
 | Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
 
