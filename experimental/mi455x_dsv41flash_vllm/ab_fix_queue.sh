@@ -4,7 +4,8 @@
 #   p7     patches 0001-0007
 #   fix    patches/ as they are (0001-0014; the switches of 0012 off)
 #   both   fix + VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1
-#   next   patches/ + patches_untested/ (not yet run on a GPU)
+#   trims  patches/ + patches_untested/ (0015: not yet run on a GPU), the switches off
+#   next   both + patches_untested/
 # Before each arm: waits for GPUs 0-3 at 0% use / 0% VRAM and sets the host settings (amdgpu no_system_mem_limit=Y,
 # numa_balancing=0, performance governor). Ends with a table of the arms.
 #
@@ -41,7 +42,8 @@ for arm in $ARMS; do
     p7)   patches=$P7 ;;
     fix)  patches=$HERE/patches ;;
     both) patches=$HERE/patches; sw="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1" ;;
-    next) patches=$NEXT ;;
+    trims) patches=$NEXT ;;
+    next) patches=$NEXT; sw="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1" ;;
     *) echo "unknown arm $arm"; continue ;;
   esac
   out="$AB/${n}_$arm"

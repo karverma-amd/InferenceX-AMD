@@ -1,7 +1,7 @@
 From 9dc94488a90f8ea9918d040cf20d0303528e7057 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:09:35 +0000
-Subject: [PATCH 08/12] WIP gfx1250 step: vendor ROCm/ATOM #4542 (c7217c23f) C1
+Subject: [PATCH 08/15] WIP gfx1250 step: vendor ROCm/ATOM #4542 (c7217c23f) C1
  kernels; vLLM dims and prep kept
 
 Compiles for gfx1250 over ATOM's BF16 pool; vLLM's caches (kv_rec) not yet ported.

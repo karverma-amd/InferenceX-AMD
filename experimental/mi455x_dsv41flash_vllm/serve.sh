@@ -72,6 +72,16 @@ EXTRA=""
 # going from 885 to 1,359 tok/s between depth 2 and 6 on its own specialized decode; untested here.
 ASYNC_DEPTH=${ASYNC_DEPTH:-}
 [ -n "$ASYNC_DEPTH" ] && EXTRA+=" --async-scheduling-depth $ASYNC_DEPTH"
+# NNODES / NODE_RANK / MASTER_ADDR: vLLM's TP over several hosts (--distributed-executor-backend mp --nnodes ...), one
+# serve.sh a host with the same TP and its own NODE_RANK; rank 0 serves the API. The step kernel then needs the hosts in
+# one UALink pod (fabric peer memory: patches_tp8_base). Not yet run.
+NNODES=${NNODES:-1}
+NODE_RANK=${NODE_RANK:-0}
+MASTER_ADDR=${MASTER_ADDR:-}
+if [ "$NNODES" -gt 1 ]; then
+  [ -n "$MASTER_ADDR" ] || { echo "NNODES=$NNODES needs MASTER_ADDR (node rank 0's address)" >&2; exit 2; }
+  EXTRA+=" --distributed-executor-backend mp --nnodes $NNODES --node-rank $NODE_RANK --master-addr $MASTER_ADDR"
+fi
 [ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
 [ -n "$KV_DTYPE" ] && EXTRA+=" --kv-cache-dtype $KV_DTYPE"
 [ "$MONO" = 1 ] && EXTRA+=" --monokernel"

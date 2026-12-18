@@ -1,0 +1,597 @@
+From fa471c28e28e89663a3fd9e63c936b9935e6434f Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:40:06 +0000
+Subject: [PATCH 13/15] gfx1250 step (TP8): peer buffers over HIP fabric
+ handles when the TP group spans hosts
+
+TP8 on MI455X is two 4-GPU trays. The step kernel's ranks share their
+receive buffers; on one host through HIP IPC handles, which do not cross
+hosts. ROCm/ATOM #4542 shares them across trays of one UALink pod with HIP's
+VMM fabric handles (hipMemCreate / hipMemExportToShareableHandle /
+hipMemImportFromShareableHandle / hipMemMap); B09-1 and B09-2 are one pod of
+8 accelerators (ualink/vpod_active_accels 0-7, UALoE), and the image's HIP
+(ROCm 10.3.0) has the calls.
+
+- common/hip_fabric.py: ATOM's runtime (ctypes only) and its CPU test with a
+  fake library; the HIP library is the one the process has loaded;
+- common/peer_memory.py: PeerBuffer picks the fabric transport for a group
+  larger than the host's GPU count (ATOM's rule), with the same collective
+  failure protocol as the IPC path; the IPC path is unchanged.
+
+CPU only: 225 tests. Never run across hosts.
+---
+ .../deepseek_v41/amd/test_hip_fabric.py       | 174 ++++++++++++
+ .../amd/mono/common/hip_fabric.py             | 262 ++++++++++++++++++
+ .../amd/mono/common/peer_memory.py            |  73 ++++-
+ 3 files changed, 505 insertions(+), 4 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/test_hip_fabric.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/common/hip_fabric.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_hip_fabric.py b/tests/models/deepseek_v41/amd/test_hip_fabric.py
+new file mode 100644
+index 0000000..717adf9
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_hip_fabric.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# tests/mono/test_hip_fabric.py
++"""CPU checks of `common.hip_fabric` with a fake HIP library (no GPU, no torch)."""
++
++import ctypes
++
++import pytest
++
++from vllm.models.deepseek_v41.amd.mono.common import hip_fabric as hf
++
++
++class FakeHip:
++    """Records calls, hands out increasing handles / addresses, can fail one named call."""
++
++    def __init__(self, gran=2 << 20, fail=None):
++        self.calls, self.gran, self.fail, self._h, self._va = [], gran, fail, 0x1000, 0x7000_0000_0000
++        self.exported = {}
++
++    def _rec(self, name, *a):
++        self.calls.append((name, a))
++        return 1 if self.fail == name else 0
++
++    def hipMemGetAllocationGranularity(self, gran, prop, opt):
++        gran._obj.value = self.gran
++        p = prop._obj
++        assert p.requestedHandleType == hf.HANDLE_TYPE_FABRIC and p.location.type == hf.LOCATION_DEVICE
++        return self._rec("gran", opt)
++
++    def hipMemCreate(self, handle, size, prop, flags):
++        self._h += 0x10
++        handle._obj.value = self._h
++        assert size % self.gran == 0 and prop._obj.requestedHandleType == hf.HANDLE_TYPE_FABRIC
++        return self._rec("create", size)
++
++    def hipMemExportToShareableHandle(self, out, mh, htype, flags):
++        assert htype == hf.HANDLE_TYPE_FABRIC
++        ctypes.memmove(ctypes.addressof(out._obj), bytes(range(64)), 64)
++        return self._rec("export", mh.value)
++
++    def hipMemImportFromShareableHandle(self, handle, osh, htype):
++        assert htype == hf.HANDLE_TYPE_FABRIC and bytes(bytearray(osh._obj.data)) == bytes(range(64))
++        self._h += 0x10
++        handle._obj.value = self._h
++        return self._rec("import")
++
++    def hipMemAddressReserve(self, va, size, align, addr, flags):
++        self._va += 0x100_0000
++        va._obj.value = self._va
++        assert align == self.gran
++        return self._rec("reserve", size)
++
++    def hipMemMap(self, va, size, off, mh, flags):
++        return self._rec("map", size, mh.value)
++
++    def hipMemSetAccess(self, va, size, desc, count):
++        assert desc._obj.flags == hf.ACCESS_READ_WRITE and count == 1
++        return self._rec("access", size)
++
++    def hipMemUnmap(self, va, size):
++        return self._rec("unmap", size)
++
++    def hipMemAddressFree(self, va, size):
++        return self._rec("free", size)
++
++    def hipMemRelease(self, mh):
++        return self._rec("release", getattr(mh, "value", mh))
++
++    def hipMemset(self, va, v, size):
++        return self._rec("memset", size)
++
++
++def _rt(**kw):
++    lib = FakeHip(**kw)
++    rt = hf.FabricRuntime(library=lib, device=0)
++    rt._configured = lib   # the fake takes plain arguments: skip ctypes argtypes
++    return rt, lib
++
++
++def test_choose_transport_keeps_single_host_ipc():
++    assert hf.choose_transport(4, 4) == "ipc"       # TP4 on a 4-GPU host: unchanged
++    assert hf.choose_transport(2, 8) == "ipc"
++    assert hf.choose_transport(8, 4) == "fabric"    # TP8 over two 4-GPU trays
++    assert hf.choose_transport(8, 8) == "ipc"
++    assert hf.choose_transport(2, 4, "fabric") == "fabric" and hf.choose_transport(8, 4, "ipc") == "ipc"
++    with pytest.raises(ValueError):
++        hf.choose_transport(4, 4, "rdma")
++
++
++def test_allocate_rounds_to_granule_and_orders_calls():
++    rt, lib = _rt()
++    m = rt.allocate(3 << 20)
++    assert m.size == 4 << 20 and m.va and m.mem_handle
++    assert [c[0] for c in lib.calls] == ["gran", "create", "reserve", "map", "access", "memset"]
++
++
++def test_export_import_close_roundtrip():
++    rt, lib = _rt()
++    m = rt.allocate(1)
++    assert m.size == 2 << 20
++    h = rt.export_handle(m)
++    assert h == bytes(range(64))
++    pm = rt.open_handle(h, m.size)
++    assert pm.va != m.va and pm.size == m.size
++    rt.close_mapping(pm)
++    assert [c[0] for c in lib.calls][-3:] == ["unmap", "free", "release"]
++
++
++@pytest.mark.parametrize("fail", ["create", "map", "access", "reserve"])
++def test_allocate_errors_raise_and_unwind(fail):
++    rt, lib = _rt(fail=fail)
++    with pytest.raises(RuntimeError, match="failed"):
++        rt.allocate(1 << 20)
++    if fail in ("map", "access"):
++        names = [c[0] for c in lib.calls]
++        assert "unmap" in names and "free" in names     # the reserved range is not leaked
++
++
++def test_open_handle_rejects_wrong_size_handle():
++    rt, _ = _rt()
++    with pytest.raises(ValueError):
++        rt.open_handle(b"x" * 8, 1 << 20)
++    with pytest.raises(ValueError):
++        rt.allocate(0)
++
++
++def _fake_hip_ipc(monkeypatch, lib):
++    """The module's HIP library lookup returns `lib`, or raises it."""
++
++    def library():
++        if isinstance(lib, Exception):
++            raise lib
++        return lib
++
++    monkeypatch.setattr(hf, "hip_library", library)
++
++
++class _Lib:
++    pass
++
++
++_FABRIC_SYMS = (
++    "hipMemCreate",
++    "hipMemExportToShareableHandle",
++    "hipMemImportFromShareableHandle",
++    "hipMemAddressReserve",
++    "hipMemMap",
++    "hipMemSetAccess",
++)
++
++
++def test_fabric_supported_all_symbols(monkeypatch):
++    lib = _Lib()
++    for n in _FABRIC_SYMS:
++        setattr(lib, n, lambda *a: 0)
++    _fake_hip_ipc(monkeypatch, lib)
++    assert hf.fabric_supported() is True
++
++
++@pytest.mark.parametrize("missing", _FABRIC_SYMS)
++def test_fabric_supported_missing_symbol(monkeypatch, missing):
++    lib = _Lib()
++    for n in _FABRIC_SYMS:
++        if n != missing:
++            setattr(lib, n, lambda *a: 0)
++    _fake_hip_ipc(monkeypatch, lib)
++    assert hf.fabric_supported() is False
++
++
++def test_fabric_supported_no_library_is_not_an_error(monkeypatch):
++    _fake_hip_ipc(monkeypatch, OSError("libamdhip64.so not found"))
++    assert hf.fabric_supported() is False
+diff --git a/vllm/models/deepseek_v41/amd/mono/common/hip_fabric.py b/vllm/models/deepseek_v41/amd/mono/common/hip_fabric.py
+new file mode 100644
+index 0000000..75c26eb
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/common/hip_fabric.py
+@@ -0,0 +1,262 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/runtime/hip_fabric.py (and the library lookup of hip_ipc.py)
++"""HIP virtual-memory-management (VMM) memory shared through *fabric handles*: peer memory across hosts.
++
++``hip_ipc`` shares an allocation between processes of ONE host (``hipIpcGetMemHandle``). When the TP group spans two
++trays (TP8: 4 GPUs a tray) a rank must map memory that lives on another host's GPU; ROCm 10.x exposes that through the
++VMM API with ``hipMemHandleTypeFabric`` (a 64-byte ``hipMemFabricHandle_t`` that any process of the same UALoE vpod can
++import). The sequence, each step measured on e17-06 <-> e17-08 (``fabric_pp.py``, 8 ranks, 16-byte tagged words):
++
++    create    hipMemCreate(requestedHandleType = fabric)       -> a physical allocation handle
++    export    hipMemExportToShareableHandle(.., fabric)         -> 64 bytes, sent to every rank
++    import    hipMemImportFromShareableHandle(.., fabric)       -> a physical handle of the peer's memory
++    map       hipMemAddressReserve + hipMemMap + hipMemSetAccess (read/write for this rank's GPU)
++
++Allocations are sized in whole granules (``hipMemGetAllocationGranularity``). Local fabric memory is, like the
++uncached memory of ATOM's ``uncached`` (ATOM's), never released while the process runs; only the remote mappings
++are closed.
++
++This module needs no torch: it is ctypes only, so its logic is unit-testable on a CPU host with a fake library.
++"""
++
++from __future__ import annotations
++
++import ctypes
++from dataclasses import dataclass
++
++FABRIC_HANDLE_BYTES = 64          # hipMemFabricHandle_t::data (HIP_IPC_HANDLE_SIZE)
++HANDLE_TYPE_FABRIC = 0x8          # hipMemHandleTypeFabric
++ALLOC_TYPE_PINNED = 0x1           # hipMemAllocationTypePinned (what the e17 microbenchmark measured)
++ALLOC_TYPE_UNCACHED = 0x40000000  # hipMemAllocationTypeUncached (not yet measured over fabric)
++LOCATION_DEVICE = 1               # hipMemLocationTypeDevice
++ACCESS_READ_WRITE = 3             # hipMemAccessFlagsProtReadWrite
++GRANULARITY_RECOMMENDED = 1       # hipMemAllocationGranularityRecommended
++
++
++class _Location(ctypes.Structure):
++    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
++
++
++class _AllocFlags(ctypes.Structure):
++    _fields_ = [
++        ("compressionType", ctypes.c_ubyte),
++        ("gpuDirectRDMACapable", ctypes.c_ubyte),
++        ("usage", ctypes.c_ushort),
++    ]
++
++
++class _AllocProp(ctypes.Structure):
++    _fields_ = [
++        ("type", ctypes.c_int),
++        ("requestedHandleType", ctypes.c_int),
++        ("location", _Location),
++        ("win32HandleMetaData", ctypes.c_void_p),
++        ("allocFlags", _AllocFlags),
++    ]
++
++
++class _AccessDesc(ctypes.Structure):
++    _fields_ = [("location", _Location), ("flags", ctypes.c_int)]
++
++
++class _FabricHandle(ctypes.Structure):
++    _fields_ = [("data", ctypes.c_ubyte * FABRIC_HANDLE_BYTES)]
++
++
++def hip_library():
++    """The HIP runtime as a ctypes library: the one the process has loaded, else ROCM_PATH's, else the loader's."""
++    import os
++
++    sonames = ("libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5")
++    candidates = []
++    try:  # the HIP runtime this process already runs on (torch's): a second copy would be another runtime
++        with open("/proc/self/maps") as maps:
++            candidates.extend(sorted({line.split()[-1] for line in maps if "libamdhip64" in line}))
++    except OSError:
++        pass
++    rocm_path = os.environ.get("ROCM_PATH")
++    if rocm_path:
++        candidates.extend(os.path.join(rocm_path, d, name) for d in ("lib", "lib64") for name in sonames)
++    candidates.extend(sonames)
++    for name in candidates:
++        try:
++            return ctypes.CDLL(name)
++        except OSError:
++            continue
++    raise RuntimeError("Failed to load HIP runtime library")
++
++
++def choose_transport(npes: int, local_devices: int, explicit: str | None = None) -> str:
++    """The transport a peer group of ``npes`` ranks uses: ``"ipc"`` (one host, ``hip_ipc``) or ``"fabric"``.
++
++    No environment switch and no extra collective: a group with more ranks than this host has GPUs cannot be on one
++    host (one GPU a rank), so it needs fabric; every smaller group keeps the HIP IPC path unchanged (TP4 on a 4-GPU
++    host). ``explicit`` ("ipc" / "fabric") is for a caller that knows better (a two-rank group on two hosts)."""
++    if explicit is not None:
++        if explicit not in ("ipc", "fabric"):
++            raise ValueError(f"peer transport must be 'ipc' or 'fabric', got {explicit!r}")
++        return explicit
++    return "fabric" if npes > max(int(local_devices), 1) else "ipc"
++
++
++def fabric_supported() -> bool:
++    """Whether this process's HIP runtime has the VMM fabric-handle API (``hipMemCreate`` and the export / import
++    calls): the deployment check that lets a TP group span hosts. Host-only (no device is touched); a missing library
++    or symbol is "not supported", never an error."""
++    try:
++        lib = hip_library()
++        return all(
++            hasattr(lib, name)
++            for name in (
++                "hipMemCreate",
++                "hipMemExportToShareableHandle",
++                "hipMemImportFromShareableHandle",
++                "hipMemAddressReserve",
++                "hipMemMap",
++                "hipMemSetAccess",
++            )
++        )
++    except Exception:  # noqa: BLE001 - a CPU host without HIP
++        return False
++
++
++@dataclass
++class FabricMapping:
++    """One mapped fabric allocation: its virtual address range and the physical handle behind it."""
++
++    va: int
++    size: int
++    mem_handle: int
++
++
++class FabricRuntime:
++    """The HIP VMM calls the peer buffers use, over a ctypes HIP library (``library`` is injectable for a CPU test)."""
++
++    def __init__(self, library=None, device: int | None = None) -> None:
++        self._library = library
++        self._device = device
++        self._configured = None
++
++    # -- library ------------------------------------------------------------------------------------------------
++    def library(self):
++        if self._library is None:
++            self._library = hip_library()
++        if self._configured is not self._library:
++            self._configure(self._library)
++            self._configured = self._library
++        return self._library
++
++    @staticmethod
++    def _configure(lib) -> None:
++        vp, st, ull, ci = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulonglong, ctypes.c_int
++        sig = {
++            "hipMemGetAllocationGranularity": [ctypes.POINTER(st), ctypes.POINTER(_AllocProp), ci],
++            "hipMemCreate": [ctypes.POINTER(vp), st, ctypes.POINTER(_AllocProp), ull],
++            "hipMemExportToShareableHandle": [vp, vp, ci, ull],
++            "hipMemImportFromShareableHandle": [ctypes.POINTER(vp), vp, ci],
++            "hipMemAddressReserve": [ctypes.POINTER(vp), st, st, vp, ull],
++            "hipMemMap": [vp, st, st, vp, ull],
++            "hipMemSetAccess": [vp, st, ctypes.POINTER(_AccessDesc), st],
++            "hipMemUnmap": [vp, st],
++            "hipMemAddressFree": [vp, st],
++            "hipMemRelease": [vp],
++            "hipMemset": [vp, ci, st],
++        }
++        for name, argtypes in sig.items():
++            fn = getattr(lib, name)
++            fn.restype = ctypes.c_int
++            fn.argtypes = argtypes
++
++    def device(self) -> int:
++        if self._device is None:
++            import torch
++
++            self._device = int(torch.cuda.current_device())
++        return self._device
++
++    def check(self, error: int, operation: str) -> None:
++        if int(error) != 0:
++            raise RuntimeError(f"{operation} failed: hipError({int(error)})")
++
++    # -- operations -----------------------------------------------------------------------------------------------
++    def _prop(self, alloc_type: int) -> _AllocProp:
++        return _AllocProp(alloc_type, HANDLE_TYPE_FABRIC, _Location(LOCATION_DEVICE, self.device()), None, _AllocFlags(0, 0, 0))
++
++    def granularity(self, alloc_type: int = ALLOC_TYPE_PINNED) -> int:
++        gran = ctypes.c_size_t(0)
++        prop = self._prop(alloc_type)
++        self.check(
++            self.library().hipMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), GRANULARITY_RECOMMENDED),
++            "hipMemGetAllocationGranularity",
++        )
++        if gran.value <= 0:
++            raise RuntimeError("hipMemGetAllocationGranularity returned 0")
++        return int(gran.value)
++
++    def _map(self, mem_handle: int, size: int, gran: int) -> int:
++        lib = self.library()
++        va = ctypes.c_void_p(0)
++        self.check(lib.hipMemAddressReserve(ctypes.byref(va), size, gran, None, 0), "hipMemAddressReserve")
++        try:
++            self.check(lib.hipMemMap(va, size, 0, ctypes.c_void_p(mem_handle), 0), "hipMemMap")
++            access = _AccessDesc(_Location(LOCATION_DEVICE, self.device()), ACCESS_READ_WRITE)
++            self.check(lib.hipMemSetAccess(va, size, ctypes.byref(access), 1), "hipMemSetAccess")
++        except Exception:
++            lib.hipMemUnmap(va, size)
++            lib.hipMemAddressFree(va, size)
++            raise
++        return int(va.value)
++
++    def allocate(self, nbytes: int, alloc_type: int = ALLOC_TYPE_PINNED) -> FabricMapping:
++        """``nbytes`` (rounded up to whole granules, at least one) of zeroed, exportable fabric memory, mapped here."""
++        if nbytes <= 0:
++            raise ValueError(f"allocation size must be positive, got {nbytes}")
++        lib = self.library()
++        gran = self.granularity(alloc_type)
++        size = -(-int(nbytes) // gran) * gran
++        prop = self._prop(alloc_type)
++        mh = ctypes.c_void_p(0)
++        self.check(lib.hipMemCreate(ctypes.byref(mh), size, ctypes.byref(prop), 0), "hipMemCreate(fabric)")
++        va = self._map(int(mh.value or 0), size, gran)
++        self.check(lib.hipMemset(ctypes.c_void_p(va), 0, size), "hipMemset")
++        return FabricMapping(va=va, size=size, mem_handle=int(mh.value or 0))
++
++    def export_handle(self, mapping: FabricMapping) -> bytes:
++        """The 64-byte fabric handle of a local allocation (what every other rank imports)."""
++        fh = _FabricHandle()
++        self.check(
++            self.library().hipMemExportToShareableHandle(
++                ctypes.byref(fh), ctypes.c_void_p(mapping.mem_handle), HANDLE_TYPE_FABRIC, 0
++            ),
++            "hipMemExportToShareableHandle(fabric)",
++        )
++        return bytes(bytearray(fh.data))
++
++    def open_handle(self, handle: bytes, size: int, alloc_type: int = ALLOC_TYPE_PINNED) -> FabricMapping:
++        """Map a peer's allocation (its 64-byte handle and its size, both exchanged by the caller)."""
++        if len(handle) != FABRIC_HANDLE_BYTES:
++            raise ValueError(f"expected a {FABRIC_HANDLE_BYTES}-byte fabric handle, got {len(handle)} bytes")
++        fh = _FabricHandle()
++        ctypes.memmove(ctypes.byref(fh), bytes(handle), FABRIC_HANDLE_BYTES)
++        lib = self.library()
++        mh = ctypes.c_void_p(0)
++        self.check(
++            lib.hipMemImportFromShareableHandle(ctypes.byref(mh), ctypes.byref(fh), HANDLE_TYPE_FABRIC),
++            "hipMemImportFromShareableHandle(fabric)",
++        )
++        try:
++            va = self._map(int(mh.value or 0), int(size), self.granularity(alloc_type))
++        except Exception:
++            lib.hipMemRelease(mh)
++            raise
++        return FabricMapping(va=va, size=int(size), mem_handle=int(mh.value or 0))
++
++    def close_mapping(self, mapping: FabricMapping) -> None:
++        """Unmap a REMOTE mapping and release its imported handle (a local allocation is never closed)."""
++        lib = self.library()
++        self.check(lib.hipMemUnmap(ctypes.c_void_p(mapping.va), mapping.size), "hipMemUnmap")
++        self.check(lib.hipMemAddressFree(ctypes.c_void_p(mapping.va), mapping.size), "hipMemAddressFree")
++        self.check(lib.hipMemRelease(ctypes.c_void_p(mapping.mem_handle)), "hipMemRelease")
+diff --git a/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py b/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
+index 1b87570..65755b9 100644
+--- a/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
++++ b/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
+@@ -6,12 +6,19 @@
+ # atom/mono/runtime/peer_memory.py
+ """Symmetric peer memory for the in-kernel TP all-reduces, and the agreement every
+ rank must reach before anything collective (a rank that turned the mono layer
+-off alone would leave the others spinning on the GPU)."""
++off alone would leave the others spinning on the GPU).
++
++A TP group on one host shares its buffers through HIP IPC handles (AITER's
++`UncachedIpcHeap`). A group with more ranks than the host has GPUs spans hosts
++(TP8 over two 4-GPU trays): its buffers are HIP fabric allocations, mapped by
++every rank of the same UALink pod (`hip_fabric`, from ROCm/ATOM #4542)."""
+ 
+ import torch
+ import torch.distributed as dist
+ from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
+ 
++from .hip_fabric import FabricRuntime, choose_transport
++
+ 
+ # ---------------------------------------------------------------- TP agreement
+ class MonoUnsupported(Exception):
+@@ -64,7 +71,20 @@ class PeerBuffer:
+         npes: int,
+         device: torch.device,
+         fine_grained: bool = False,
++        transport: str | None = None,
++        fabric: FabricRuntime | None = None,
+     ):
++        """transport: "ipc" or "fabric"; None picks fabric for a group larger
++        than this host's GPU count (`hip_fabric.choose_transport`). fabric: the
++        HIP fabric runtime (injected by the CPU tests)."""
++        self.rank = rank
++        self._opened: list[int] = []
++        self._maps: list = []
++        self._fabric: FabricRuntime | None = None
++        self.transport = choose_transport(npes, torch.cuda.device_count(), transport) if npes > 1 else "ipc"
++        if self.transport == "fabric":
++            self._init_fabric(nbytes, group, rank, npes, device, fabric or FabricRuntime())
++            return
+         self.local = (
+             UncachedIpcHeap.alloc(nbytes, UncachedIpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED)
+             if fine_grained
+@@ -72,8 +92,6 @@ class PeerBuffer:
+         )
+         # a view, not an owner: close() frees the memory under it
+         self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+-        self.rank = rank
+-        self._opened: list[int] = []
+         addresses = [self.local]
+         if npes > 1:
+             handles = UncachedIpcHeap.gather_object_list_via_broadcast(
+@@ -99,13 +117,60 @@ class PeerBuffer:
+                 ) from failure
+         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+ 
++    def _init_fabric(self, nbytes: int, group, rank: int, npes: int, device, fabric: FabricRuntime) -> None:
++        """The group spans hosts: every rank allocates and exports one fabric
++        allocation of `nbytes`, the (handle, size) pairs are gathered over
++        `group` (a CPU group reaches every host), and every rank maps every
++        peer's. A failed allocation, export or mapping on any rank raises
++        `MonoUnsupported` on all of them (ATOM's `PeerView._exchange_fabric`).
++
++        The local allocation is HIP's pinned fabric type, as ATOM measured it
++        over UALoE; it is never released while the process runs (only the
++        remote mappings are closed)."""
++        self._fabric = fabric
++        self.local, mine, failure = 0, None, None
++        try:
++            self._local_map = fabric.allocate(nbytes)
++            self.local = self._local_map.va
++            mine = (fabric.export_handle(self._local_map), self._local_map.size)
++        except Exception as err:  # noqa: BLE001 - every rank must still reach the agreements
++            failure = err
++        if not tp_agree(failure is None, group):
++            raise MonoUnsupported(
++                f"fabric peer memory allocation or export failed on {'this' if failure else 'another'} TP rank"
++            ) from failure
++        pairs: list = [None] * npes
++        dist.all_gather_object(pairs, mine, group=group)
++        addresses, failure = [], None
++        try:
++            for peer, (handle, size) in enumerate(pairs):
++                if peer == rank:
++                    addresses.append(self.local)
++                else:
++                    mapping = fabric.open_handle(handle, size)
++                    self._maps.append(mapping)
++                    addresses.append(mapping.va)
++        except Exception as err:  # noqa: BLE001 - every rank must still reach the agreement
++            failure = err
++        if not tp_agree(failure is None, group):
++            self.close()
++            raise MonoUnsupported(
++                f"fabric peer memory mapping failed on {'this' if failure else 'another'} TP rank"
++            ) from failure
++        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
++        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
++
+     def close(self) -> None:
+         """Close the peer mappings and free the local buffer; idempotent. Only once no
+         kernel of any rank can still touch it (the runner is being dropped)."""
+         opened, self._opened = self._opened, []
+         for base in opened:
+             UncachedIpcHeap.close_mem_handle(base)
++        maps, self._maps = self._maps, []
++        for mapping in maps:  # (a fabric group) the peers' mappings; the local allocation stays
++            self._fabric.close_mapping(mapping)
+         if self.local:
+             self.bytes = None
+-            UncachedIpcHeap.free_device_mem(self.local)
++            if self.transport == "ipc":
++                UncachedIpcHeap.free_device_mem(self.local)
+             self.local = 0
+-- 
+2.43.0
+

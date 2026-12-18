@@ -1,0 +1,134 @@
+From 03e5e6bf2e0ea0cd62057bf697ed96fa0f5cc4e6 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:21:51 +0000
+Subject: [PATCH 14/15] gfx1250 step: less host work between a target launch's
+ end and the next launch
+
+Measured on B09-2 (VLLM_DSV41_MONO_GAP=1): the host issues the next launch
+0.14 ms after a target launch ends, 0.05 ms of it the sampling words and
+0.056 ms the tables and checks.
+
+- the sampling words are computed while the previous target launch still
+  runs (SamplingRows.stage) and written to the pinned buffer after it
+  (publish);
+- a cache group's block table serves many layers: its address and stride
+  are read once a step, not once a layer (43 reads).
+
+CPU only: not yet run on a GPU.
+---
+ .../amd/test_gfx1250_step_inputs.py            | 18 ++++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/inputs.py    | 16 ++++++++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py    |  4 +++-
+ .../deepseek_v41/amd/mono/gfx1250/tables.py    | 14 ++++++++++++--
+ 4 files changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+index e071ed0..7b179b9 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_inputs.py
+@@ -176,3 +176,21 @@ def test_the_drafts_take_their_own_temperature():
+     assert (sp[:ROWS, 4] == 1.0).all() and ints[:ROWS, 3].all()
+     with pytest.raises(I.MonoUnsupported, match="greedy drafts"):
+         rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.0])
++
++
++def test_the_sampling_words_are_staged_before_they_are_published():
++    """`stage` computes a step's words and leaves the pinned buffer the
++    previous launch may still read; `publish` writes them."""
++    rows = I.SamplingRows()
++    rows.fill(["a"], [0.5], [0.9])
++    before = rows.pinned.clone()
++    rows.stage(["a"], [0.25], [0.8])
++    assert torch.equal(rows.pinned, before)
++    rows.publish()
++    assert not torch.equal(rows.pinned, before)
++    assert float(rows.pinned[0, 0]) == 4.0 and abs(float(rows.pinned[0, 1]) - 0.8) < 1e-6
++    # the same words as one `fill` of the same step
++    other = I.SamplingRows()
++    other.fill(["a"], [0.5], [0.9])
++    other.fill(["a"], [0.25], [0.8])
++    assert torch.equal(other.pinned, rows.pinned)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+index 8e35b5e..b0b8c4b 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+@@ -199,7 +199,19 @@ class SamplingRows:
+         self.pinned = torch.empty(SP_ROWS, 8, dtype=torch.float32, pin_memory=torch.cuda.is_available())
+ 
+     def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
+-        """Stages the words of this step's requests (in batch order).
++        """`stage`, then `publish`."""
++        self.stage(req_ids, temperatures, top_ps, seeds, out_slot, draft_temperatures)
++        self.publish()
++
++    def publish(self) -> None:
++        """The staged words into the pinned buffer the preparation launch
++        reads: once the previous launch that read it is done."""
++        self.pinned.numpy()[:] = self._staged
++
++    def stage(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
++        """Computes the words of this step's requests (in batch order): host
++        arithmetic only (~0.05 ms), so the runner does it while the previous
++        target launch still runs and `publish`es them after it.
+         `seeds[i]`: the request's own seed, None for the step counter's.
+         `draft_temperatures`: the temperature each request's drafts are
+         sampled at (vLLM's `draft_temperature_scale` times its own; None: its
+@@ -250,7 +262,7 @@ class SamplingRows:
+             ints[bonus, 5] = SIM_MAGIC
+             ints[bonus, 6] = self.forced[0]
+             sp[bonus, 7] = np.float32(self.forced[1])
+-        self.pinned.numpy()[:] = sp
++        self._staged = sp
+         self._next = {r: i for i, r in enumerate(req_ids)}
+ 
+     def launched(self) -> None:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index d500e52..18b4d58 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -776,6 +776,8 @@ class StepRunner:
+         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
+             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
+         self.launch_draft()  # a previous step's draft no proposal issued: before this target, in stream order
++        # the sampling words: computed while the previous target launch still runs, published after it
++        self.sampling.stage(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+         t_arrive = time.perf_counter() if self._gap else 0.0
+         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
+         t_wake = time.perf_counter() if self._gap else 0.0
+@@ -784,7 +786,7 @@ class StepRunner:
+         if timed:
+             torch.cuda.synchronize()
+             t_issue = time.perf_counter()
+-        self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
++        self.sampling.publish()
+         t_fill = time.perf_counter() if self._gap else 0.0
+         self.tables.bind_step(window_tables, compressed_tables)
+         if not self._state_prep:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+index e7aba18..593c66c 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+@@ -561,8 +561,18 @@ class StepTables:
+         source's compressed cache group's (int32 `[requests, blocks]`).
+         Refills the device tables when an address or stride changed; returns
+         whether it did."""
+-        wins = [table_view(t, f"layer {Ly} window block table") for Ly, t in enumerate(window_tables)]
+-        mains = {i: table_view(compressed_tables[i], f"layer {i} compressed block table") for i in self.owners}
++        # (a cache group's table serves many layers: its address and stride are read once, not once a layer -- 43 reads a
++        # step were ~0.03 ms of the host's time between two target launches)
++        views: dict = {}
++
++        def view(t, layer, what):
++            v = views.get(id(t))
++            if v is None:
++                v = views[id(t)] = table_view(t, f"layer {layer} {what} block table")
++            return v
++
++        wins = [view(t, Ly, "window") for Ly, t in enumerate(window_tables)]
++        mains = {i: view(compressed_tables[i], i, "compressed") for i in self.owners}
+         key = (tuple(wins), tuple(sorted(mains.items())))
+         if key == self._tables_key:
+             return False
+-- 
+2.43.0
+
