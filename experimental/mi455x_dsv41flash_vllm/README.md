@@ -251,8 +251,17 @@ Where the time between two target launches goes (`slices.sh`, rank 0, short slic
 | + `VLLM_DSV41_MONO_ROUND=1` | 0.024 ms | 0.182 ms | 0.038 ms | 0.062 ms |
 | + both switches | 0.024 ms | 0.186 ms | 0.019 ms | 0.043 ms |
 
-Both switches ran clean in slices (the state preparation launch matched vLLM's values on every rank) but have no
-20-minute run or accuracy run yet: they stay off by default.
+Both switches in a 20-minute run (`ARMS="both next" ./ab_fix_queue.sh`, 2026-12-18 17:32 UTC, B09-2, 179 requests,
+0 errors; the state preparation launch matched vLLM's values on every rank, then filled the served steps' inputs):
+
+| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
+|---|---|---|---|---|---|---|---|---|
+| both: 0001–0014, `VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1` | 0.723 | 0.775 | 0.736 | 1,382 | 1,291 | 146 | 2.500 | 2.263 |
+
+Against the earlier session's table above (not the same server start or hour): 0.8% ITL p50 under the fix build,
+2.0% under 0001–0007, and the first p90 that moved (0.790 to 0.775). There is no same-session reference arm, and the
+second arm (`next`: the same plus `patches_untested/0015`) was not run: the queue was stopped after this arm for the
+TP8 smoke test. The switches stay off by default until a GSM8K run with them on.
 
 ATOM's own C1 server on the same machine and client (its `ATOM_c1` tree: ATOM main + #4542, BF16 KV), back to
 back with 0001–0007 in 7–9 minute slices: 1,446 tok/s interactivity p50 against about 1,320 at the same request
@@ -271,6 +280,7 @@ on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
 | Run | Zip | Contents |
 |---|---|---|
 | Performance: AgentX, C1, 60 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip) (5.9 MB) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts (per-request export, timeslices, server metrics), client and benchmark logs, `server.log.gz`, `patches.log`, final Prometheus metrics, the run script and its log |
+| Performance: AgentX, C1, 20 min, both host switches on (2026-12-18) | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `server.log.gz`, `patches.log`, `queue.log`, the queue script |
 | Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
 
 ```bash
