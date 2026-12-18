@@ -258,9 +258,4 @@ result runs). Rank 0's step log; rank 4, on the other host, reads the same withi
 The measurement arms, each about 8 minutes (`tmux new -d -s c1run "ARMS='both profile' ./tp8_slices.sh"`): `base`,
 `both`, `profile` (then `layer_profile.py` prints each rank's layers), `kvfp4`, `trace` (with `stream_probe.py`), `hold`.
 
-## Open
 
-- Accuracy: one GSM8K run at TP8. A repeat would say whether the 0.5 points under TP4 are noise.
-- The indexer layers' scan of the context (about 180 µs a step at AgentX contexts, growing with the context, the same
-  work on all eight ranks) and their fixed 160 µs are where the next step of the kernel's time is.
-- 1,600 tok/s P90 needs a step period near 2.10 ms (2.43 ms over the hour now).
