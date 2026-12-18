@@ -1,7 +1,7 @@
-From 03e5e6bf2e0ea0cd62057bf697ed96fa0f5cc4e6 Mon Sep 17 00:00:00 2001
+From 18f114e5220407004c6d788bc44121bc8c38cb97 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 17:21:51 +0000
-Subject: [PATCH 14/22] gfx1250 step: less host work between a target launch's
+Subject: [PATCH 13/21] gfx1250 step: less host work between a target launch's
  end and the next launch
 
 Measured on B09-2 (VLLM_DSV41_MONO_GAP=1): the host issues the next launch

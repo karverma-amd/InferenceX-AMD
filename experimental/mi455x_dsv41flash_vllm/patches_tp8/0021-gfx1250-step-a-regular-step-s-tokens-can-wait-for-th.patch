@@ -1,7 +1,7 @@
-From ba60a866f9477b3498a0e5668b83d09c9476efff Mon Sep 17 00:00:00 2001
+From a9c5e65fdcc4d583b476504a3ee0eb0ee0d316e6 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 21:43:15 +0000
-Subject: [PATCH 22/22] gfx1250 step: a regular step's tokens can wait for the
+Subject: [PATCH 21/21] gfx1250 step: a regular step's tokens can wait for the
  drafts it draws (VLLM_DSV41_MONO_HOLD_OUTPUT=1)
 
 The trace of TP8 (stream_probe.py, the first-steps lines): a request's first

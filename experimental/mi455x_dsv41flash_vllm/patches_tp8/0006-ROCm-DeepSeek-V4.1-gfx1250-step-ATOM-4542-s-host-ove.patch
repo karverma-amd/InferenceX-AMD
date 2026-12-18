@@ -1,0 +1,773 @@
+From fc0e2245e65e85f7a93e5c30d4600d02aac1ea9a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:23:46 +0000
+Subject: [PATCH 06/21] [ROCm][DeepSeek-V4.1] gfx1250 step: ATOM #4542's host
+ overlap and cluster rotation
+
+Three step-overhead changes from ROCm/ATOM pull request 4542 (c7217c23f),
+ported to the TP4 C1 step kernel over vLLM's caches:
+
+- The draft launch is held back from step() until the proposal
+  (StepSeam.drafts -> runner.launch_draft), so vLLM's sampled-token D2H
+  copy, queued before the proposal, no longer waits behind the draft
+  kernel. Issued once per step on every rank: at the proposal, before
+  another path draws the drafts (forget_drafts), or at the next step.
+- The previous launch's STOP check runs after the step's host
+  preparation (sampling rows, tables, preparation binding), which needs
+  none of it.
+- Cluster rotation (VLLM_DSV41_MONO_ROTATION=off|vote|0..3, default off):
+  the launch's rot argument shifts the role index by whole 16-CTA
+  clusters (device.rot_bid); a rotating target launch stamps each CTA's
+  start past the receive buffer's exchange area, and "vote" picks each
+  request's rotation from its first 5 steps' late cluster window, with a
+  CUDA graph per rotation. Off, the step's code is unchanged
+  (disassembly identical to the previous build).
+
+Host tests for the launch order, the switch, the class detection and the
+vote; compile-only builds of the rotating target and draft for gfx1250.
+Not yet measured on a GPU.
+---
+ .../amd/test_gfx1250_step_build.py            |  21 ++-
+ .../amd/test_gfx1250_step_runner.py           |  71 ++++++++
+ .../amd/test_gfx1250_step_seam.py             |  14 +-
+ .../amd/mono/gfx1250/kernels/device.py        |  22 +++
+ .../amd/mono/gfx1250/kernels/step.py          |  51 ++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 170 +++++++++++++++---
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     |   2 +
+ 7 files changed, 304 insertions(+), 47 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 13ff50e..6b49803 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -29,7 +29,7 @@ def compile_only(monkeypatch):
+     monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
+ 
+ 
+-def build(rows, part, rank=0, kv_rec="fp8"):
++def build(rows, part, rank=0, kv_rec="fp8", rotate=False):
+     launch, info = step.build(
+         rows,
+         rank,
+@@ -39,8 +39,9 @@ def build(rows, part, rank=0, kv_rec="fp8"):
+         ndr=C.NDR,
+         trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
+         kv_rec=kv_rec,
++        rotate=rotate,
+     )
+-    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL)
++    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+     return launch, info
+ 
+ 
+@@ -88,6 +89,22 @@ def test_the_two_packed_formats_are_two_builds():
+         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
+ 
+ 
++@pytest.mark.parametrize("part", ["target", "draft"])
++def test_the_rotating_build_is_its_own_code(part):
++    """The cluster rotation (`rotate`): the role index from the launch's
++    `rot` argument, and the target's start stamps; no more spills."""
++    off, _ = build(C.ROWS_PER_REQ, part)
++    on, _ = build(C.ROWS_PER_REQ, part, rotate=True)
++    (elf,) = launcher_code_objects(on)
++    assert elf != launcher_code_objects(off)[0]
++    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
++
++
++def test_the_start_stamps_are_past_every_peer_written_area():
++    assert step.LITE_OFF == step.IXR_OFF + step.IXR_BYTES
++    assert step.LITE_OFF >= step.STOP_OFF + 8192 + 256 * 16 * 16
++
++
+ def test_every_rank_builds_its_own_specialization():
+     names = set()
+     for rank in range(C.TP):
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 68f551b..62d6124 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -6,6 +6,7 @@ no launch."""
+ 
+ import importlib
+ import os
++from types import SimpleNamespace as NS
+ 
+ import numpy as np
+ import pytest
+@@ -89,6 +90,76 @@ def test_the_failure_report_names_the_expired_sites_and_the_last_ctas():
+     assert empty.startswith("expired waits: none; STOP area: none;") and empty.endswith("last exits (CTA: ms): none")
+ 
+ 
++def test_the_draft_launch_is_issued_once_and_before_another_path_takes_over():
++    r = R.StepRunner.__new__(R.StepRunner)
++    calls = []
++    r._launch = lambda i, args: calls.append((i, args))
++    r.sampling = NS(launched=lambda: calls.append("launched"), forget=lambda ids: calls.append(("forget", ids)))
++    r._draft_pending = None
++    r.launch_draft()
++    assert calls == []  # nothing held
++    r._draft_pending = ("args",)
++    r.launch_draft()
++    r.launch_draft()
++    assert calls == [(R.DRAFT, ("args",)), "launched"] and r._draft_pending is None
++    calls.clear()
++    r._draft_pending = ("args",)
++    r.forget_drafts(["a"])
++    assert calls == [(R.DRAFT, ("args",)), "launched", ("forget", ["a"])]
++
++
++def test_the_rotation_switch():
++    assert R.rotation_mode(None) is None and R.rotation_mode("off") is None
++    assert R.rotation_mode("vote") == "vote" and R.rotation_mode("2") == 2
++    with pytest.raises(R.MonoUnsupported):
++        R.rotation_mode("4")
++
++
++def stamps(late_from, late=30, seed=0):
++    """Start stamps of 256 CTAs whose cluster groups late_from .. +3 (mod 8) started `late` ticks late."""
++    rng = np.random.default_rng(seed)
++    a = 1_000_000 + rng.integers(0, 5, 256)
++    for cl in range(16):
++        if (cl % 8 - late_from) % 8 < 4:
++            a[cl * 16 : cl * 16 + 16] += late
++    return a.astype(np.int32)
++
++
++@pytest.mark.parametrize("c", range(8))
++def test_the_late_window_is_the_class(c):
++    assert R.rotation_class(stamps(c)) == c
++
++
++def test_the_class_survives_the_counter_wrap_and_a_missing_stamp_is_no_class():
++    a = stamps(5).astype(np.int64) + (2**32 - 1_000_010)
++    assert R.rotation_class((a & 0xFFFFFFFF).astype(np.uint32).view(np.int32)) == 5
++    z = stamps(5)
++    z[7] = 0
++    assert R.rotation_class(z) is None
++
++
++def test_a_request_votes_its_rotation_once():
++    v = R.RotationVote(0)
++    v.begin(("a",))
++    for _ in range(3):
++        v.add(stamps(1))
++    assert v.rot == 3 and v.left == 0  # three alike decide: (-1) % 4
++    v.add(stamps(2))
++    assert v.rot == 3  # decided: no more votes for this request
++    v.begin(("a",))
++    assert v.left == 0
++    v.begin(("b",))
++    assert v.left == R.ROT_VOTE and v.rot == 3  # a new request votes; the rotation stays until it decides
++    for c in (0, 4, 2, 6, 1):  # classes 0 and 4 are the same rotation
++        v.add(stamps(c))
++    assert v.rot == 0 and v.left == 0
++
++
++def test_the_receive_buffer_holds_the_start_stamps():
++    stop, ixr = 1 << 20, (1 << 20) + 8192 + 65536
++    assert R.recv_bytes(stop, ixr) >= ixr + R.IXR_BYTES + R.LITE_BYTES
++
++
+ def test_compile_only_is_scoped(monkeypatch):
+     monkeypatch.delenv("COMPILE_ONLY", raising=False)
+     with pytest.raises(RuntimeError), R.compile_only():
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+index ad86236..370d1f1 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -21,10 +21,14 @@ class Runner:
+     def __init__(self):
+         self.forgot = 0
+         self.asked = []
++        self.calls = []
+ 
+     def forget_drafts(self, req_ids=None):
+         self.forgot += 1
+ 
++    def launch_draft(self):
++        self.calls.append("draft")
++
+     def verify_outputs(self, requests):
+         out = torch.tensor([[11, 12, 13, -1, -1, -1]], dtype=torch.int32)
+         verdict = torch.tensor([[2], [3], [2]], dtype=torch.int32)
+@@ -32,6 +36,7 @@ class Runner:
+ 
+     def draft_ids(self, requests):
+         self.asked.append(requests)
++        self.calls.append("ids")
+         return torch.arange(5, dtype=torch.int64).view(1, 5)
+ 
+ 
+@@ -109,6 +114,7 @@ def test_the_outputs_belong_to_the_served_batch_only():
+     s = seam()
+     ib, other = NS(num_reqs=1), NS(num_reqs=1)
+     assert s.take(ib) is None and s.drafts(ib) is None  # nothing served yet
++    s.runner.calls.clear()
+     s.served = ib
+     assert s.take(other) is None
+     out = s.take(ib)
+@@ -117,9 +123,13 @@ def test_the_outputs_belong_to_the_served_batch_only():
+     # two accepted drafts and the bonus token; three rejected
+     assert out.num_sampled.tolist() == [3] and out.num_rejected.tolist() == [3]
+     assert s.drafts(other) is None  # a proposal for another batch runs DSpark, and the step is over
+-    assert s.served is None and s.runner.asked == []
++    # the held draft launch goes out before DSpark's proposal, in stream order
++    assert s.served is None and s.runner.asked == [] and s.runner.calls == ["draft"]
++    s.runner.calls.clear()
+     s.served = ib
+-    assert s.drafts(ib).tolist() == [[0, 1, 2, 3, 4]] and s.drafts(ib) is None
++    assert s.drafts(ib).tolist() == [[0, 1, 2, 3, 4]]
++    # the proposal issues the held draft launch, then reads its drafts
++    assert s.runner.calls == ["draft", "ids"]
+ 
+ 
+ def test_the_wrapped_sampler_shares_the_base_state():
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/device.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/device.py
+index 64f5fff..48eb8f7 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/device.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/device.py
+@@ -468,6 +468,28 @@ def clock():
+     return fx.Int64(intrin(i64(), "llvm.readsteadycounter", []))
+ 
+ 
++# (rot, ROCm/ATOM #4542 c7217c23f) runtime cluster rotation of the role index: ROT[0] = the kernel's rot argument (set at the start of
++# the traced body of a rotating build), None = identity (the hardware index, the code of a build without rotation)
++ROT = [None]
++
++
++def rot_bid():
++    """The CTA's role index: the hardware index with its cluster (of 16) shifted by ROT[0], modulo the 16 clusters. Whole clusters
++    move, so a role keeps its cluster mates and its rank in the cluster."""
++    x = fx.Int32(fx.block_idx.x)
++    r = ROT[0]
++    if r is None:
++        return fx.block_idx.x
++    return ((((x >> 4) + r) & fx.Int32(15)) * fx.Int32(16)) + (x & fx.Int32(15))
++
++
++@_ASTR.transform
++def lite_put(addr):
++    """(kt-lite) thread 0 of the CTA stores the low 32 bits of the 100 MHz steady counter at addr."""
++    if fx.thread_idx.x == 0:
++        gstore(addr, fx.Int32(clock()))
++
++
+ def prefetch(addr):
+     """__builtin_amdgcn_global_prefetch(p, 0)."""
+     intrin(None, "llvm.amdgcn.global.prefetch", [gptr(addr), fx.Int32(0)])
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index bd2fb06..39f800a 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -77,6 +77,9 @@ RECV_HALF = RECV_HALF_FOR()   # bytes a parity half of a receive buffer (TP regi
+ STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step; runner: stop_off(rows))
+ IXR_OFF = STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES   # (idx-dedup rank split) the selections' exchange area [rows][512] LL words, past the STOP area, pfdefer's first-failure records and the waitmap (runner IXR_BYTES)
+ assert IXR_OFF >= STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES and hx.WMAP_OFF >= hx.FFS_OFF + 16 * CTAS, (IXR_OFF, STOP_OFF)   # (idx-dedup) past the first-failure records and the waitmap
++IXR_BYTES = (SERVE_MAX_ROWS + 24) * 512 * 8   # the selections' exchange area (runner.IXR_BYTES)
++LITE_OFF = IXR_OFF + IXR_BYTES   # (rot, kt-lite) a rotating build's target launch: each CTA's start stamp, [CTA 256] x 4 B by hardware index, past every area a peer writes
++LITE_BYTES = 4 * CTAS
+ MFWIN_S = 4.0    # (idx-dedup mfwin) select_mf's anchor window half width when the gate (YF_MFWIN_MIN) is on (MA_S 2.0 otherwise)
+ MFP2_U = 4       # (idx-dedup mfp2) select_mf's second pass: keys a thread in flight a round when the gate (YF_MFP2_MIN) is on
+ 
+@@ -202,7 +205,7 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
+     half = i64(ep & 1) * RECV_HALF
+     other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
+     t = hx.opaque_v(fx.thread_idx.x)
+-    b = hx.opaque_s(fx.block_idx.x)
++    b = hx.opaque_s(hx.rot_bid())
+     zv = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
+     n16 = RECV_HALF_FOR() // 16
+     if zero is None:   # (S3 epz, S1 939c) every handoff tag carries the epoch: each half cleared every 2^20 epochs only
+@@ -218,7 +221,7 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
+ def tp_epoch_end(fp, ep, fin=None):
+     """The next step's epoch (CTA 0 thread 0, after the last handoff: every CTA read this step's at its start)."""
+     t = hx.opaque_v(fx.thread_idx.x)
+-    b = hx.opaque_s(fx.block_idx.x)
++    b = hx.opaque_s(hx.rot_bid())
+     if fin is None:
+         fin = fx.Int32(1) != fx.Int32(0)
+     if (b == 0) & (t == 0) & fin:
+@@ -679,20 +682,27 @@ def lds_audit(TR, TRD, ndr, dg, dnl, mx0w=(), x8g_min=15, y2hi=False):
+ 
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, cn_const=None, awsplit=None, postpf_max=None, lazy_min=None, dnu_min=None, dnud_min=None, sgdrf_max=None, stripe_min=None, mx0w=None, cb_lds=None, kv_rec=False):
++          index_fp4=False, kv_fp4=False, cn_const=None, awsplit=None, postpf_max=None, lazy_min=None, dnu_min=None, dnud_min=None, sgdrf_max=None, stripe_min=None, mx0w=None, cb_lds=None, kv_rec=False,
++          rotate=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+     draft layers, draft head, Markov) -- the host reads the verdict after the first while the second runs.
+     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
+     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
+-    the cache walk does not reach still rebuilds)."""
++    the cache walk does not reach still rebuilds).
++    rotate: the launch's `rot` argument shifts the role index by whole clusters (`device.rot_bid`) and the target launch stamps each
++    CTA's start at LITE_OFF (the runner's rotation vote); without it `rot` is unread and the code is the hardware index's."""
+     assert part in ("all", "target", "draft")
+     configure_mc(TR)   # (c2) the selection scratch's row slots for this build
+     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
+     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
+     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
++    rotate = bool(rotate)
++    if rotate:
++        assert CTAS == 16 * CL == 256, "rot_bid: 16 clusters of 16 CTAs"
++        keyed = keyed + (("rotate", True),)
+     # (cN width plan P2) every width-dependent build value from the plan (plan/width_plan.py, the reviewed table plan/WIDTH_PLAN.md):
+     # DEFAULT -> the env's explicit A/B overrides (WP.over_from_env: the plan's only environment read) -> this call's explicit
+     # arguments -> the rules -> SCHEDULE. The keyed entries are the plan's key(): the pre-P2 tuple entry for entry (plan/check.py
+@@ -725,9 +735,10 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+ 
+     @flyc.kernel(known_block_size=[BLOCK, 1, 1])
+     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
+-             tp: Int64, lo: fx.Int32, hi: fx.Int32):
++             tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32):
+         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
+         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
++        hx.ROT[0] = fx.Int32(rot) if rotate else None   # (rot) every role index below: hx.rot_bid
+         configure_mc(TR)   # (the body is traced inside launch: the same re-derivation, kept here too for any other trace path)
+         assert_trace_state(TR)   # (the tripwire: nothing may change those globals between the launch's re-derivation and the body)
+         assert cn_const == dict(keyed).get("cn_const", ()), "cn_const: the build parameter is not the keyed one"   # (cN cnconst tripwire: read from the closure / key, never a module global)
+@@ -739,6 +750,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(D.TP)]   # (re-read in the slow path only)
+         wv = hx.nb_enter(HWOFF, stopa=stops[rank] if hx.sgb(hx.SGB_COLD) else None)   # (sgpr-budget SGB_COLD: the STOP address stash before nb_enter's barrier)
+         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
++        if fx.const_expr(rotate and part != "draft"):   # (rot, kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
++            hx.lite_put(recv[rank] + i64(LITE_OFF) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
+         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
+         gen_ = (lambda: hx.opaque_s(tep) | fx.Int32(-2147483648)) if hx.sgb(hx.SGB_COLD) else tep | fx.Int32(-2147483648)   # (sgpr-budget SGB_COLD) formed in each cold block
+         hx.fail_ctx(stops[rank], stops, gen_, rank, stopcold=plan.stopcold, hangsite=plan.hangsite, barstamp=plan.barstamp, waitmap=plan.waitmap)
+@@ -757,7 +770,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                     # y = 0, post = 0, comb = I: stage_block_state with W = 1), then layer 0's attention front (its a*: layer-table
+                     # row TENTRY_ROW): x8 / xs / the attention gates, R kept in LDS (layer 0's FFN front: first = 0)
+                     t = hx.opaque_v(fx.thread_idx.x)
+-                    b = hx.opaque_s(fx.block_idx.x)
++                    b = hx.opaque_s(hx.rot_bid())
+                     sm = hx.lds_base()
+                     TCNT = cnt + i64((NL + NDR) * LCB)
+                     if (b == 0) & (t == 0):   # the target launch's start stamp (sample.COM_T0: the product's preparation launch writes it; vLLM's host fills the step's inputs)
+@@ -808,7 +821,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+             if fx.const_expr(DRS):
+                 if wv < 8:   # (the helpers: the layers' routed downs only)
+                     t = hx.opaque_v(fx.thread_idx.x)
+-                    b = hx.opaque_s(fx.block_idx.x)
++                    b = hx.opaque_s(hx.rot_bid())
+                     sm = hx.lds_base()
+                     TCNT = cnt + i64((NL + NDR) * LCB)
+                     # the draft loop's code -> L2 (its first pass fetched it from HBM: draft layer 0 ran ~12 us slower)
+@@ -863,7 +876,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+-                b = hx.opaque_s(fx.block_idx.x)
++                b = hx.opaque_s(hx.rot_bid())
+                 sm = hx.lds_base()
+                 rv_t = [atab(fpo(), f"recv{o}")() + i64(tep & 1) * RECV_HALF for o in range(D.TP)] if hx.sgb(hx.SGB_ONCE) else recv   # (sgpr-budget SGB_ONCE: re-loaded, not held from the entry)
+                 ST.target(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), rv_t, rank, head_d=4,
+@@ -874,12 +887,12 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         if fx.const_expr(NDR > 0 and part != "target"):
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+-                b = hx.opaque_s(fx.block_idx.x)
++                b = hx.opaque_s(hx.rot_bid())
+                 sm = hx.lds_base()
+                 rv_d = [atab(fpo(), f"recv{o}")() + i64(tep & 1) * RECV_HALF for o in range(D.TP)] if hx.sgb(hx.SGB_ONCE) else recv   # (sgpr-budget SGB_ONCE)
+                 ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), rv_d, rank, head_d=4, tep=tep, TRD=TRD)   # (S3 epz)
+         tp_epoch_end(fpo(), tep, (hi == fx.Int32(NL)) if split else None)
+-        hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(fx.block_idx.x),
++        hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(hx.rot_bid()),
+                     fptr(fpo(), "cyc") + i64(CODE_END_OFF + (8 if part == "draft" else 0)))
+         if fx.const_expr(hx.PFDEFER):   # (band-narrow pfdefer) a failure parked in LDS past the last layer (head / sampling / draft tail)
+             if hx.wave_s() == 0:
+@@ -888,6 +901,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         hx.tmo_ctx()
+         hx.NB16 = False
+         hx.SGB = 0
++        hx.ROT[0] = None
+         _ = keyed
+ 
+     # the launch's dynamic LDS bytes (what ``config.admission_refusal`` asks the runtime to fit CTAs with)
+@@ -895,13 +909,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+ 
+     @flyc.jit
+     def launch(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
+-               tp: Int64, lo: fx.Int32, hi: fx.Int32, stream: fx.Stream = fx.Stream(None)):
++               tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+         """recv0..3: the first 4 ranks' receive buffers (the others': the pointer table, ATAB recv4..); cnt: the step's zeroed handoff counters; scale: the
+-        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table."""
++        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table; rot: the cluster
++        rotation 0..3 (a rotating build's; unread otherwise)."""
+         _ = keyed
+         configure_mc(TR)   # (trace-time state: the selection's row slots, the MC layout and the wide-step flag are module globals the traced code reads; a re-trace of this launcher after another width's build (flyc.compile at a width's first launch) must see THIS width's values, not the last build's)
+         assert_trace_state(TR)
+-        body(recv0, recv1, recv2, recv3, cnt, scale, fp, tp, lo, hi).launch(
++        body(recv0, recv1, recv2, recv3, cnt, scale, fp, tp, lo, hi, rot).launch(
+             grid=(CTAS,), block=(BLOCK,), smem=HWOFF + 16 + hx.PFW_BYTES, cluster=(CL, 1, 1), stream=stream)
+ 
+     # (13:00 four-arm A/B, e15) at most 4 waves a SIMD's worth of VGPRs (256) with the routed down's 2 tiles in flight
+@@ -1190,7 +1205,7 @@ def target_layer(E, Ly):
+     if wv < 8:
+         layer_part(E, Ly, 0)
+         if fx.const_expr(UD):   # (udir: a routed CTA woke them at its UG's entry, in part 0)
+-            b = hx.opaque_s(fx.block_idx.x)
++            b = hx.opaque_s(hx.rot_bid())
+             if (wv == 0) & (b >= MS.SC0) & (b < MS.SC0 + MS.NSC):
+                 hx.nb_wake(E["HWOFF"], Ly - E["L0"] + 1)
+         else:
+@@ -1200,11 +1215,11 @@ def target_layer(E, Ly):
+         if fx.const_expr(not DRS and E["SP"].kvf):   # (attn-d-onepass kvf, lflags 28) the kv CTAs' helpers run this layer's kv rows FIRST, then wave 8's
+             # hpp2 C-flag poll: off (the bit clear) keeps the old order below (wave 8 polled C until C's end, so the kv flag -- D's first wait --
+             # came after C's end + the kv rows; the kv rows need only A2's flags)
+-            bkf_ = hx.opaque_s(fx.block_idx.x)
++            bkf_ = hx.opaque_s(hx.rot_bid())
+             if (bkf_ >= AS.KV_CTA0) & ((bkf_ - AS.KV_CTA0) * 4 < TR) & _kvf_bit(E, Ly, True):
+                 layer_part(E, Ly, 3)
+         if fx.const_expr(not DRS):   # (hpp2) helper wave 8 of a D CTA, a plain layer: C's flags for D's wave 0 (cold block)
+-            bh = hx.opaque_s(fx.block_idx.x)
++            bh = hx.opaque_s(hx.rot_bid())
+             if hx.unlikely((wv == 8) & (bh < AS.d_geom(TR, E["P"].dg)["DCTA"])):
+                 fp, tep = E["fp"], E["tep"]
+                 if (hx.gload(fp + (i64(len(FPTRS) + len(ATAB)) + i64(Ly) * len(LKEYS) + i64(LKEYS.index("lflags"))) * 8,
+@@ -1238,7 +1253,7 @@ def target_layer(E, Ly):
+                             hx.lstore(hx.lds_base() + AS.hpp_word(TR, E["P"].dg), ctg, scope="workgroup")
+         if fx.const_expr(not DRS):   # (kvh) the kv CTAs' helpers: this layer's kv rows before they park
+             kv0_ = AS.KV_CTA0
+-            bk_ = hx.opaque_s(fx.block_idx.x)
++            bk_ = hx.opaque_s(hx.rot_bid())
+             if fx.const_expr(E["SP"].kvf):   # (kvf compiled in: here only where the bit is clear)
+                 if (bk_ >= kv0_) & ((bk_ - kv0_) * 4 < TR) & _kvf_bit(E, Ly, False):
+                     layer_part(E, Ly, 3)
+@@ -1338,7 +1353,7 @@ def layer_part(E, Ly, part):
+     FLO = S.FRONT_LDS_OFF
+     IDXL = S.IDX_LEVELS
+     t = hx.opaque_v(fx.thread_idx.x)
+-    b = hx.opaque_s(fx.block_idx.x)
++    b = hx.opaque_s(hx.rot_bid())
+     w = t // 32
+     l = t % 32
+     sm = hx.lds_base()
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 9c8efe7..3ef978d 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -6,13 +6,17 @@
+ """The step kernel's runner on one TP rank: the builds, the bound tables, the
+ peer buffers, three launches a step.
+ 
++The draft launch's deferral, the STOP check after the host preparation and
++the cluster rotation (`VLLM_DSV41_MONO_ROTATION`, `RotationVote`) follow
++ROCm/ATOM pull request 4542 (c7217c23f, `runner.SingleStepRunner`).
++
+ A step is `step()` (the preparation launch: the step's inputs from vLLM's
+ tensors; the target launch: Engram's lookup, 40 layers, head, sampling,
+-verification; then the draft launch on the same stream: draft context, 3
+-draft layers, draft head, Markov), `verify_outputs()` (the emitted
+-tokens and the verdict, copied out behind the target launch so the caller's
+-wait for them overlaps the draft launch) and `draft_ids()` (the next step's
+-drafts).
++verification), `verify_outputs()` (the emitted tokens and the verdict,
++copied out behind the target launch), `launch_draft()` (the draft launch on
++the same stream: draft context, 3 draft layers, draft head, Markov; issued
++at the proposal, once vLLM queued its copies of the step's outputs, so they
++do not wait for it) and `draft_ids()` (the next step's drafts).
+ 
+ Construction is collective over the TP group: every rank reaches the same
+ agreements in the same order, so `MonoUnsupported` is raised on every rank or
+@@ -62,6 +66,9 @@ KERNEL_MODULES = (
+ ).split()
+ STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP word, [4 + rank] the site + 1 it stopped at
+ IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
++LITE_BYTES = 4 * D.CTAS  # a rotating build's start stamps past the exchange area (step.LITE_OFF)
++ROT_N = 4  # the cluster rotations: whole-cluster shifts 0..3 reach every split of the 8 cluster groups
++ROT_VOTE = 5  # a request's steps whose start stamps vote its rotation (one step's class is wrong ~3% of the time)
+ POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
+ STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
+ EXPIRY_WORDS = 64  # the kernel's wait-expiry words at POLL_EXPIRY_OFF: one a site id below 64 (device.poll_fail)
+@@ -71,6 +78,7 @@ STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a reques
+ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
+ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
++ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
+ # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
+ # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
+ # attention metadata was being built, the model's forward was entered, the launch was issued
+@@ -140,7 +148,73 @@ def recv_bytes(stop_off: int, ixr_off: int) -> int:
+     records and wait map past it, then the index selections' exchange area at
+     `ixr_off`; rounded to 2 MB."""
+     assert ixr_off > stop_off
+-    return -(-(ixr_off + IXR_BYTES) // (2 << 20)) * (2 << 20)
++    return -(-(ixr_off + IXR_BYTES + LITE_BYTES) // (2 << 20)) * (2 << 20)
++
++
++def rotation_mode(value: str | None) -> str | int | None:
++    """`ROTATION_ENV`: unset or "off" builds the step without rotation;
++    "vote" rotates each request by its first steps' start stamps; "0".."3"
++    a fixed rotation (an A/B arm)."""
++    if value in (None, "", "off"):
++        return None
++    if value == "vote":
++        return value
++    if value in {str(r) for r in range(ROT_N)}:
++        return int(value)
++    raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
++
++
++def rotation_class(stamps: np.ndarray) -> int | None:
++    """The late window of a target launch's CTA start stamps (`[256]` int32,
++    the steady counter's low word, by hardware CTA): the hardware queue
++    dispatches the 16 clusters to two halves of the GPU, and the 8 cluster
++    groups (cluster % 8) show 4 early and 4 late ones; the class is the late
++    window's first group, 0..7 (None: a CTA left no stamp)."""
++    a = stamps.astype(np.int64) & 0xFFFFFFFF
++    if (a == 0).any():
++        return None
++    sk = ((a - a[0] + 2**31) & 0xFFFFFFFF) - 2**31  # start offsets, wrap-safe: later = larger
++    sk = sk - np.median(sk)
++    g = sk.reshape(16, 16).mean(1).reshape(2, 8).mean(0)
++    g = g - g.mean()
++    win = np.array([[1 if (k - s) % 8 < 4 else -1 for k in range(8)] for s in range(8)], dtype=np.float64)
++    return int(np.argmax(win @ g / (np.linalg.norm(win, axis=1) * np.linalg.norm(g) + 1e-12)))
++
++
++class RotationVote:
++    """A request's cluster rotation (ROCm/ATOM #4542 `_rot_vote`): which
++    clusters share a GPU half is drawn whenever the hardware queue starts
++    after a drain, and the step runs 3-5% slower for some splits. The first
++    `ROT_VOTE` steps' classes vote (3 alike decide early); rotation
++    `(-class) % 4` puts the late window on the groups {0..3} | {4..7}."""
++
++    def __init__(self, rank: int):
++        self.rank, self.rot, self.changes = rank, 0, 0
++        self.request, self.history, self.left = None, [], ROT_VOTE
++
++    def begin(self, request) -> None:
++        """The step's requests: another request votes anew."""
++        if request != self.request:
++            self.request, self.history, self.left = request, [], ROT_VOTE
++
++    def add(self, stamps: np.ndarray) -> None:
++        """One step's start stamps."""
++        c = rotation_class(stamps)
++        if c is None or self.left <= 0:
++            return
++        h = self.history
++        h.append(c % ROT_N)
++        self.left -= 1
++        p = max(range(ROT_N), key=h.count)
++        if h.count(p) >= 3 or len(h) >= ROT_VOTE:
++            self.left = 0
++            d = (-p) % ROT_N
++            self.changes += int(d != self.rot)
++            logger.info(
++                "gfx1250 step: cluster class %d, rotation %d -> %d (rank %d, %d changes so far)",
++                p, self.rot, d, self.rank, self.changes,
++            )
++            self.rot = d
+ 
+ 
+ def expiry_bytes(params: dict) -> int:
+@@ -274,6 +348,8 @@ class StepRunner:
+             max(self.scratch["outh"].numel(), POLL_EXPIRY_OFF + expiry_bytes(WP.params_from())),
+             dtype=torch.uint8, pin_memory=True,
+         )
++        if (M.IXR_BYTES, M.LITE_OFF, M.LITE_BYTES) != (IXR_BYTES, M.IXR_OFF + IXR_BYTES, LITE_BYTES):
++            raise MonoUnsupported("receive buffer: the exchange area or the start stamps moved")
+         nbytes = recv_bytes(M.STOP_OFF, M.IXR_OFF)
+         # fine-grained: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us for an uncached store
+         try:
+@@ -292,6 +368,15 @@ class StepRunner:
+         self._stop_ready = torch.cuda.Event()
+         self._stop_ready.record()
+         self._owed = False
++        # the cluster rotation (`RotationVote`): the launch's `rot` argument; while a request votes, its target
++        # launches' start stamps are copied with the STOP area
++        self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
++        self._vote = RotationVote(self.rank)
++        if isinstance(self._rotation, int):
++            self._vote.rot = self._rotation
++        self._lite = self.peer.bytes[M.LITE_OFF : M.LITE_OFF + LITE_BYTES].view(torch.int32)
++        self._lite_host = torch.zeros(D.CTAS, dtype=torch.int32, pin_memory=True)
++        self._lite_owed = False
+         self._stats = StepStats()
+         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
+         self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
+@@ -306,8 +391,9 @@ class StepRunner:
+         self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
+         self._prep_bound = None
+         self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
+-        self._graph: tuple | None = None
++        self._graph: tuple | None = None  # (key, {rotation: the step's CUDA graph})
+         self._seen = None
++        self._draft_pending: tuple | None = None  # the last step's draft launch arguments (`launch_draft`)
+         self._ev_target = torch.cuda.Event()
+         self.verify_ready = torch.cuda.Event()
+         self.output_stream = torch.cuda.Stream()
+@@ -318,9 +404,10 @@ class StepRunner:
+         self.launchers = self._build()
+         self._fast: list = [None, None, None]
+         logger.info(
+-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s (rank %d)",
++            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+-            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}", self.rank,
++            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}",
++            "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -335,7 +422,7 @@ class StepRunner:
+         M = self.K["step"]
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+-                    sources=self._sources, kv_rec=self.kv_rec)
++                    sources=self._sources, kv_rec=self.kv_rec, rotate=self._rotation is not None)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+@@ -370,12 +457,13 @@ class StepRunner:
+ 
+     def _launch_args(self, table: torch.Tensor | None = None, layers: int = NL) -> tuple:
+         """A launch's arguments: the first four ranks' receive buffers, the
+-        hand-off counters, the softmax scale, the pointer tables, and the
+-        target layer range (every layer: 0 .. `layers`)."""
++        hand-off counters, the softmax scale, the pointer tables, the
++        target layer range (every layer: 0 .. `layers`) and the cluster
++        rotation."""
+         t = self.tables
+         return (
+             *self.recv[:4], self.scratch["cnt"].data_ptr(), self.softmax_scale,
+-            (t.fptab if table is None else table).data_ptr(), t.tp.data_ptr(), 0, layers,
++            (t.fptab if table is None else table).data_ptr(), t.tp.data_ptr(), 0, layers, self._vote.rot,
+         )
+ 
+     def _launch(self, i: int, args: tuple) -> None:
+@@ -515,7 +603,8 @@ class StepRunner:
+         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
+         lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
+     ) -> None:
+-        """One step's three launches, on the current stream.
++        """One step's preparation and target launches, on the current stream;
++        its draft launch is held for `launch_draft`.
+ 
+         Args:
+             input_ids, positions, table_rows: `[rows]`, as `inputs.fill_step`.
+@@ -538,9 +627,9 @@ class StepRunner:
+         rows = input_ids.numel()
+         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
+             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
++        self.launch_draft()  # a previous step's draft no proposal issued: before this target, in stream order
+         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
+         self._last_step = (positions, req_ids)
+-        self._check_previous()
+         timed = self._timeline is not None
+         if timed:
+             torch.cuda.synchronize()
+@@ -548,22 +637,37 @@ class StepRunner:
+         self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+         self.tables.bind_step(window_tables, compressed_tables)
+         key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
++        # The previous launch's STOP area: its copy queues behind that step's draft launch for GPU room, so this
++        # step's host preparation, which needs none of it, runs first.
++        self._check_previous()
++        vote = self._vote
++        if self._rotation == "vote":
++            vote.begin(tuple(req_ids))
++            if self._lite_owed:  # the previous launch's start stamps, copied with its STOP area
++                self._lite_owed = False
++                if vote.left > 0:
++                    vote.add(self._lite_host.numpy())
+ 
+         def first() -> None:
+             self._prepare(rows)
+             self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
+ 
+         if self._graph is not None and self._graph[0] == key:
+-            self._graph[1].replay()
++            self._graph[1][vote.rot].replay()
+         elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
+             # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
+-            # table) captures again.
+-            graph = torch.cuda.CUDAGraph()
+-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+-                first()
+-            self._graph = (key, graph)
+-            logger.info("gfx1250 step: captured the step graph (rank %d)", self.rank)
+-            graph.replay()
++            # table) captures again. Voting: a graph a rotation (the launch's argument is baked into it), every one
++            # now, so a later vote replays one that exists.
++            graphs, cur = {}, vote.rot
++            for rot in range(ROT_N) if self._rotation == "vote" else (cur,):
++                vote.rot = rot
++                graphs[rot] = torch.cuda.CUDAGraph()
++                with torch.cuda.graph(graphs[rot], capture_error_mode="thread_local"):
++                    first()
++            vote.rot = cur
++            self._graph = (key, graphs)
++            logger.info("gfx1250 step: captured the step graph, %d rotations (rank %d)", len(graphs), self.rank)
++            graphs[cur].replay()
+         else:
+             self._seen = key
+             first()
+@@ -574,10 +678,10 @@ class StepRunner:
+             t0, e0, e1 = self._stamps
+             stamps = self.scratch["tcom"].view(torch.int64)[t0:e1].cpu().numpy()
+             target = step_ms(int(stamps[0]), stamps[e0 - t0 :])
+-        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
++        self._draft_pending = (*self._launch_args(), torch.cuda.current_stream())
+         self._steps += 1
+-        self.sampling.launched()
+         if timed:
++            self.launch_draft()
+             torch.cuda.synchronize()
+             t_draft = time.perf_counter()
+             done = self._t_done
+@@ -611,6 +715,9 @@ class StepRunner:
+             self._stop_host.copy_(self._stop, non_blocking=True)
+             t0, _, e1 = self._stamps
+             self._stamps_host.copy_(self.scratch["tcom"].view(torch.int64)[t0:e1], non_blocking=True)
++            if self._rotation == "vote" and self._vote.left > 0:  # only while the request votes
++                self._lite_host.copy_(self._lite, non_blocking=True)
++                self._lite_owed = True
+             self._stop_ready.record()
+             self._owed = True
+         out.record_stream(cur)
+@@ -629,8 +736,21 @@ class StepRunner:
+         target launch (after the final norm), a view."""
+         return self.scratch["xh"][: rows * D.HID * 2].view(torch.bfloat16).view(rows, D.HID)
+ 
++    def launch_draft(self) -> None:
++        """The last step's draft launch, held back from `step` until the
++        caller queued its copies of the step's outputs (vLLM's sampled-token
++        D2H, started before the proposal): queued behind the draft, they and
++        the host's next step waited for it. Every rank issues it once, at the
++        proposal, at the next step or before another path takes over."""
++        args, self._draft_pending = self._draft_pending, None
++        if args is None:
++            return
++        self._launch(DRAFT, args)
++        self.sampling.launched()
++
+     def forget_drafts(self, req_ids=None) -> None:
+         """Another path drew these requests' next drafts."""
++        self.launch_draft()
+         self.sampling.forget(req_ids)
+ 
+     def close(self) -> None:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 5802e8d..0c085b3 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -459,6 +459,8 @@ class StepSeam:
+         """The next step's drafts `[requests, 5]` when the kernel served
+         `input_batch`, else None (the DSpark proposal runs)."""
+         served, self.served = self.served, None
++        if self.runner is not None:  # before DSpark's proposal too: in stream order, as the step's own
++            self.runner.launch_draft()
+         if served is None or served is not input_batch:
+             return None
+         self.marks["drafts"] = time.perf_counter()
+-- 
+2.43.0
+

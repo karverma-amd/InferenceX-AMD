@@ -1,0 +1,3310 @@
+From 3f6c34eb9b0275d366b8e2d217fd2c5f7b2babc1 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 08:15:18 +0000
+Subject: [PATCH 03/21] [ROCm][DeepSeek-V4.1] gfx1250 step: the host side
+
+What a deployment and a device must be for the kernel to serve
+(config), every pointer the kernel reads and who provides it (buffers),
+the weight layouts derived once (weights), the pointer tables over
+vLLM's modules and caches with the entry's Engram lookup (tables), a
+step's inputs and sampling words with their host definition (inputs),
+vLLM's packed cache records on the host (records), and the runner: the
+builds agreed over the TP group, the peer receive buffers, three
+launches a step, the verify's outputs, the STOP word, a statistics
+line.
+---
+ .../amd/mono/common/peer_memory.py            |  13 +-
+ .../deepseek_v41/amd/mono/gfx1250/__init__.py |   3 +
+ .../deepseek_v41/amd/mono/gfx1250/buffers.py  | 412 +++++++++++
+ .../amd/mono/gfx1250/code_objects.py          |  49 ++
+ .../deepseek_v41/amd/mono/gfx1250/config.py   | 316 +++++++++
+ .../amd/mono/gfx1250/device_query.py          | 121 ++++
+ .../deepseek_v41/amd/mono/gfx1250/inputs.py   | 264 +++++++
+ .../amd/mono/gfx1250/numa_opt_out.py          |  75 ++
+ .../deepseek_v41/amd/mono/gfx1250/records.py  | 226 ++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 640 +++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/tables.py   | 644 ++++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/weights.py  | 419 ++++++++++++
+ 12 files changed, 3179 insertions(+), 3 deletions(-)
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/__init__.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/code_objects.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/device_query.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/numa_opt_out.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/weights.py
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py b/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
+index 9670638..1b87570 100644
+--- a/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
++++ b/vllm/models/deepseek_v41/amd/mono/common/peer_memory.py
+@@ -44,8 +44,10 @@ class _DeviceBytes:
+ 
+ 
+ class PeerBuffer:
+-    """One uncached buffer per rank, every rank holding every peer's address
+-    (`addresses`, int64, indexed by TP rank). What lives where, and why no rank
++    """One uncached (or, `fine_grained`, coherent cached) buffer per rank, every
++    rank holding every peer's address (`addresses`, int64, indexed by TP rank).
++    Fine-grained memory is for kernels whose peer pushes are a few words: an
++    uncached store takes ~80-100 us to become visible to the reader. What lives where, and why no rank
+     overwrites a peer's unread data, is the model's layout's to say.
+ 
+     The constructor is collective over `group` (the handle exchange, then an
+@@ -61,8 +63,13 @@ class PeerBuffer:
+         rank: int,
+         npes: int,
+         device: torch.device,
++        fine_grained: bool = False,
+     ):
+-        self.local = UncachedIpcHeap.alloc_uncached(nbytes)
++        self.local = (
++            UncachedIpcHeap.alloc(nbytes, UncachedIpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED)
++            if fine_grained
++            else UncachedIpcHeap.alloc_uncached(nbytes)
++        )
+         # a view, not an owner: close() frees the memory under it
+         self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+         self.rank = rank
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/__init__.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/__init__.py
+new file mode 100644
+index 0000000..3a1c96f
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/__init__.py
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek-V4.1 decode as one FlyDSL step on gfx1250 (MI455X), ported from ROCm/ATOM."""
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+new file mode 100644
+index 0000000..dc99054
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/buffers.py
+@@ -0,0 +1,412 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/buffers.py
++"""Every pointer the step kernel reads, by its table, and who provides it.
++
++The kernel takes four pointer tables (``step``): ``fp`` (FPTRS, the FFN / step buffers, then ATAB, then one
++row of LKEYS a layer -- the target's, the draft stages', and the draft entry's row), ``tp`` (``tail.TPTRS``:
++head, sampling, verify, draft head, Markov) and the context-KV table (``draft_ctx.CTPTRS``, its address in ``fp``).
++Each name is one of:
++
++- ``SCRATCH``: owned by the runner, allocated once at the widest step (``T_MAX`` rows), never read across steps but
++  through the kernel itself (``scratch_bytes`` gives their sizes);
++- ``PEER``: the TP group's receive buffers (``recv0..``: one a TP rank), the step epoch word (``tpep``) flips them, no host clear;
++- ``WEIGHT``: the model's tensors, or a layout the runner derives from them once (planes, head tiles, f32 norms);
++- ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
++  (the rows' positions and windows), the input ids / anchors, vLLM's caches and block tables;
++- ``STATE``: owned by the runner, kept across steps, never cleared by the host after construction: the draft
++  distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``);
++- ``VALUE``: (a layer row) a number, not a pointer: flags, ring starts, capacities, strides (``StepTables``).
++
++A WEIGHT pointer is a parameter / buffer of the model, read in place, or a tensor ``weights`` derives from one at bind
++(a reload of the model's weights does not reach those copies: the deployment refuses weight updates).
++"""
++
++from .kernels import dims as D
++from .kernels.dims import TP
++
++SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = "scratch", "peer", "weight", "step", "state", "value"
++
++# The kernel's buffers and layouts are sized for its widest step (dims.SERVE_MAX_ROWS) whatever a deployment serves.
++T_MAX = D.T_MAX  # target rows: MAX_REQ requests x (5 drafts + 1)
++TD_MAX = D.MAX_REQ * D.DSPARK_W  # draft rows: MAX_REQ requests x 5
++
++# fp table (FPTRS), in order
++FPTRS_ROLE = {
++    # the FFN front's state between layers
++    "R": SCRATCH,
++    "y": SCRATCH,
++    "pre": SCRATCH,
++    "post": SCRATCH,
++    "comb": SCRATCH,
++    "fnh": WEIGHT,
++    "fnl": WEIGHT,
++    "hsc": WEIGHT,
++    "hbs": WEIGHT,
++    "nw": WEIGHT,
++    "gate": WEIGHT,
++    "gbias": WEIGHT,
++    "Rout": SCRATCH,
++    "xn": SCRATCH,
++    "fx8": SCRATCH,
++    "fxs": SCRATCH,
++    "part": SCRATCH,
++    "plog": SCRATCH,
++    "cand": SCRATCH,
++    "cands": SCRATCH,
++    "npre": SCRATCH,
++    "npost": SCRATCH,
++    "ncomb": SCRATCH,
++    "ids": SCRATCH,
++    "wts": SCRATCH,
++    "mout": SCRATCH,
++    "mid8": SCRATCH,
++    "midc": SCRATCH,
++    "afnh": WEIGHT,
++    "afnl": WEIGHT,
++    "ahsc": WEIGHT,
++    "ahbs": WEIGHT,
++    "anw": WEIGHT,
++    "aRout": SCRATCH,
++    "axn": SCRATCH,
++    "anpre": SCRATCH,
++    "anpost": SCRATCH,
++    "ancomb": SCRATCH,
++    "tp2out": SCRATCH,
++    "cyc": SCRATCH,
++    "y1": SCRATCH,
++    "y2": SCRATCH,
++    "shplane": WEIGHT,  # the shared expert, FP8 plane
++    "kmeta": STEP,
++    "knsel": STEP,
++    "ksel": STEP,
++    "kvw": STEP,
++    "rpos": STEP,
++    "iq": SCRATCH,
++    "iwp": SCRATCH,
++    "iq_out": SCRATCH,
++    "iqs_out": SCRATCH,
++    "iw_out": SCRATCH,
++    "xh": SCRATCH,  # the head's input (FINAL_XH: the last target layer's front writes it)
++    "cpart": SCRATCH,
++    "ilvl": SCRATCH,
++    "aux8": SCRATCH,
++    "auxs": SCRATCH,  # the draft context taps (target layers NL-4 .. NL-2)
++    "tpep": PEER,
++    "kmeta_d": STEP,
++    "kvw_d": STEP,
++    "rpos_d": STEP,
++    "dR": SCRATCH,
++    "dy": SCRATCH,
++    "dpre": SCRATCH,
++    "dpost": SCRATCH,
++    "dcomb": SCRATCH,
++    "emb": WEIGHT,  # the full bf16 embedding table (the anchor rows of the block state)
++    "noise": WEIGHT,  # the DSpark noise token's embedding row
++    "x8": SCRATCH,
++    "xs": SCRATCH,
++    "ctxtab": SCRATCH,  # the context-KV pointer table (filled by the runner)
++    "dgeom": STEP,  # the draft metadata's geometry and the requests' slots (DRAFT_META_DEV)
++    "tids": STEP,  # this step's input ids (TARGET_ENTRY)
++    # Engram (engram): the step's embedding rows as MXFP8, their kv projection, the gate's partial sums
++    "eng8": SCRATCH,
++    "engs": SCRATCH,
++    "engkv": SCRATCH,
++    "engpart": SCRATCH,
++    "mroute": SCRATCH,  # a fixed route table (build moe_ids="mroute": the fixture's Zipf routing); unused by the server
++    "mchist": SCRATCH,  # the multi-CTA selection's radix histograms / position counters (step.MC_BYTES, zeroed a step)
++    "englook": SCRATCH,  # (englook) the entry's Engram lookup inputs: engram.LW int64 a slot (runner._englook, once)
++}
++
++# fp table, after FPTRS (ATAB): the attention's
++ATAB_ROLE = {
++    "x8": SCRATCH,
++    "xs": SCRATCH,
++    "wqkv": WEIGHT,
++    "wqkv_s": WEIGHT,
++    "qnw": WEIGHT,
++    "kvnw": WEIGHT,
++    "wqb": WEIGHT,
++    "wqb_s": WEIGHT,
++    "kv": STEP,  # cache.pool
++    "sel": SCRATCH,
++    "sink": WEIGHT,
++    "rcos": STEP,
++    "rsin": STEP,
++    "woa": WEIGHT,
++    "woa_s": WEIGHT,
++    "wob": WEIGHT,
++    "wob_s": WEIGHT,
++    "qkv_part": SCRATCH,
++    "qkv": SCRATCH,
++    "ss": SCRATCH,
++    "qr8": SCRATCH,
++    "qrs": SCRATCH,
++    "kvn": SCRATCH,
++    "q": SCRATCH,
++    "apart": SCRATCH,
++    "aml": SCRATCH,
++    "o8": SCRATCH,
++    "os_": SCRATCH,
++    "y8": SCRATCH,
++    "ys": SCRATCH,
++    "ypart": SCRATCH,
++    "out": SCRATCH,
++    "opart": SCRATCH,
++    "tpout": SCRATCH,
++    **{f"recv{o}": PEER for o in range(TP)},  # the TP ranks' receive buffers
++}
++
++# tp table (tail.TPTRS)
++TPTRS_ROLE = {
++    "xh": SCRATCH,
++    "hw": WEIGHT,  # the LM head's rank shard, in the head kernel's tile order
++    "logits": SCRATCH,
++    "s0": SCRATCH,
++    "s1": SCRATCH,
++    "s2": SCRATCH,
++    "s3": SCRATCH,
++    "sids": SCRATCH,  # sampled ids (verify input)
++    "dids": STEP,  # this step's draft tokens (verify input: the previous step's Markov output)
++    "outtok": SCRATCH,
++    "verdict": SCRATCH,
++    "anc": SCRATCH,  # verify outputs -> ``verify_outputs``
++    "dh": SCRATCH,
++    "dlog": SCRATCH,
++    "mw1": WEIGHT,
++    "mw2": WEIGHT,  # the Markov sampler's
++    "mids": SCRATCH,  # draft tokens out (the next step's dids)
++    "mids64": SCRATCH,  # the same as int64 -> ``draft_ids`` (no widening launch after the draft)
++    # the verify's Engram commit and first positions (prep writes it, the target's verify reads it: ``kernels.prep``)
++    "tcom": SCRATCH,
++    # the verify's outputs for the host, a 2-slot pair (sample.OUT_SLOT_BYTES / VER_SLOT_BYTES): ``verify_outputs``
++    "outsl": SCRATCH,
++    # the same pair in pinned host memory (the runner allocates it): the host reads the verify's outputs there, no D2H
++    "outh": SCRATCH,
++    "memb": SCRATCH,
++    "mbest": SCRATCH,
++    # each target row's sampling [T][8] (invT, top_p, seed, greedy | invTd, hasq, qsrc, seed_acc) -> ``runner._sampling``
++    "sparam": STEP,
++    "qlog": STATE,  # [MAX_REQ][5][VR] f32: this rank's draft logits of the last kernel step (its prob drafts' q)
++    "prow": SCRATCH,
++    "qids": STATE,  # [MAX_REQ][5] i32: the drafts qlog was kept for (-1 at start)
++    "rks": SCRATCH,  # the router union's task pairs (in tail.TPTRS only where the width plan allocates it)
++}
++
++# context-KV table (draft_ctx.CTPTRS)
++CTPTRS_ROLE = {
++    "aux8": SCRATCH,
++    "auxs": SCRATCH,
++    "mpw": WEIGHT,
++    "mps": WEIGHT,
++    "mnw": WEIGHT,  # main_proj (FP8 + scales), main_norm
++    "hpre": SCRATCH,
++    "hpref": SCRATCH,  # f32 [T][5120] main_proj sums (ctx v2: zero at allocation, the kernel re-zeroes it)
++    "h8": SCRATCH,
++    "hs": SCRATCH,
++    "wkv0": WEIGHT,
++    "wkv1": WEIGHT,
++    "wkv2": WEIGHT,
++    "wks0": WEIGHT,
++    "wks1": WEIGHT,
++    "wks2": WEIGHT,
++    "knw0": WEIGHT,
++    "knw1": WEIGHT,
++    "knw2": WEIGHT,  # the draft stages' wkv / kv_norm
++    "kvp": SCRATCH,
++    "rcos": STEP,
++    "rsin": STEP,
++    "kvw": STEP,  # the context rows' ring rows (the accepted target positions)
++    "ring": STEP,  # cache.pool
++    "roff": STEP,  # the draft stages' ring starts (geometry.window(layer).ring_start)
++    # (FP4 KV) the draft stages' window ring planes, E4M3 data and E8M0 scales (cache.ring_view): 0 on a BF16 pool
++    "wd0": STEP,
++    "wd1": STEP,
++    "wd2": STEP,
++    "ws0": STEP,
++    "ws1": STEP,
++    "ws2": STEP,
++    # vLLM's caches: the target rows' positions and windows
++    "rpos": STEP,
++    "kmeta": STEP,
++}
++
++
++# a layer row (step.LKEYS)
++LKEYS_ROLE = {
++    **{k: WEIGHT for k in (
++        # attention, FFN front, the next layer's attention front (weights.layer)
++        "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gatef gbias afnh afnl ahsc ahbs anw "
++        # routed experts (in place) and the shared expert plane (weights.planes)
++        "mw13 ms13 mw2 ms2 shplane "
++        # a selecting layer's indexer query / weights, its compressor; an Engram row's kv projection and gate
++        "iqw iqws iww cwkv cnw cape cwk cknw engw engws enggw"
++    ).split()},
++    **{k: STEP for k in (
++        "rcos rsin ksel knsel cplan wplan slots btab ibat ibound iplane iscale cplane ckv cscore kwd kws kmd kms"
++    ).split()},
++    **{k: SCRATCH for k in "ilog isel irow ibmax icand engemb".split()},
++    **{k: VALUE for k in "kring lflags ccap wcap cmain crpp cprow cstate bstride irpp ilw imain".split()},
++    # vLLM's caches (step.build kv_rec): the layer's sliding-window cache and its cache group's block table, its kv
++    # source's compressed cache; the block strides (bytes), the block table's words a request and log2 of the records a
++    # compressed block holds are values
++    **{k: STEP for k in "wkv wbt mkv".split()},
++    **{k: VALUE for k in "wstr wbts mstr msh istr".split()},
++}
++
++# the scorer's row width: the widest index bound a step may have -- 1M tokens at compression 1 (max_model_len of the
++# agentic deployment; the TP4 kernel's product ships 512K, the same code: a runtime stride only, the layer table's ilw /
++# bstride, a step's work follows its own bound). Only layer 20 (ratio 1) binds it; layers 2 / 8 / 14 (ratio 2) bound
++# ctx / 2. Past 8192 x 16 rows layer 20's top-512 takes a third tree level, past 8 x 8192 x 4 rows its top-2048 blocks
++# too (topk.selection_levels); index_plan.NLMAX = 3 levels hold exactly 1M, so every step's bound must stay <= ILW
++# (inputs.step_refusal).
++ILW = 1 << 20
++BCOLS = ILW // 16  # block-table columns a request (16-token pages)
++
++
++def scratch_bytes(K, nlt: int) -> dict[str, int]:
++    """Bytes of every SCRATCH buffer at the widest step; ``K``: the kernel modules (attention, front,
++    moe, head, sample_common, step), as the runner imported them; ``nlt``: target + draft layers.
++    """
++    S, FS, MS, HF = K["attention"], K["front"], K["moe"], K["head"]
++    M = K["step"]
++    T, H = T_MAX, FS.H
++    # the head's input: the bf16 rows, then (front.xh_out) their MXFP8 rows and codes
++    xh_bytes = max(T * HF.HID * 2 + HF.HID * 2, 16 * ((T + 15) // 16) * (3 * HF.HID + HF.HID // 32))
++    QV = max(S.smem_layout(T, r)["QV"] for r in S.WP.DGEOM_ALL)  # (either D geometry the width plan builds)
++    d_slots = max(256, max(S.d_geom(T, r)["ncl"] for r in S.WP.DGEOM_ALL) * S.CL)  # D's (row cluster, key segment) slots
++    tp_words = 256 * 3 * ((T * 10 + 2) // 3)  # attention.tp_allreduce: TPG * 3 words a CTA
++    G = FS.NG * FS.CL * FS.TG
++    IP = M.TK
++    level_stride = max(
++        -(-ILW // IP.SEG) * IP.KSEL,
++        -(-(ILW // 8) // IP.SEG) * IP.KBLK,
++    )
++    return {
++        # attention
++        "sel": T * 640 * 4,
++        "qkv_part": 2 * T * S.NQKV * 4,
++        "qkv": T * S.NQKV * 2,
++        "ss": nlt * S.SS_LAYER_F32 * 4,
++        "qr8": T * S.QL,
++        "qrs": T * S.QL // 32,
++        "kvn": T * S.KVD * 2,
++        "q": T * S.NQ * 2,
++        "apart": d_slots * QV * S.HD * 2,
++        "aml": d_slots * QV * 2 * 4,
++        "o8": T * S.NQ,
++        "os_": T * S.NQ // 32,
++        "y8": T * S.NWOA,
++        "ys": T * S.NWOA // 32,
++        "ypart": 256 * T * 32 * 4,
++        "out": T * S.HID * 4,
++        "opart": 256 * T * 80 * 4,
++        "tpout": tp_words * 4,
++        "x8": T * S.HID,
++        "xs": T * S.HID // 32 * 4,
++        # FFN front, MoE
++        "R": T * 4 * H * 2,
++        "y": T * H * 2,
++        "pre": T * 16,
++        "post": T * 16,
++        "comb": T * 64,
++        "Rout": T * 4 * H * 2,
++        "xn": T * H * 2,
++        "fx8": T * H,
++        "fxs": T * H // 32,
++        "part": G * 32 * 4,
++        "plog": G * FS.NE * 4 + M.plog_extra(T),  # + the plog regions that grow with the rows (step.plog_map)
++        "cand": G * FS.TOPK * 8,
++        "cands": G * FS.TOPK * 4,
++        "npre": T * 16,
++        "npost": T * 16,
++        "ncomb": T * 64,
++        "ids": T * FS.TOPK * 4,
++        "wts": T * FS.TOPK * 4,
++        # the routed picks (bf16, row * TOPK + k), then the shared expert's rows f32 (moe.moe_combine / dn_row)
++        "mout": (T * (FS.TOPK + 1) + 1) * H * 4,
++        "mid8": MS.MID8_BYTES,
++        "midc": MS.MIDC_BYTES,
++        "aRout": T * 4 * H * 2,
++        "axn": T * H * 2,
++        "anpre": T * 16,
++        "anpost": T * 16,
++        "ancomb": T * 64,
++        "tp2out": tp_words * 4,
++        "cyc": 256 * 32 * 8 * 2,
++        "y1": T * H * 2,
++        "y2": T * H * 2,
++        "iq": T * 4096 * 2,
++        "iwp": 32 * T * 32 * 4,
++        "iq_out": T * 4096,
++        "iqs_out": T * 32 * 4,
++        "iw_out": T * 32 * 4,
++        "cpart": 8
++        * T
++        * 1024
++        * 4,  # the compressor's wkv_gate K-split partials (compressor.stage_cgemm)
++        # the selection tree (M.IDX_LEVELS levels): a level's lists of (value, index) pairs a row, a level-0 list per
++        # 8192 index rows of the bound (ILW), k a list -- 2048 for layer 20's candidate blocks (topk "blk": also
++        # its dummy-row store, row T, lands there), 512 otherwise
++        # (x 2: layer 20's top-512 and top-2048 block trees run side by side, the block lists past topk.NLMAX levels)
++        "ilvl": 2 * max(M.IDX_LEVELS, M.TK.NLMAX) * (T + 1) * level_stride * 8 + 64,
++        "aux8": T * 15360,
++        "auxs": T * 480,
++        "dR": T * 4 * H * 2,
++        "dy": T * H * 2,
++        "dpre": T * 16,
++        "dpost": T * 16,
++        "dcomb": T * 64,
++        "eng8": 2 * T * 6144,  # 2 slots x up to T rows (engram._enga_share)
++        "engs": 2 * T * 192,
++        "engkv": 2 * T * 25600 * 2,   # (engentry) a slot an Engram layer
++        "engpart": 768 * 16 * 4,
++        "mroute": T * FS.TOPK * 4,
++        "mchist": M.MC_BYTES,
++        "englook": 2 * 64 * 8,
++        # step tail
++        "xh": xh_bytes,
++        "logits": T * HF.VR * 4,
++        "s0": T * 5 * 24,  # sample records
++        "s1": T * 5 * 256 * 4,
++        "s2": T * 5 * 256 * 4,
++        "s3": T * 5 * 20,
++        "prow": T * 8 * 4,
++        "sids": T * 4,
++        "outtok": T * 4,
++        "verdict": 3 * D.MAX_REQ * 4,
++        "anc": D.MAX_REQ * 4,
++        "dh": xh_bytes,
++        "dlog": T * HF.VR * 4,
++        "mids": TD_MAX * 4,
++        "mids64": TD_MAX * 8,
++        # sample.COM_*: the commit words, the target launch's start stamp, then its CTAs' exit stamps
++        "tcom": (K["sample"].COM_EXIT + K["sample"].COM_NEXIT) * 8,
++        # the router union's task pairs (front.RKS_BYTES), where the width plan allocates them
++        **({"rks": 6 * 12 * (16384 + 64)} if "rks" in K["tail"].TPTRS else {}),
++        "outsl": 2 * D.MAX_REQ * 6 * 4 + 2 * 3 * D.MAX_REQ * 4,
++        "outh": 2 * D.MAX_REQ * 6 * 4 + 2 * 3 * D.MAX_REQ * 4,  # (the runner replaces it with pinned host memory)
++        "memb": TD_MAX * 256 * 2,
++        "mbest": TD_MAX * 8,
++        # context KV
++        "hpre": T * H * 2,
++        "hpref": T * H * 4,
++        "h8": T * H,
++        "hs": T * 160,
++        "kvp": 3 * T * 512 * 2,
++        # handoff counters, stamps
++        "cnt": (nlt * M.LCB // 4 + 64) * 4 + 1024,
++    }
++
++
++def check_catalog(K) -> list[str]:
++    """Names the kernel's tables hold that this catalog does not classify (empty when in sync)."""
++    M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
++    miss = [f"FPTRS {n}" for n in M.FPTRS if n not in FPTRS_ROLE]
++    miss += [f"ATAB {n}" for n in M.ATAB if n not in ATAB_ROLE]
++    miss += [f"TPTRS {n}" for n in ST.TPTRS if n not in TPTRS_ROLE]
++    miss += [f"CTPTRS {n}" for n in CX.CTPTRS if n not in CTPTRS_ROLE]
++    miss += [f"LKEYS {n}" for n in M.LKEYS if n not in LKEYS_ROLE]
++    return miss
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/code_objects.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/code_objects.py
+new file mode 100644
+index 0000000..03c5ed6
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/code_objects.py
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at cb55b491b, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/runtime/code_objects.py
++"""A compiled FlyDSL launcher's code objects: the ELF objects of the binary a
++launcher compiled last, read through FlyDSL's MLIR bindings (`_last_compiled`,
++its module text `_ir_text`: FlyDSL keeps no public handle on them). A reader
++right after a compile reads that compile's code objects and no other
++specialization's."""
++
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import gpu
++
++
++class CodeObjectError(RuntimeError):
++    """A compiled binary the reader cannot find or read."""
++
++
++def code_objects(module_text: str) -> list[bytes]:
++    """Every object of every `gpu.binary` of a compiled module, each an ELF
++    code object; raises if there is none."""
++    out = []
++
++    def visit(op):
++        if op.name == "gpu.binary":
++            for obj in ir.ArrayAttr(op.attributes["objects"]):
++                out.append(gpu.ObjectAttr(obj).object)
++        return ir.WalkResult.ADVANCE
++
++    with ir.Context() as ctx:
++        ctx.enable_multithreading(False)
++        ctx.load_all_available_dialects()
++        ir.Module.parse(module_text).operation.walk(visit)
++    if not out:
++        raise CodeObjectError("no gpu.binary object in the compiled module")
++    for obj in out:
++        if not isinstance(obj, (bytes, bytearray)) or not obj.startswith(b"\x7fELF"):
++            raise CodeObjectError("a gpu.binary object is not an ELF code object")
++    return [bytes(obj) for obj in out]
++
++
++def launcher_code_objects(launcher) -> list[bytes]:
++    """`code_objects` of a launcher's last compiled artifact. Raises if the
++    launcher compiled none: an unread binary must not pass for a clean one."""
++    last = getattr(launcher, "_last_compiled", None)
++    if last is None:
++        raise CodeObjectError(f"{launcher!r}: no compiled binary to read")
++    return code_objects(last[1]._ir_text)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+new file mode 100644
+index 0000000..f93c458
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+@@ -0,0 +1,316 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/config.py
++# atom/mono/runtime/deployment.py
++"""The one deployment the gfx1250 single-launch step is built for, and why a
++deployment cannot run it.
++
++DeepSeek-V4.1-Flash at TP4, one request a step, with DSpark and 5 draft tokens
++(a verify of 6 rows), contexts up to 1M tokens, the `fp8_ds_mla` KV cache, the FP8 indexer cache and the FlyDSL MXFP4
++routed experts. Three refusals, each None or the first reason:
++
++- `config_refusal`: the serving configuration and the checkpoint's dimensions,
++  from the config alone (no GPU, no FlyDSL);
++- `device_refusal`: the process's environment;
++- `admission_refusal`: what the built code objects ask of the device.
++
++The kernels of a step wait for each other and for their TP peers, so every
++rank must take the same verdict (`peer_memory.tp_agree`) before it launches.
++"""
++
++import os
++from collections.abc import Callable, Iterable, Sequence
++from typing import Any
++
++from .kernels import dims as D
++
++TP = D.TP
++SPEC_TOKENS = D.DSPARK_W
++ROWS_PER_REQ = D.ROWS_PER_REQ
++MAX_REQUESTS = 1
++"""Requests a step: the kernels are built for concurrency 1 (their buffers'
++capacity, `dims.MAX_REQ`, is wider)."""
++MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
++NL, NDR = D.LAYERS, D.DRAFT_LAYERS
++
++ARCH = "gfx1250"
++KV_CACHE_DTYPES = ("auto", "fp8", "fp8_ds_mla", "nvfp4_ds_mla")
++"""`--kv-cache-dtype` values the step is built for: those that resolve to the
++`fp8_ds_mla` record on ROCm, and the `nvfp4_ds_mla` family."""
++INDEXER_KV_DTYPES = (None, "auto", "fp8")
++"""Indexer cache dtypes that are FP8 rows on gfx1250 ("auto" resolves to them;
++the binding checks the cache's 132-byte rows)."""
++MOE_BACKEND = "aiter_flydsl_mxfp4_bf16"
++"""AITER's FlyDSL MXFP4 experts: gate/up-interleaved, shuffled w13, the layout
++the step reads in place."""
++REJECTION_METHODS = ("block", "synthetic")
++"""Block verification, or acceptance at synthetic rates (a benchmark's
++throughput measurement): the step's verify stage does both, the second for the
++curve `forced_acceptance` takes."""
++DRAFT_SAMPLE_METHODS = ("greedy", "probabilistic")
++
++# The checkpoint's dimensions the kernels are compiled for (`kernels/dims.py`):
++# (hf text config attribute, value).
++MODEL_DIMS: tuple[tuple[str, Any], ...] = (
++    ("hidden_size", D.HID),
++    ("num_hidden_layers", D.LAYERS),
++    ("num_attention_heads", D.Q_HEADS),
++    ("head_dim", D.KV_DIM),
++    ("q_lora_rank", D.Q_RANK),
++    ("vocab_size", D.VOCAB),
++    ("moe_intermediate_size", D.MOE_INTER),
++    ("n_routed_experts", D.EXPERTS),
++    ("num_experts_per_tok", D.TOPK),
++    ("hc_mult", D.HC),
++    ("index_n_heads", D.INDEX_HEADS),
++    ("index_head_dim", D.INDEX_DIM),
++    ("index_topk", 512),
++    ("sliding_window", 128),
++    ("qk_rope_head_dim", 64),
++    ("num_nextn_predict_layers", D.DRAFT_LAYERS),
++    ("dspark_n_routed_experts", D.DRAFT_EXPERTS),
++    ("dspark_num_experts_per_tok", D.DRAFT_TOPK),
++    ("dspark_block_size", D.DSPARK_W),
++    ("dspark_markov_rank", 256),
++    ("candidate_block_size", 8),
++    ("hc_sinkhorn_iters", 20),
++    ("n_shared_experts", 1),
++    ("routed_scaling_factor", 1.5),
++    ("swiglu_limit", 10.0),
++    ("scoring_func", "sqrtsoftplus"),
++    ("rms_norm_eps", D.RMS_EPS),
++)
++COMPRESS_RATIOS = (0, 0) + (2,) * 18 + (1,) * 20 + (0,) * D.DRAFT_LAYERS
++KV_SOURCE_LAYERS = (2, 8, 14, 20)
++INDEX_SOURCE_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
++ENGRAM_LAYERS = (1, 14)
++DSPARK_TARGET_LAYERS = (37, 38, 39)
++
++
++class AcceptanceCurve(ValueError):
++    """Synthetic acceptance rates the step's verify stage does not hold."""
++
++
++def forced_acceptance(rates: Sequence[float] | None) -> tuple[int, float] | None:
++    """vLLM's synthetic acceptance (`SpeculativeConfig.synthetic_acceptance_rates`:
++    per-position unconditional rates, which `synthetic_acceptance_length`
++    resolves to) as the verify stage's two words `(nf, fr)`: draft p is accepted
++    with conditional rate 1 for p < nf, fr at p = nf and 0 past it. That is the
++    minimum-variance schedule of an acceptance length; any other curve raises
++    `AcceptanceCurve`. None (real verification) gives None."""
++    if rates is None:
++        return None
++    rates = [float(r) for r in rates]
++    if len(rates) != SPEC_TOKENS:
++        raise AcceptanceCurve(
++            f"synthetic acceptance over {len(rates)} positions (the step verifies "
++            f"{SPEC_TOKENS} drafts)"
++        )
++    cond = [r / prev if prev > 0.0 else 0.0 for r, prev in zip(rates, [1.0, *rates[:-1]])]
++    nf = 0
++    while nf < SPEC_TOKENS and cond[nf] >= 1.0:
++        nf += 1
++    fr = cond[nf] if nf < SPEC_TOKENS else 0.0
++    if not 0.0 <= fr < 1.0 or any(c != 0.0 for c in cond[nf + 1 :]):
++        raise AcceptanceCurve(
++            f"synthetic acceptance rates {rates} (the step takes 1 .. 1, f, 0 .. 0: "
++            "an acceptance length)"
++        )
++    return nf, fr
++
++
++def _acceptance_refusal(spec: Any) -> str | None:
++    if spec is None or spec.rejection_sample_method != "synthetic":
++        return None
++    try:
++        forced_acceptance(spec.synthetic_acceptance_rates)
++    except AcceptanceCurve as err:
++        return str(err)
++    return None
++
++
++def first_refusal(checks: Iterable[tuple[bool, str]]) -> str | None:
++    """The reason of the first `(ok, reason)` that is not ok, or None."""
++    for ok, reason in checks:
++        if not ok:
++            return reason
++    return None
++
++
++def model_refusal(text_config: Any) -> str | None:
++    """Why the checkpoint is not the one the kernels are compiled for, or None.
++    `text_config`: the HF text config (`hf_config`, or its `text_config`)."""
++    checks = [
++        (
++            getattr(text_config, name, None) == value,
++            f"{name} {getattr(text_config, name, None)} (the step is built for {value})",
++        )
++        for name, value in MODEL_DIMS
++    ]
++    for name, value in (
++        ("compress_ratios", COMPRESS_RATIOS),
++        ("kv_source_layer_ids", KV_SOURCE_LAYERS),
++        ("index_source_layer_ids", INDEX_SOURCE_LAYERS),
++        ("engram_layer_ids", ENGRAM_LAYERS),
++        ("dspark_target_layer_ids", DSPARK_TARGET_LAYERS),
++    ):
++        got = getattr(text_config, name, None)
++        checks.append(
++            (
++                got is not None and tuple(got) == value,
++                f"{name} {got} (the step is built for {list(value)})",
++            )
++        )
++    return first_refusal(checks)
++
++
++def config_refusal(vllm_config: Any, text_config: Any) -> str | None:
++    """Why this deployment cannot run the single-launch step, or None. Read
++    from the configuration alone, so every TP rank reaches the same verdict."""
++    par = vllm_config.parallel_config
++    spec = vllm_config.speculative_config
++    cache = vllm_config.cache_config
++    attention = vllm_config.attention_config
++    kernel = vllm_config.kernel_config
++    model = vllm_config.model_config
++    method = None if spec is None else spec.method
++    checks = [
++        (
++            par.tensor_parallel_size == TP,
++            f"tensor parallel size {par.tensor_parallel_size} (the step is TP{TP})",
++        ),
++        (
++            par.pipeline_parallel_size == 1
++            and par.data_parallel_size == 1
++            and par.prefill_context_parallel_size == 1
++            and par.decode_context_parallel_size == 1,
++            "pipeline, data or context parallelism",
++        ),
++        (not par.enable_expert_parallel, "expert parallelism"),
++        (
++            not getattr(par, "enable_batch_sharded_sampling", False),
++            "batch-sharded sampling",
++        ),
++        (
++            cache.cache_dtype in KV_CACHE_DTYPES,
++            f"KV cache dtype {cache.cache_dtype} (the step reads fp8_ds_mla or "
++            "nvfp4_ds_mla records)",
++        ),
++        (
++            attention.indexer_kv_dtype in INDEXER_KV_DTYPES,
++            f"indexer cache dtype {attention.indexer_kv_dtype} (the step reads FP8 "
++            "index rows)",
++        ),
++        (
++            not attention.indexer_sparse_logits,
++            "indexer_sparse_logits (the step scores its own index rows)",
++        ),
++        (
++            kernel.moe_backend == MOE_BACKEND,
++            f"MoE backend {kernel.moe_backend} (the step reads the experts of "
++            f"--moe-backend {MOE_BACKEND} in place)",
++        ),
++        (method == "dspark", f"speculative method {method} (the step drafts with DSpark)"),
++        (
++            spec is None or spec.num_speculative_tokens == SPEC_TOKENS,
++            f"{getattr(spec, 'num_speculative_tokens', None)} speculative tokens "
++            f"(the step verifies {SPEC_TOKENS})",
++        ),
++        (
++            spec is None or not spec.enable_adaptive_verification,
++            "adaptive verification (a request's verify is all "
++            f"{ROWS_PER_REQ} rows)",
++        ),
++        (
++            spec is None or spec.rejection_sample_method in REJECTION_METHODS,
++            f"rejection method {getattr(spec, 'rejection_sample_method', None)} "
++            f"(the step verifies with {' or '.join(REJECTION_METHODS)})",
++        ),
++        (_acceptance_refusal(spec) is None, _acceptance_refusal(spec) or ""),
++        (
++            spec is None or spec.draft_sample_method in DRAFT_SAMPLE_METHODS,
++            f"draft sample method {getattr(spec, 'draft_sample_method', None)}",
++        ),
++        (getattr(vllm_config, "lora_config", None) is None, "LoRA adapters"),
++        (getattr(vllm_config, "watermark_config", None) is None, "watermarking"),
++        (
++            not (
++                getattr(model, "enable_trace_replay", False)
++                or getattr(model, "return_sampling_mask", False)
++                or getattr(model, "use_fp64_gumbel", False)
++            ),
++            "trace replay, sampling masks or fp64 Gumbel noise",
++        ),
++    ]
++    why = first_refusal(checks)
++    return why if why is not None else model_refusal(text_config)
++
++
++def device_refusal(environ: Any = None) -> str | None:
++    """Why the process's environment cannot run the step, from what is known
++    before anything is built, or None. What the built code objects ask of the
++    device is `admission_refusal`.
++
++    A CU mask is refused here: the launch's clusters of `dims.CL` CTAs do not
++    dispatch on a masked device, while the runtime and the occupancy query
++    still report the unmasked one."""
++    environ = os.environ if environ is None else environ
++    mask = environ.get("HSA_CU_MASK", "").strip()
++    if mask:
++        return (
++            f"HSA_CU_MASK={mask} (a masked device does not dispatch the step's "
++            f"clusters of {D.CL})"
++        )
++    return None
++
++
++Binary = tuple[bytes, str, int, int, int, int]
++"""`(elf, symbol, grid, threads, dynamic LDS bytes, cluster)` of one kernel."""
++
++
++def admission_refusal(
++    binaries: Sequence[Binary],
++    gcn_arch_name: str,
++    wave_size: int,
++    compute_units: int,
++    blocks_per_cu: Callable[[bytes, str, int, int], int],
++    code_object_target: Callable[[bytes], tuple[str | None, int | None]],
++) -> str | None:
++    """Why the device cannot run the step's built code objects, or None.
++
++    The step is `dims.CTAS` persistent CTAs that wait for each other through a
++    device-wide counter. A device that cannot keep all of them resident makes
++    every hand-off run out its poll, and the results are wrong; such a device
++    keeps vLLM's regular path. Asked of the code object and the runtime: the
++    code object's ISA and wave width against the device's, and the CTAs of the
++    loaded kernel the device keeps resident (HIP occupancy a CU, over whole
++    clusters of CUs)."""
++    device_isa = str(gcn_arch_name).split(":")[0]
++    for elf, symbol, grid, threads, dyn_smem, cluster in binaries:
++        isa, wave = code_object_target(elf)
++        if isa is not None and isa != device_isa:
++            return f"code object built for {isa}, device is {device_isa}"
++        if wave is not None and wave != wave_size:
++            return f"code object is wave{wave}, device wave size {wave_size}"
++        try:
++            per_cu = blocks_per_cu(elf, symbol, threads, dyn_smem)
++        except (RuntimeError, OSError) as err:
++            return f"the runtime cannot load {symbol} on this device: {err}"
++        resident = (int(compute_units) // cluster) * cluster * per_cu
++        if resident < grid:
++            return (
++                f"device holds {resident} of the step's {grid} CTAs "
++                f"({compute_units} CUs, {per_cu} CTA a CU at {dyn_smem} B dynamic "
++                f"LDS, whole clusters of {cluster}): a device-wide hand-off would "
++                "wait for CTAs that cannot be resident"
++            )
++    return None
++
++
++def step_rows_served(rows: int, num_reqs: int) -> bool:
++    """A decode step the step kernel takes: whole requests of `ROWS_PER_REQ`
++    rows (the anchor and its drafts), at most `MAX_REQUESTS`."""
++    return 0 < rows <= MAX_ROWS and rows == num_reqs * ROWS_PER_REQ
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/device_query.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/device_query.py
+new file mode 100644
+index 0000000..3c68ef3
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/device_query.py
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at cb55b491b, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/device_query.py
++# atom/mono/runtime/compile.py
++"""What the device gate asks the runtime instead of assuming: the target ISA and wave width the step's code object
++was built for (read from the code object) and how many CTAs of the step the device keeps resident (HIP occupancy of the
++loaded code object). No sysfs path and no device constant.
++"""
++
++import ctypes
++
++
++_HIP_SONAMES = ("libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6")
++
++
++def _load(sonames):
++    for name in sonames:
++        try:
++            return ctypes.CDLL(name)
++        except OSError:
++            continue
++    raise OSError(f"none of {sonames} loads")
++
++
++
++def _note_uint(elf: bytes, key: bytes, optional: bool = False) -> int | None:
++    """The kernel metadata's unsigned value under ``key`` (msgpack)."""
++    at = elf.find(key)
++    if at < 0:
++        if optional:
++            return None
++        raise RuntimeError(f"no {key.decode()} in the code object")
++    v = elf[at + len(key) :]
++    if v[0] < 0x80:  # positive fixint
++        return v[0]
++    width = {0xCC: 1, 0xCD: 2, 0xCE: 4, 0xCF: 8}.get(v[0])
++    if width is None:
++        raise RuntimeError(f"unexpected msgpack tag {v[0]:#x} for {key.decode()}")
++    return int.from_bytes(v[1 : 1 + width], "big")
++
++
++def scratch_bytes(elf: bytes) -> int:
++    """A code object's scratch (private segment) bytes a lane that its code
++    addresses: a private segment counts only with VGPRs spilled. A code object
++    without the spill count counts its private segment as used."""
++    n = _note_uint(elf, b".private_segment_fixed_size")
++    spilled = _note_uint(elf, b".vgpr_spill_count", optional=True)
++    return n if n and spilled != 0 else 0
++
++
++def _str_after(elf: bytes, key: bytes) -> str | None:
++    """The msgpack str value that follows ``key`` in the code object's metadata, or None."""
++    at = elf.find(key)
++    if at < 0:
++        return None
++    v = elf[at + len(key) :]
++    if 0xA0 <= v[0] <= 0xBF:  # fixstr
++        n, v = v[0] & 0x1F, v[1:]
++    elif v[0] == 0xD9:  # str8
++        n, v = v[1], v[2:]
++    elif v[0] == 0xDA:  # str16
++        n, v = int.from_bytes(v[1:3], "big"), v[3:]
++    else:
++        return None
++    return v[:n].decode(errors="replace")
++
++
++def entry_symbol(elf: bytes) -> str:
++    """The kernel's HIP entry name (its ``.symbol``, without the descriptor's ``.kd``)."""
++    name = _str_after(elf, b".symbol")
++    if name is None:
++        raise RuntimeError("no .symbol in the code object")
++    return name.removesuffix(".kd")
++
++
++def code_object_target(elf: bytes) -> tuple[str | None, int | None]:
++    """``(isa, wave)`` a code object was built for: its ISA name (``amdhsa.target``'s processor, without feature
++    suffixes: "gfx1250") and the wave width of its kernel (``.wavefront_size``); None for one it does not say.
++    """
++    target = _str_after(elf, b"amdhsa.target")
++    # "amdgcn-amd-amdhsa--gfx1250:sramecc+": the processor follows the triple's fourth '-' (and may itself hold a '-':
++    # "gfx1250-strict")
++    isa = None
++    if target is not None and target.count("-") >= 4:
++        isa = target.split("-", 4)[-1].split(":")[0]
++    return isa, _note_uint(elf, b".wavefront_size", optional=True)
++
++
++def blocks_per_cu(elf: bytes, symbol: str, threads: int, dyn_smem: int) -> int:
++    """How many CTAs of ``threads`` threads and ``dyn_smem`` bytes of dynamic LDS the loaded code object ``elf``'s
++    kernel ``symbol`` keeps resident on one CU (hipModuleOccupancyMaxActiveBlocksPerMultiprocessor). Raises when the
++    runtime cannot load the code object or answer."""
++    hip = _load(_HIP_SONAMES)
++    vp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
++    hip.hipModuleLoadData.argtypes = [ctypes.POINTER(vp), vp]
++    hip.hipModuleGetFunction.argtypes = [ctypes.POINTER(vp), vp, ctypes.c_char_p]
++    hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor.argtypes = [
++        ip,
++        vp,
++        ctypes.c_int,
++        ctypes.c_size_t,
++    ]
++    hip.hipModuleUnload.argtypes = [vp]
++    module, function, active = vp(), vp(), ctypes.c_int()
++    buf = ctypes.create_string_buffer(elf, len(elf))
++    status = hip.hipModuleLoadData(ctypes.byref(module), buf)
++    if status:
++        raise RuntimeError(f"hipModuleLoadData: error {status}")
++    try:
++        status = hip.hipModuleGetFunction(
++            ctypes.byref(function), module, symbol.encode()
++        ) or hip.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
++            ctypes.byref(active), function, threads, dyn_smem
++        )
++        if status:
++            raise RuntimeError(f"hip module occupancy: error {status}")
++        return active.value
++    finally:
++        hip.hipModuleUnload(module)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+new file mode 100644
+index 0000000..556e26f
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/inputs.py
+@@ -0,0 +1,264 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/{inputs,step_plans,step_prep}.py
++"""A step's inputs, in the step buffers of `tables.StepTables`.
++
++The step's preparation launch (`kernels/prep.py`) writes them on the device.
++`fill_step` defines them: the same values as tensor operations, the reference
++check mode and the tests hold that launch against. `SamplingRows` is the host
++side: each row's sampling words from its request's parameters, staged in
++page-locked memory the launch reads.
++
++A request has `ROWS` rows at consecutive positions: its last sampled token,
++then its `ROWS - 1` drafts. Row j's logits verify draft j + 1; the last row
++samples the bonus token.
++"""
++
++import numpy as np
++import torch
++
++from . import buffers
++from .config import ROWS_PER_REQ as ROWS
++from .kernels import dims as D
++from .weights import MonoUnsupported
++
++T = buffers.T_MAX
++ILW = buffers.ILW
++RATIOS = (1, 2)
++# forced acceptance's marker in a request's bonus row (`kernels.sample`): that
++# row verifies no draft, so its words 5..7 are free
++SIM_MAGIC = 0x53494D41
++# the sampling row whose word 7 is the step's output slot, past every served row (`kernels.sample.OUT_SLOT_ROW`), and
++# the rows of the sampling words (`kernels.sample.SP_ROWS`): the runner checks both against the kernel's
++OUT_SLOT_ROW = 47 if D.SERVE_MAX_ROWS < 48 else D.SERVE_MAX_ROWS
++SP_ROWS = max(T, OUT_SLOT_ROW + 1)
++INT64_MIN = -(1 << 63)
++NGRAM = 4  # Engram's n-gram: a row's token and the 3 before it (`kernels.engram.NGR`)
++SNAP_BLOCKED, SNAP_NO_LOOKUP = -1, -2  # a snapshot word that blocks the n-gram; a row that looks nothing up
++
++
++def step_refusal(rows: int, end: int, table_words: int) -> str | None:
++    """Why the kernel does not take a step of `rows` rows whose furthest
++    position is `end - 1`, with block tables of `table_words` blocks a
++    request; None when it does. Identical on every rank."""
++    if rows <= 0 or rows % ROWS or rows > T:
++        return f"{rows} rows (whole requests of {ROWS}, at most {T})"
++    if end > ILW:
++        return f"context of {end} tokens (the index scorer holds {ILW})"
++    if -(-end // (1 << D.WBLK_SH)) > table_words:
++        return f"position {end - 1} is past the window block table ({table_words} blocks)"
++    return None
++
++
++def _plan(plan: torch.Tensor, keep: torch.Tensor, rows4: torch.Tensor) -> None:
++    """The kept rows of `rows4` [n][4], in order, at the head of `plan`
++    ([T x 4] flat); every other row -1 (the kernel skips a negative position).
++    Fixed shapes: a stable sort moves the kept rows first."""
++    n = rows4.shape[0]
++    order = torch.sort((~keep).to(torch.int8), stable=True).indices
++    out = torch.where(keep[order][:, None], rows4[order], rows4.new_full((), -1))
++    plan.view(T, 4)[:n].copy_(out)
++    plan.view(T, 4)[n:].fill_(-1)
++
++
++def engram_snapshot(
++    positions: torch.Tensor,
++    input_ids: torch.Tensor,
++    table_rows: torch.Tensor,
++    lookback: torch.Tensor,
++    token_map: torch.Tensor,
++    pad_id: int,
++    dead_token: int,
++) -> torch.Tensor:
++    """Engram's lookback snapshot `[rows, NGRAM]` int64: column k is the
++    compressed id of the token k before the row's own (vLLM's
++    `NgramHashState.forward`, before its hashing; the target entry hashes the
++    snapshot and looks the rows up).
++
++    A request's rows are consecutive positions, so the token k back is the
++    step's own for k up to the row's place in its request, then column
++    k - place - 1 of the request's `lookback` row (`[requests, depth]`, -1: not
++    held). `SNAP_BLOCKED` where the position is before the request's first or
++    the token is the image token `dead_token` (the n-gram is blocked from
++    there on); `pad_id` where the window does not hold the token. A row whose
++    own token is the image token is `SNAP_NO_LOOKUP`: its Engram output is
++    zero, as its masked gate's.
++    """
++    rows = positions.numel()
++    pos = positions.to(torch.int64)
++    ids = input_ids.reshape(-1).to(torch.int64)
++    req = table_rows.to(torch.int64)
++    row = torch.arange(rows, device=pos.device)
++    local = row % ROWS
++    depth = lookback.shape[1]
++    out = torch.empty(rows, NGRAM, dtype=torch.int64, device=pos.device)
++    for k in range(NGRAM):
++        own = local >= k
++        col = k - 1 - local
++        held = lookback[req, col.clamp(0, depth - 1)].to(torch.int64)
++        known = ~own & (col < depth) & (held >= 0)
++        token = torch.where(own, ids[(row - k).clamp_min(0)], held.clamp_min(0))
++        value = token_map[token].to(torch.int64)
++        value = torch.where(token == dead_token, SNAP_BLOCKED, value)
++        value = torch.where(own | known, value, pad_id)
++        out[:, k] = torch.where(pos < k, SNAP_BLOCKED, value)
++    out[:, 0] = torch.where(ids == dead_token, SNAP_NO_LOOKUP, out[:, 0])
++    return out
++
++
++def fill_step(
++    S: dict,
++    scratch: dict,
++    positions: torch.Tensor,
++    input_ids: torch.Tensor,
++    table_rows: torch.Tensor,
++    state_tables: dict,
++    draft_rope: torch.Tensor,
++    lookback: torch.Tensor,
++    token_map: torch.Tensor,
++    pad_id: int,
++    dead_token: int,
++    extra_write: int = ROWS - 1,
++) -> None:
++    """One step's device inputs, but for its sampling words (`SamplingRows`).
++
++    Args:
++        S: `StepTables.step`.
++        scratch: the runner's scratch (`cnt`, `ss`, `mbest` restart a step).
++        positions: `[rows]` each row's position.
++        input_ids: `[rows]` each row's token.
++        table_rows: `[rows]` each row's request: its row of the block tables
++            (vLLM's `token_to_req_indices`).
++        state_tables: kv source layer -> its compressor state cache's block
++            table `[requests, blocks]`: a request's ring is its first block.
++        draft_rope: the draft layers' RoPE table (`cos_sin_cache`).
++        lookback, token_map, pad_id, dead_token: as `engram_snapshot`.
++        extra_write: positions past a compression group a step may rewrite
++            (the speculative tokens).
++    """
++    rows = positions.numel()
++    req = rows // ROWS
++    pos = positions.to(torch.int64)
++    pos32 = pos.to(torch.int32)
++    ids = input_ids.reshape(-1).to(torch.int32)
++    breq = table_rows.to(torch.int32)
++    S["rpos"][:rows].copy_(pos)
++    S["tids"][:rows].copy_(ids)
++    S["dids"][: req * (ROWS - 1)].copy_(ids.view(req, ROWS)[:, 1:].reshape(-1))
++    # a row's window: positions max(p - WINDOW + 1, 0) .. p, through its request's block-table row
++    first = (pos32 - (D.WINDOW - 1)).clamp_min(0)
++    meta = S["kmeta"].view(T, 4)
++    meta[:rows].copy_(torch.stack([first, pos32 - first + 1, breq, torch.zeros_like(breq)], 1))
++    meta[rows:].zero_()  # pad rows: no window
++    S["ibat"][:rows].copy_(breq)
++    S["ibat"][rows:].fill_(-1)
++    # the draft context's RoPE rows: the table's row at each position
++    cs = draft_rope.index_select(0, pos)
++    half = D.RCS // 2
++    S["ctx_rcos"].view(T, half)[:rows].copy_(cs[:, :half])
++    S["ctx_rsin"].view(T, half)[:rows].copy_(cs[:, half:])
++    # the visible compressed rows and the compress / write plans of each ratio: [row, request, position, window_len]
++    j = torch.arange(rows, device=pos.device, dtype=torch.int32) % ROWS
++    end = pos32 - j + ROWS  # the request's end: its rows are consecutive positions
++    row = torch.arange(rows, device=pos.device, dtype=torch.int32)
++    for r in RATIOS:
++        S[f"ibound{r}"][:rows].copy_((pos32 + 1) // r)
++        rows4 = torch.stack([row, breq, pos32, (r - 1 - j).clamp_min(0)], 1)
++        _plan(S[f"cplan{r}"], (pos32 + 1) % r == 0, rows4)
++        _plan(S[f"wplan{r}"], pos32 + r + extra_write >= end, rows4)
++    for layer, table in state_tables.items():
++        S[f"slots{layer}"][:req].copy_(table[:req, 0].to(torch.int32))
++    S["snap"].view(T, NGRAM)[:rows].copy_(
++        engram_snapshot(positions, input_ids, table_rows, lookback, token_map, pad_id, dead_token)
++    )
++    # the launch counts / maxes into these: they restart a step
++    scratch["cnt"].zero_()
++    scratch["ss"].zero_()
++    scratch["mbest"].view(torch.int64).fill_(INT64_MIN)
++
++
++class SamplingRows:
++    """The step's sampling words `[SP_ROWS][8]` (`kernels.sample.SPW`): invT f32,
++    top_p f32, seed i32, greedy i32 | draft invT f32, hasq i32, qsrc i32,
++    seed_acc i32, staged in a pinned buffer for a non-blocking copy.
++
++    A request's rows share its sampling. Temperature 0 is the argmax and the
++    argmax match; else the drafts are sampled from q (logits / temperature)
++    and verified against p (the top-p set) by the probability ratio. q is the
++    kernel's own of the last launch when that launch drew the request's
++    drafts (`hasq`, its row there `qsrc`), else the one-hot rule.
++    """
++
++    def __init__(self, forced: tuple[int, float] | None = None) -> None:
++        self.forced = forced
++        self.step_no = 0
++        self.drafted: dict[str, int] = {}  # request id -> its row of the last launch
++        self.seeded: dict[str, int] = {}  # request id -> its steps so far (this step's requests only)
++        self.pinned = torch.empty(SP_ROWS, 8, dtype=torch.float32, pin_memory=torch.cuda.is_available())
++
++    def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
++        """Stages the words of this step's requests (in batch order).
++        `seeds[i]`: the request's own seed, None for the step counter's.
++        `draft_temperatures`: the temperature each request's drafts are
++        sampled at (vLLM's `draft_temperature_scale` times its own; None: its
++        own). The verify weighs a draft by the q it was drawn from, so any
++        value keeps the output distribution."""
++        req = len(req_ids)
++        n = req * ROWS
++        if n > T:
++            raise MonoUnsupported(f"{req} requests")
++        temps = np.asarray(temperatures, dtype=np.float32)[:req]
++        greedy = temps == 0
++        inv_t = np.where(greedy, 1.0, 1.0 / np.maximum(temps, 1e-6)).astype(np.float32)
++        drafts = temps if draft_temperatures is None else np.asarray(draft_temperatures, dtype=np.float32)[:req]
++        if ((drafts == 0) != greedy).any():
++            raise MonoUnsupported("greedy drafts for a sampled request")
++        inv_td = np.where(greedy, 1.0, 1.0 / np.maximum(drafts, 1e-6)).astype(np.float32)
++        sp = np.zeros((SP_ROWS, 8), dtype=np.float32)
++        ints = sp.view(np.int32)
++        sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
++        ints[:, 3] = 1  # rows past the batch: greedy
++        sp[:n, 0] = np.repeat(inv_t, ROWS)
++        sp[:n, 4] = np.repeat(inv_td, ROWS)
++        sp[:n, 1] = np.repeat(np.where(greedy, 1.0, np.asarray(top_ps, dtype=np.float32)[:req]), ROWS)
++        ints[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS)
++        ints[:n, 5] = np.repeat([int(r in self.drafted) for r in req_ids], ROWS)
++        ints[:n, 6] = np.repeat([self.drafted.get(r, 0) for r in req_ids], ROWS)
++        self.step_no += 1
++        # a seeded request draws the same noise on every run: its seed and its own step count replace the launch count
++        self.seeded = {r: self.seeded.get(r, 0) + 1 for r in req_ids}
++        base = np.array(
++            [
++                self.step_no
++                if seeds is None or seeds[i] is None
++                else (int(seeds[i]) * 0x1000193 + self.seeded[r]) & 0x7FFFFFFF
++                for i, r in enumerate(req_ids)
++            ],
++            dtype=np.int64,
++        )
++        rr = np.repeat(np.arange(req, dtype=np.int64), ROWS)
++        b = np.repeat(base, ROWS)
++        ints[:n, 2] = ((b * 0x9E3779B1 + rr * 0x85EBCA77) & 0x7FFFFFFF).astype(np.int32)
++        ints[:n, 7] = ((b * 0xC2B2AE35 + rr * 0x27D4EB2F + 0x165667B1) & 0x7FFFFFFF).astype(np.int32)
++        ints[OUT_SLOT_ROW, 7] = out_slot
++        if self.forced is not None:
++            bonus = slice(ROWS - 1, n, ROWS)
++            ints[bonus, 5] = SIM_MAGIC
++            ints[bonus, 6] = self.forced[0]
++            sp[bonus, 7] = np.float32(self.forced[1])
++        self.pinned.numpy()[:] = sp
++        self._next = {r: i for i, r in enumerate(req_ids)}
++
++    def launched(self) -> None:
++        """The launch drew these requests' next drafts and kept their q."""
++        self.drafted = self._next
++
++    def forget(self, req_ids=None) -> None:
++        """Another path drew these requests' (None: every request's) next
++        drafts: their verification has no kernel q."""
++        if req_ids is None:
++            self.drafted = {}
++        for r in req_ids or ():
++            self.drafted.pop(r, None)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/numa_opt_out.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/numa_opt_out.py
+new file mode 100644
+index 0000000..e0de062
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/numa_opt_out.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/numa_opt_out.py
++"""NUMA-balancing opt-out of the worker process that runs the gfx1250 step.
++
++The driver tracks a process's GPU-mapped host memory (page-locked buffers)
++through MMU notifiers. The kernel's automatic NUMA balancing scan marks those
++pages inaccessible to sample them; the notifier then takes every GPU queue of
++the process away until a worker revalidates it, a few milliseconds each time,
++several times a second, and the persistent step kernel of every rank waits.
++The pages are pinned, so the scan migrates nothing.
++
++The scan skips memory whose policy is not the default one. `MPOL_LOCAL` places
++pages as the default does, so the worker takes it as its task policy. The
++host's `kernel.numa_balancing=0` does the same for every process and needs no
++capability.
++"""
++
++import ctypes
++import platform
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++NUMA_BALANCING = "/proc/sys/kernel/numa_balancing"
++# the memory-policy syscalls (glibc exports neither): (set_mempolicy, get_mempolicy)
++SYSCALLS = {"x86_64": (238, 239), "aarch64": (237, 236)}
++MPOL_DEFAULT, MPOL_LOCAL = 0, 4
++
++
++def balancing_on(path: str) -> bool:
++    """Whether the host's automatic NUMA balancing is on (unreadable: off)."""
++    try:
++        with open(path) as f:
++            return f.read().strip() not in ("", "0")
++    except OSError:
++        return False
++
++
++def opt_out_of_numa_balancing(syscall=None, machine: str | None = None) -> bool:
++    """Sets `MPOL_LOCAL` as the calling thread's memory policy when NUMA
++    balancing is on and the policy is the default one (an operator's policy,
++    `numactl`, is kept). Threads and processes started afterwards inherit it.
++    Returns whether it set the policy.
++
++    In a container the default seccomp profile refuses the calls without
++    `CAP_SYS_NICE`; that only warns, and the host setting is the way.
++    `syscall` and `machine` stand in for libc's and the platform's in tests.
++    """
++    numbers = SYSCALLS.get(machine or platform.machine())
++    if numbers is None or not balancing_on(NUMA_BALANCING):
++        return False
++    try:
++        if syscall is None:
++            libc = ctypes.CDLL(None, use_errno=True)
++            libc.syscall.restype = ctypes.c_long
++            syscall = libc.syscall
++        mode = ctypes.c_int(-1)
++        if syscall(numbers[1], ctypes.byref(mode), None, ctypes.c_ulong(0), None, ctypes.c_ulong(0)):
++            raise OSError(ctypes.get_errno(), "get_mempolicy")
++        if mode.value != MPOL_DEFAULT:
++            return False
++        if syscall(numbers[0], ctypes.c_int(MPOL_LOCAL), None, ctypes.c_ulong(0)):
++            raise OSError(ctypes.get_errno(), "set_mempolicy")
++    except OSError as err:
++        logger.warning(
++            "gfx1250 step: NUMA balancing is on and the opt-out failed (%s); expect step-time spikes. "
++            "Set kernel.numa_balancing=0 on the host, or give the container --cap-add SYS_NICE.", err,
++        )
++        return False
++    logger.info("gfx1250 step: NUMA balancing is on; this worker's memory policy is MPOL_LOCAL")
++    return True
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+new file mode 100644
+index 0000000..4f2c3ad
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+@@ -0,0 +1,226 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""vLLM's packed DeepSeek-V4.1 caches as the gfx1250 step kernel addresses and
++encodes them, on the host (numpy).
++
++The kernel stages (`kernels/attention.py` `rec_addr` / `rec_code` / `rec_f32`,
++`kernels/compressor.py`, `kernels/index_score.py`) do this arithmetic on the
++device. These functions are the same steps in the same order, for the tests
++that hold the arithmetic to vLLM's writers and for the check mode, which
++decodes what a step wrote.
++
++- An `fp8_ds_mla` cache (`[blocks, records, 584]` uint8, block stride
++  `stride(0)`): a block's records' 576 data bytes first (448 e4m3 dims, then
++  the 64 RoPE dims as bf16), then 8 scale bytes a record (a UE8M0 code a
++  64-block of the e4m3 dims, the eighth zero).
++- The nvfp4_ds_mla family keeps a record's scales after its values: a V4.1
++  sliding-window record (528 bytes: 512 e4m3 dims with the RoPE dims, then a
++  UE8M0 code a 32 dims) and an NVFP4 compressed record (288 bytes: 512 e2m1
++  dims, the even dim in a byte's low nibble, then an e4m3 scale a 16 dims).
++- The FP8 indexer K cache (`[blocks, keys, 132]` uint8): a block's keys as
++  16-key x 16-dim value tiles, then an fp32 power-of-two scale a key.
++- The compressor state cache (`[blocks, RING, 1024]` fp32): a request's ring,
++  row `position % RING` holding that position's raw kv and score.
++"""
++
++import numpy as np
++
++from .kernels import dims as D
++
++REC, NOPE, RING = D.REC, D.NOPE, D.RING
++RECORD_BYTES = REC + 8
++INDEX_DIM = D.INDEX_DIM
++INDEX_ROW_BYTES = INDEX_DIM + 4
++FP8_MAX = np.float32(448.0)
++
++_f32 = np.float32
++
++
++def record_offsets(slot: int, shift: int) -> tuple[int, int, int]:
++    """`(block, data offset, scales offset)` of record `slot` of a cache whose
++    blocks hold `1 << shift` records: byte offsets from the block's start."""
++    n = 1 << shift
++    off = slot & (n - 1)
++    return slot >> shift, off * REC, n * REC + off * 8
++
++
++def index_offsets(slot: int, keys: int) -> tuple[int, np.ndarray, int]:
++    """`(block, value offsets [128], scale offset)` of key `slot` of an indexer
++    K cache whose blocks hold `keys` keys: byte offsets from the block's start,
++    dim d of the key at `value offsets[d]`."""
++    off = slot % keys
++    d = np.arange(INDEX_DIM)
++    values = (off // 16) * 16 * INDEX_DIM + (d // 16) * 256 + (off % 16) * 16 + d % 16
++    return slot // keys, values, keys * INDEX_DIM + off * 4
++
++
++def ring_offset(position: int) -> int:
++    """fp32 word offset of `position`'s row in its request's state block."""
++    return (position % RING) * 2 * D.KV_DIM
++
++
++def window(position: int, start_floor: int = 0) -> tuple[int, int]:
++    """`(first position, length)` of a causal row's sliding window: the last
++    `dims.WINDOW` positions up to its own, not below `start_floor`."""
++    first = max(position - (D.WINDOW - 1), 0, start_floor)
++    return first, position + 1 - first
++
++
++def draft_window(anchor: int) -> tuple[int, int]:
++    """`(first position, length)` of a DSpark block's rows after `anchor`: the
++    `dims.WINDOW` positions before the block and the whole block."""
++    first = max(anchor - D.WINDOW + 1, 0)
++    return first, anchor + D.DSPARK_W - first + 1
++
++
++def window_slot(block_table_row: np.ndarray, position: int) -> int:
++    """The sliding-window cache slot of `position` through a request's block
++    table row."""
++    n = 1 << D.WBLK_SH
++    return int(block_table_row[position >> D.WBLK_SH]) * n + (position & (n - 1))
++
++
++def div_448(x: np.ndarray) -> np.ndarray:
++    """`x / 448` rounded to nearest in fp32, from `r = RN(1 / 448)` and one fma
++    residual (`rec_code`'s quotient)."""
++    x = np.asarray(x, dtype=_f32)
++    r = _f32(1.0) / FP8_MAX
++    q = (x * r).astype(_f32)
++    # fma(-q, 448, x) and fma(residual, r, q): exact in float64, rounded once
++    residual = (x.astype(np.float64) - q.astype(np.float64) * 448.0).astype(_f32)
++    return (residual.astype(np.float64) * np.float64(r) + q.astype(np.float64)).astype(
++        _f32
++    )
++
++
++def code_of(amax: np.ndarray) -> np.ndarray:
++    """The UE8M0 code of a block of largest magnitude `amax`: the biased
++    exponent of the smallest power of two >= max(amax, floor) / 448."""
++    q = div_448(np.maximum(np.asarray(amax, dtype=_f32), _f32(D.REC_FLOOR)))
++    bits = q.view(np.int32)
++    return ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0)
++
++
++def e4m3_decode(byte: np.ndarray, code: np.ndarray) -> np.ndarray:
++    """e4m3 bytes times `2^(code - 127)` as fp32, by `rec_f32`'s integer steps:
++    the scale goes into the exponent; a code no writer stores (< 16) is zero."""
++    b = np.asarray(byte).astype(np.int32)
++    code = np.broadcast_to(np.asarray(code).astype(np.int32), b.shape)
++    e = (b >> 3) & 15
++    m = b & 7
++    sg = (b & 128).astype(np.uint32) << np.uint32(24)
++    safe = np.maximum(code, 16)
++    normal = (sg | ((e + safe - 7).astype(np.uint32) << np.uint32(23))
++              | (m.astype(np.uint32) << np.uint32(20))).view(_f32)
++    sub = (sg | ((safe - 9).astype(np.uint32) << np.uint32(23))).view(_f32) * m.astype(_f32)
++    return np.where(code < 16, _f32(0.0), np.where(e == 0, sub, normal)).astype(_f32)
++
++
++def e4m3_encode(v: np.ndarray) -> np.ndarray:
++    """fp32 values (|v| <= 448) as e4m3 bytes, round to nearest even."""
++    v = np.asarray(v, dtype=_f32)
++    mag = np.abs(v).astype(np.float64)
++    e = np.clip(np.floor(np.log2(np.maximum(mag, 2.0**-20))), -6, 8).astype(np.int64)
++    step = np.exp2(e - 3.0)
++    n = np.rint(mag / step).astype(np.int64)  # numpy rounds half to even
++    carry = n == 16
++    e, n = np.where(carry, e + 1, e), np.where(carry, 8, n)
++    normal = n >= 8
++    byte = np.where(normal, ((e + 7) << 3) | (n - 8), n)  # subnormal: e field 0
++    byte = np.minimum(byte, 0x7E)  # 448
++    return (byte | np.where(np.signbit(v), 0x80, 0)).astype(np.uint8)
++
++
++def encode_record(latent: np.ndarray, rope: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    """`(data [576] uint8, scales [8] uint8)` of a record: `latent` the bf16
++    row's 448 NoPE dims as fp32, `rope` its 64 rotated dims as bf16 bits
++    (uint16)."""
++    blocks = np.asarray(latent, dtype=_f32).reshape(7, 64)
++    codes = code_of(np.abs(blocks).max(axis=1))
++    inv = ((254 - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
++    scaled = np.clip(blocks * inv[:, None], -FP8_MAX, FP8_MAX)
++    data = np.empty(REC, dtype=np.uint8)
++    data[:NOPE] = e4m3_encode(scaled).reshape(NOPE)
++    data[NOPE:] = np.asarray(rope, dtype=np.uint16).view(np.uint8)
++    scales = np.zeros(8, dtype=np.uint8)
++    scales[:7] = codes
++    return data, scales
++
++
++def decode_record(data: np.ndarray, scales: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    """`(the 448 NoPE dims as fp32, the 64 RoPE dims as bf16 bits)` of a
++    record, as the attention reads its key."""
++    data = np.asarray(data, dtype=np.uint8)
++    codes = np.repeat(np.asarray(scales, dtype=np.uint8)[:7], 64)
++    return e4m3_decode(data[:NOPE], codes), data[NOPE:REC].copy().view(np.uint16)
++
++
++# ---- the nvfp4_ds_mla family ------------------------------------------------
++WIN_V41, MAIN_FP4 = D.REC_WIN_V41, D.REC_MAIN_FP4
++E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=_f32)
++
++
++def row_offset(slot: int, shift: int, row_bytes: int) -> tuple[int, int]:
++    """`(block, byte offset from the block's start)` of record `slot` of a
++    cache whose blocks hold `1 << shift` adjacent records of `row_bytes`."""
++    return slot >> shift, (slot & ((1 << shift) - 1)) * row_bytes
++
++
++def e2m1_encode(v: np.ndarray) -> np.ndarray:
++    """fp32 values as E2M1 nibbles: round to nearest even, saturating at 6,
++    the value's sign bit kept (the kernel's `e2m1`, vLLM's `_e2m1_nibble`)."""
++    v = np.asarray(v, dtype=_f32)
++    ax = np.abs(v)
++    code = (
++        (ax > 0.25).astype(np.uint8) + (ax >= 0.75) + (ax > 1.25) + (ax >= 1.75)
++        + (ax > 2.5) + (ax >= 3.5) + (ax > 5.0)
++    ).astype(np.uint8)
++    return code | (np.signbit(v).astype(np.uint8) << 3)
++
++
++def e2m1_decode(nibble: np.ndarray) -> np.ndarray:
++    n = np.asarray(nibble).astype(np.uint8)
++    return np.where(n & 8, -E2M1[n & 7], E2M1[n & 7]).astype(_f32)
++
++
++def encode_window_v41(row: np.ndarray) -> np.ndarray:
++    """A V4.1 sliding-window record `[528]` uint8 of a rotated row `[512]`
++    fp32: e4m3 a 32-dim block, its UE8M0 code after the values."""
++    blocks = np.asarray(row, dtype=_f32).reshape(16, 32)
++    codes = code_of(np.abs(blocks).max(axis=1))
++    inv = ((254 - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
++    out = np.empty(WIN_V41, dtype=np.uint8)
++    out[:512] = e4m3_encode(np.clip(blocks * inv[:, None], -FP8_MAX, FP8_MAX)).reshape(512)
++    out[512:] = codes
++    return out
++
++
++def decode_window_v41(record: np.ndarray) -> np.ndarray:
++    """The 512 dims of a V4.1 sliding-window record as fp32."""
++    record = np.asarray(record, dtype=np.uint8)
++    return e4m3_decode(record[:512], np.repeat(record[512:WIN_V41], 32))
++
++
++def encode_main_fp4(row: np.ndarray) -> np.ndarray:
++    """An NVFP4 compressed record `[288]` uint8 of a rotated row `[512]` fp32:
++    scale = e4m3(clamp(amax / 6, 2^-9, 448)) a 16-dim group, values
++    e2m1(x / scale) with an IEEE divide."""
++    tiles = np.asarray(row, dtype=_f32).reshape(32, 16)
++    amax = np.abs(tiles).max(axis=1)
++    scale_bytes = e4m3_encode(np.clip(amax * _f32(1.0 / 6.0), _f32(2.0**-9), FP8_MAX))
++    scale = e4m3_decode(scale_bytes, np.full(32, 127))
++    nib = e2m1_encode((tiles / scale[:, None]).astype(_f32)).reshape(256, 2)
++    out = np.empty(MAIN_FP4, dtype=np.uint8)
++    out[:256] = nib[:, 0] | (nib[:, 1] << 4)
++    out[256:] = scale_bytes
++    return out
++
++
++def decode_main_fp4(record: np.ndarray) -> np.ndarray:
++    """The 512 dims of an NVFP4 compressed record as fp32: e2m1 times its
++    group's e4m3 scale."""
++    record = np.asarray(record, dtype=np.uint8)
++    packed = record[:256]
++    values = np.stack([e2m1_decode(packed & 0xF), e2m1_decode(packed >> 4)], axis=1)
++    scale = e4m3_decode(record[256:MAIN_FP4], np.full(32, 127))
++    return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+new file mode 100644
+index 0000000..9c8efe7
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -0,0 +1,640 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/{runner,xnack}.py
++"""The step kernel's runner on one TP rank: the builds, the bound tables, the
++peer buffers, three launches a step.
++
++A step is `step()` (the preparation launch: the step's inputs from vLLM's
++tensors; the target launch: Engram's lookup, 40 layers, head, sampling,
++verification; then the draft launch on the same stream: draft context, 3
++draft layers, draft head, Markov), `verify_outputs()` (the emitted
++tokens and the verdict, copied out behind the target launch so the caller's
++wait for them overlaps the draft launch) and `draft_ids()` (the next step's
++drafts).
++
++Construction is collective over the TP group: every rank reaches the same
++agreements in the same order, so `MonoUnsupported` is raised on every rank or
++on none.
++
++A wait that runs out in the kernel (a hand-off or a peer's message did not
++come) writes the STOP word on every rank's receive buffer; it is read behind
++each target launch and `StepTimeout` raised at the next step: the outputs of a
++step computed on stale data are not valid.
++
++Every `STATS_STEPS` served steps one log line gives the step period, the
++target launch's GPU time and the tokens a step emitted, from what a target
++launch leaves anyway (its stamps, the verdict in page-locked memory): no wait,
++no launch.
++
++`VLLM_DSV41_MONO_TIMELINE=<prefix>` writes each served step's times to
++`<prefix>.rank<r>.csv`: the host's (how long the GPU sat idle before the step,
++the target and the draft launch from issue to completion) and the kernel's
++own (the target launch by its stamps). It waits for each launch, so it is a
++diagnostic mode: the step's outputs no longer overlap the draft launch.
++"""
++
++import contextlib
++import importlib
++import os
++import time
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++
++from . import buffers
++from .config import ROWS_PER_REQ, TP, admission_refusal
++from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
++from .kernels import dims as D
++from .numa_opt_out import opt_out_of_numa_balancing
++from .tables import StepTables, group_agree
++from .weights import MonoUnsupported
++
++logger = init_logger(__name__)
++
++NL, NDR = D.LAYERS, D.DRAFT_LAYERS
++KERNELS = __package__ + ".kernels"
++KERNEL_MODULES = (
++    "device attention front moe draft_ctx head sample_common sample markov tail step prep"
++).split()
++STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP word, [4 + rank] the site + 1 it stopped at
++IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
++POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
++STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
++EXPIRY_WORDS = 64  # the kernel's wait-expiry words at POLL_EXPIRY_OFF: one a site id below 64 (device.poll_fail)
++STOP_GRACE_S = 60.0  # longer than a stuck peer's remaining bounded waits (~20 s each)
++STATS_STEPS = 256  # served steps a statistics line
++STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a request, not a step's period
++NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
++CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
++TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
++# the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
++# completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
++# attention metadata was being built, the model's forward was entered, the launch was issued
++HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "issue")
++PREP, TARGET, DRAFT = 0, 1, 2  # the step's launchers, in stream order
++
++
++def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
++    """Selects FlyDSL's code generation for gfx1250 code objects with xnack
++    "any" (LLVM reads `CODEGEN_ENV` at each build); returns whether it is the
++    xnack-off one (no `s_wait_xcnt` after loads that overwrite their address
++    registers: 813 of them in the target launch). The kernel's memory is all
++    resident, so no access is retried. Off only where the device does not
++    report xnack+ and the amdgpu driver does not retry faults (`noretry`
++    readable and not 0)."""
++    off = "xnack+" not in arch and noretry not in (None, 0)
++    if off:
++        environ[CODEGEN_ENV] = "0"
++    else:
++        environ.pop(CODEGEN_ENV, None)
++    return off
++
++
++def amdgpu_noretry() -> int | None:
++    """The amdgpu module's `noretry` parameter, None where it cannot be read."""
++    try:
++        with open(NORETRY_PARAM) as f:
++            return int(f.read().strip())
++    except (OSError, ValueError):
++        return None
++
++
++class StepTimeout(RuntimeError):
++    """A wait of the step kernel ran out (a hand-off or a peer's tag did not
++    arrive in time): the step's results were computed on stale data."""
++
++
++def failure_report(
++    expiry: list[int], stop: list[int], start: int, exits: np.ndarray, site_names: dict[int, str], wait0: int,
++) -> str:
++    """What a failed target launch left: the wait sites whose expiry word it
++    wrote (site name: the launch epoch it wrote), the STOP area's nonzero words,
++    and the CTAs that never stamped their exit or stamped it last (ms past
++    CTA 0's entry)."""
++    def name(i: int) -> str:
++        if i in site_names:
++            return site_names[i]
++        return f"global wait {i - wait0}" if i >= wait0 else f"site {i}"
++
++    expired = ", ".join(f"{name(i)} (site {i}): {w:#x}" for i, w in enumerate(expiry) if w) or "none"
++    words = ", ".join(f"[{i}] {w & 0xFFFFFFFF:#x}" for i, w in enumerate(stop) if w) or "none"
++    unstamped = np.flatnonzero(exits == 0)
++    stamped = np.flatnonzero(exits != 0)
++    last = ""
++    if start and stamped.size:
++        order = stamped[np.argsort(exits[stamped])[::-1][:6]]
++        last = ", ".join(f"{int(c)}: {(int(exits[c]) - start) / 1e5:.1f}" for c in order)
++    return (
++        f"expired waits: {expired}; STOP area: {words}; CTAs without an exit stamp: "
++        f"{unstamped.size} {unstamped[:16].tolist()}; last exits (CTA: ms): {last or 'none'}"
++    )
++
++
++def recv_bytes(stop_off: int, ixr_off: int) -> int:
++    """Bytes of a rank's receive buffer: the two parity halves (the step epoch
++    flips between them), the STOP area at `stop_off`, the kernel's failure
++    records and wait map past it, then the index selections' exchange area at
++    `ixr_off`; rounded to 2 MB."""
++    assert ixr_off > stop_off
++    return -(-(ixr_off + IXR_BYTES) // (2 << 20)) * (2 << 20)
++
++
++def expiry_bytes(params: dict) -> int:
++    """Bytes the kernel may write past `POLL_EXPIRY_OFF` of the pinned `outh`
++    when a wait runs out, for the width plan's process parameters."""
++    if params["barstamp"]:
++        return 65536 + 40 * 256 * 32 + 256 * 16 * 4 * 4
++    if params["awsplit"]:
++        return 65536 + 40 * 256 * 32
++    return 16896
++
++
++def step_ms(start: int, exits: np.ndarray) -> float:
++    """GPU milliseconds of a target launch from its stamps (the 100 MHz
++    steady counter; 0: not stamped): CTA 0's entry to the last CTA's exit."""
++    stamped = exits[exits != 0]
++    if not start or not stamped.size:
++        return 0.0
++    return max(int(stamped.max()) - int(start), 0) / 1e5
++
++
++class StepStats:
++    """The served steps' figures over `every` steps: the step period (a target
++    launch's start to the next one's, the waits between requests left out),
++    the target launch's GPU time and the tokens a step emitted."""
++
++    def __init__(self, every: int = STATS_STEPS) -> None:
++        self.every = every
++        self.last = 0
++        self.periods: list[float] = []
++        self.targets: list[float] = []
++        self.tokens = self.steps = 0
++
++    def add(self, start: int, target_ms: float, tokens: int) -> str | None:
++        """One target launch: its start stamp (100 MHz ticks), GPU
++        milliseconds and emitted tokens. Returns the line to log when
++        `every` steps are in, else None."""
++        if self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5:
++            self.periods.append((start - self.last) / 1e5)
++        self.last = start
++        self.targets.append(target_ms)
++        self.tokens += tokens
++        self.steps += 1
++        if self.steps < self.every:
++            return None
++        period = float(np.median(self.periods)) if self.periods else 0.0
++        per_step = self.tokens / self.steps
++        line = (
++            f"{self.steps} steps: period {period:.3f} ms, target launch {float(np.median(self.targets)):.3f} ms, "
++            f"{per_step:.2f} tokens a step" + (f", {per_step / period * 1e3:.0f} tokens/s" if period else "")
++        )
++        self.periods, self.targets, self.tokens, self.steps = [], [], 0, 0
++        return line
++
++
++def open_timeline(prefix: str | None, rank: int):
++    """The rank's timeline file (line-buffered, with its header), or None
++    when `prefix` is unset or empty."""
++    if not prefix:
++        return None
++    f = open(f"{prefix}.rank{rank}.csv", "w", buffering=1)
++    f.write("step,idle_ms,target_host_ms,draft_host_ms,target_ms," + ",".join(HOST_MARKS) + "\n")
++    return f
++
++
++@contextlib.contextmanager
++def compile_only():
++    """Launcher calls inside compile and keep the binary, and do not launch
++    (FlyDSL reads the switch at every call)."""
++    old = os.environ.get("COMPILE_ONLY")
++    os.environ["COMPILE_ONLY"] = "1"
++    try:
++        yield
++    finally:
++        if old is None:
++            os.environ.pop("COMPILE_ONLY", None)
++        else:
++            os.environ["COMPILE_ONLY"] = old
++
++
++class StepRunner:
++    """Args:
++        target: the target's `DeepseekV4Model`.
++        lm_head: the target's LM head.
++        draft: the DSpark `DSparkDeepseekV4Model`.
++        text_config: the checkpoint's text config.
++        kv_rec: "fp8" (`fp8_ds_mla` caches) or "fp4" (`nvfp4_ds_mla`).
++        forced: `config.forced_acceptance` of the deployment, or None.
++        noise_token_id: the DSpark noise token.
++    """
++
++    def __init__(self, target, lm_head, draft, text_config, kv_rec, forced, noise_token_id) -> None:
++        from vllm.distributed.parallel_state import get_tp_group
++        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
++
++        from ..common.peer_memory import MonoUnsupported as PeerUnsupported
++        from ..common.peer_memory import PeerBuffer
++        from ..common.plan import source_digest
++
++        group = get_tp_group()
++        if group.world_size != TP:
++            raise MonoUnsupported(f"TP {group.world_size} (the step kernel is built for TP{TP})")
++        self.rank, self.cpu_group = group.rank_in_group, group.cpu_group
++        opt_out_of_numa_balancing()  # this worker owns the step's page-locked buffers
++        self.device = torch.device("cuda", torch.cuda.current_device())
++        props = torch.cuda.get_device_properties(self.device)
++        off = xnack_codegen(props.gcnArchName, amdgpu_noretry(), os.environ)
++        logger.info("gfx1250 step: xnack-%s code generation (%s)", "off" if off else "default", props.gcnArchName)
++        try:
++            self.K = {n: importlib.import_module(f"{KERNELS}.{n}") for n in KERNEL_MODULES}
++        except Exception as err:  # a kernel source this FlyDSL cannot import: identical on every rank
++            raise MonoUnsupported(f"step kernel import: {type(err).__name__}: {err}") from err
++        M, SP, WP = self.K["step"], self.K["sample"], self.K["attention"].WP
++        miss = buffers.check_catalog(self.K)
++        if miss:
++            raise MonoUnsupported(f"pointer catalog out of date: {miss[:4]}")
++        if (SP.OUT_SLOT_ROW, SP.SP_ROWS) != (OUT_SLOT_ROW, SP_ROWS) or SP.COM_NEXIT < D.CTAS:
++            raise MonoUnsupported("sampling layout: the output slot's row, the sampling rows or the exit stamps")
++        if M.ES.NGR != NGRAM:
++            raise MonoUnsupported(f"Engram n-grams of {M.ES.NGR} tokens")
++        self.kv_rec = kv_rec
++        self.softmax_scale = float(target.layers[0].attn.scale)
++        self.draft_rope = draft.layers[0].attn.rotary_emb.cos_sin_cache
++        self.scratch = {
++            n: torch.zeros(b, dtype=torch.uint8, device=self.device)
++            for n, b in buffers.scratch_bytes(self.K, NL + NDR).items()
++        }
++        # the verify also writes its outputs to pinned host memory, and a wait that runs out its expiry words past
++        # POLL_EXPIRY_OFF of it
++        self.scratch["outh"] = torch.zeros(
++            max(self.scratch["outh"].numel(), POLL_EXPIRY_OFF + expiry_bytes(WP.params_from())),
++            dtype=torch.uint8, pin_memory=True,
++        )
++        nbytes = recv_bytes(M.STOP_OFF, M.IXR_OFF)
++        # fine-grained: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us for an uncached store
++        try:
++            self.peer = PeerBuffer(nbytes, self.cpu_group, self.rank, TP, self.device, fine_grained=True)
++        except PeerUnsupported as err:
++            raise MonoUnsupported(str(err)) from err
++        self.recv = [int(a) for a in self.peer.addresses.tolist()]
++        # past the halves: the STOP area, the failure records, the wait map and the selections' exchange area, zeroed
++        # once (the construction's collectives order it before any peer's write; a stop is final)
++        self.peer.bytes[M.STOP_OFF :].zero_()
++        self._stop = self.peer.bytes[M.STOP_OFF : M.STOP_OFF + STOP_WORDS * 4].view(torch.int32)
++        self._stop_host = torch.zeros(STOP_WORDS, dtype=torch.int32, pin_memory=True)
++        # the target launch's stamps: CTA 0's entry, then each CTA's exit
++        self._stamps = (SP.COM_T0, SP.COM_EXIT, SP.COM_EXIT + D.CTAS)
++        self._stamps_host = torch.zeros(self._stamps[2] - self._stamps[0], dtype=torch.int64, pin_memory=True)
++        self._stop_ready = torch.cuda.Event()
++        self._stop_ready.record()
++        self._owed = False
++        self._stats = StepStats()
++        # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
++        self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
++        self.tables = StepTables(
++            self.K, target, lm_head, draft, text_config, self.scratch, self.recv, self.rank,
++            group.device_group, kv_rec, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16, noise_token_id,
++            cpu_group=self.cpu_group,
++        )
++        self.sampling = SamplingRows(forced)
++        # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
++        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]))
++        self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
++        self._prep_bound = None
++        self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
++        self._graph: tuple | None = None
++        self._seen = None
++        self._ev_target = torch.cuda.Event()
++        self.verify_ready = torch.cuda.Event()
++        self.output_stream = torch.cuda.Stream()
++        self._timeline = open_timeline(os.environ.get(TIMELINE_ENV), self.rank)
++        self._t_done: float | None = None  # when the last timed step's draft launch completed
++        self._steps = 0
++        t0 = time.perf_counter()
++        self.launchers = self._build()
++        self._fast: list = [None, None, None]
++        logger.info(
++            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s (rank %d)",
++            time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
++            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}", self.rank,
++        )
++
++    # ------------------------------------------------------------ builds
++    def _build(self) -> tuple:
++        """The target and draft launchers, compiled (JIT or disk cache) before
++        the first launch and admitted on this device; then every rank waits
++        for the others. The kernel's cross-rank polls give up after 2 s: ranks
++        compiling seconds apart would time out the first launch."""
++        from .code_objects import launcher_code_objects
++        from .device_query import blocks_per_cu, code_object_target, entry_symbol
++
++        M = self.K["step"]
++        built = [
++            M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
++                    sources=self._sources, kv_rec=self.kv_rec)
++            for part in ("target", "draft")
++        ]
++        look, S = self.tables.lookup, self.scratch
++        prep = self.K["prep"].build(
++            ROWS_PER_REQ, ROWS_PER_REQ - 1, buffers.T_MAX, len(self.tables.caches["state"]), NGRAM,
++            look["depth"], look["pad_id"], look["dead_token"],
++            S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
++        )
++        launchers = (prep, *(b[0] for b in built))
++        why = None
++        try:
++            with compile_only():
++                prep(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
++                for launch in launchers[1:]:
++                    launch(*self._launch_args(), stream=torch.cuda.current_stream())
++            props = torch.cuda.get_device_properties(self.device)
++            binaries = [
++                (elf, entry_symbol(elf), D.CTAS, info["BLOCK"], info["SMEM"], D.CL)
++                for launch, (_, info) in zip(launchers[1:], built)
++                for elf in launcher_code_objects(launch)
++            ]
++            why = admission_refusal(
++                binaries, props.gcnArchName, props.warp_size, props.multi_processor_count,
++                blocks_per_cu, code_object_target,
++            )
++        except Exception as err:  # a compile that fails on this rank alone must still reach the agreement
++            why = f"step kernel build: {type(err).__name__}: {err}"
++        if not group_agree(why is None, self.cpu_group):
++            raise MonoUnsupported(why or "another TP rank's device cannot run the step kernel")
++        torch.distributed.barrier(group=self.cpu_group)
++        return launchers
++
++    def _launch_args(self, table: torch.Tensor | None = None, layers: int = NL) -> tuple:
++        """A launch's arguments: the first four ranks' receive buffers, the
++        hand-off counters, the softmax scale, the pointer tables, and the
++        target layer range (every layer: 0 .. `layers`)."""
++        t = self.tables
++        return (
++            *self.recv[:4], self.scratch["cnt"].data_ptr(), self.softmax_scale,
++            (t.fptab if table is None else table).data_ptr(), t.tp.data_ptr(), 0, layers,
++        )
++
++    def _launch(self, i: int, args: tuple) -> None:
++        """Launcher `i`. Its first call goes through `flyc.compile`, which
++        launches it and returns the compiled function called from then on: no
++        signature binding or cache key a call (~0.15 ms of host time)."""
++        import flydsl.compiler as flyc
++
++        fast = self._fast[i]
++        if fast is not None:
++            fast(*args)
++            return
++        fn = flyc.compile(self.launchers[i], *args)
++        if fn is None:
++            raise MonoUnsupported("the step kernel has no compiled launcher")
++        self._fast[i] = fn
++
++    # ------------------------------------------------------------ a step
++    def refusal(self, rows: int, end: int, window_tables) -> str | None:
++        """`inputs.step_refusal` of a step over these block tables."""
++        return step_refusal(rows, end, min(t.shape[1] for t in window_tables))
++
++    def _report_failure(self, stop: list[int]) -> None:
++        """Logs what the failed launch left on this rank, after `STOP_GRACE_S`:
++        a rank still in its stuck launch ends it (its waits are bounded) and
++        reports its own sites before this rank's exit unmaps the buffers it
++        polls."""
++        time.sleep(STOP_GRACE_S)
++        hx = self.K["device"]
++        expiry = self.scratch["outh"][POLL_EXPIRY_OFF : POLL_EXPIRY_OFF + 4 * EXPIRY_WORDS].view(torch.int32).tolist()
++        t0, e0, _ = self._stamps
++        stamps = self._stamps_host.numpy()
++        report = failure_report(expiry, stop, int(stamps[0]), stamps[e0 - t0 :], hx._SITE_NAMES, hx.SITE_WAIT0)
++        positions, req_ids = self._last_step
++        logger.error(
++            "gfx1250 step: rank %d, launch %d failed: %s; the next step's requests %s at positions %s",
++            self.rank, self._steps, report, req_ids, positions.tolist(),
++        )
++
++    def _check_previous(self) -> float:
++        """Raises `StepTimeout` when the previous target launch ran out a
++        wait: its STOP area and stamps were copied behind it. Returns that
++        launch's GPU milliseconds by its stamps (0.0: none owed)."""
++        self._stop_ready.synchronize()
++        words = self._stop_host.tolist()
++        if words[0]:
++            sites = {r: w - 1 for r, w in enumerate(words[4 : 4 + TP]) if w}
++            self._report_failure(words)
++            raise StepTimeout(
++                f"gfx1250 step: a device wait ran out (STOP {words[0] & 0x7FFFFFFF:#x}, rank {self.rank}, "
++                f"stopped sites by rank {sites}); the step's outputs are invalid"
++            )
++        if not self._owed:
++            return 0.0
++        self._owed = False
++        t0, e0, e1 = self._stamps
++        stamps = self._stamps_host.numpy()
++        ms = step_ms(int(stamps[0]), stamps[e0 - t0 : e1 - t0])
++        if ms > STEP_MS_LIMIT:
++            self._report_failure(self._stop_host.tolist())
++            raise StepTimeout(
++                f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device wait ran out, rank {self.rank}); "
++                "its outputs are invalid"
++            )
++        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1)
++        if line is not None and self.rank == 0:
++            logger.info("gfx1250 step: %s", line)
++        return ms
++
++    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback) -> tuple:
++        """Points the preparation launch at this step's tensors; returns their
++        addresses and strides (the key of the step's CUDA graph: a replay
++        reads the same addresses)."""
++        if (
++            input_ids.dtype != torch.int32 or positions.dtype != torch.int64 or table_rows.dtype != torch.int32
++            or lookback.dtype != torch.int32 or lookback.ndim != 2 or lookback.stride(1) != 1
++            or lookback.shape[1] != self.tables.lookup["depth"]
++            or not (input_ids.is_contiguous() and positions.is_contiguous() and table_rows.is_contiguous())
++        ):
++            raise MonoUnsupported(
++                f"step inputs: ids {input_ids.dtype}, positions {positions.dtype}, rows {table_rows.dtype}, "
++                f"lookback {tuple(lookback.shape)} {lookback.dtype}"
++            )
++        rings = {}
++        for n, (layer, table) in enumerate(state_tables.items()):
++            if table.dtype != torch.int32 or table.ndim != 2:
++                raise MonoUnsupported(f"layer {layer} state block table {tuple(table.shape)} {table.dtype}")
++            rings.update({f"ring{n}": table.data_ptr(), f"rstr{n}": table.stride(0)})
++        key = (
++            input_ids.data_ptr(), positions.data_ptr(), table_rows.data_ptr(), lookback.data_ptr(),
++            lookback.stride(0), tuple(sorted(rings.items())),
++        )
++        if key == self._prep_bound:
++            return key
++        if list(state_tables) != list(self.tables.caches["state"]):
++            raise MonoUnsupported(f"state block tables of layers {list(state_tables)}")
++        S, C = self.tables.step, self.scratch
++        at = {
++            "pos": positions, "ids": input_ids, "breq": table_rows, "rpos": S["rpos"], "tids": S["tids"],
++            "dids": S["dids"], "kmeta": S["kmeta"], "ibat": S["ibat"], "vis1": S["ibound1"], "vis2": S["ibound2"],
++            "cp1": S["cplan1"], "wp1": S["wplan1"], "cp2": S["cplan2"], "wp2": S["wplan2"], "rope": self.draft_rope,
++            "ctxcos": S["ctx_rcos"], "ctxsin": S["ctx_rsin"], "spsrc": self.sampling.pinned, "spdst": S["sparam"],
++            "cnt": C["cnt"], "ss": C["ss"], "mbest": C["mbest"], "tmap": self.tables.lookup["token_map"],
++            "look": lookback, "snap": S["snap"],
++            **{f"slots{n}": S[f"slots{layer}"] for n, layer in enumerate(state_tables)},
++        }
++        values = {"lstr": lookback.stride(0), **rings}
++        words = [values[k] if k in values else at[k].data_ptr() for k in self._prep_keys]
++        self._ptab.copy_(torch.tensor(words, dtype=torch.int64))
++        self._prep_bound = key
++        return key
++
++    def _prepare(self, rows: int) -> None:
++        """The preparation launch of a step of `rows` rows, on the current stream."""
++        self._launch(PREP, (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()))
++
++    def check_inputs(self, input_ids, positions, table_rows, state_tables, lookback) -> list[str]:
++        """Check mode: the step buffers the preparation launch wrote against
++        their definition (`inputs.fill_step`, which leaves the buffers filled).
++        Returns the names of those that differ."""
++        self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
++        S, look = self.tables.step, self.tables.lookup
++        names = [k for k in S if k not in ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")]
++        held = {"cnt": self.scratch["cnt"], "ss": self.scratch["ss"], "mbest": self.scratch["mbest"]}
++        self._prepare(input_ids.numel())
++        torch.cuda.synchronize()
++        got = {k: S[k].clone() for k in names} | {k: v.clone() for k, v in held.items()}
++        fill_step(
++            S, self.scratch, positions, input_ids, table_rows, state_tables, self.draft_rope, lookback,
++            look["token_map"], look["pad_id"], look["dead_token"],
++        )
++        S["sparam"].copy_(self.sampling.pinned)
++        want = {k: S[k] for k in names} | held
++        return [k for k in got if not torch.equal(got[k].view(torch.uint8), want[k].view(torch.uint8))]
++
++    def step(
++        self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
++        lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
++    ) -> None:
++        """One step's three launches, on the current stream.
++
++        Args:
++            input_ids, positions, table_rows: `[rows]`, as `inputs.fill_step`.
++            window_tables: the 43 layers' sliding-window block tables.
++            compressed_tables: kv source layer -> its compressed cache's
++                block table (the index cache's too: one cache group).
++            state_tables: kv source layer -> its compressor state cache's
++                block table.
++            lookback: `[requests, depth]` the tokens before each request's
++                first row (the runner's Engram lookback window).
++            req_ids, temperatures, top_ps, seeds, draft_temperatures: the
++                requests' sampling (`SamplingRows.fill`).
++            marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
++                on the way to this step, for the timeline.
++
++        The preparation and target launches read fixed addresses only: the
++        second step with the same addresses captures them as a CUDA graph,
++        replayed from then on.
++        """
++        rows = input_ids.numel()
++        if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
++            raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
++        self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
++        self._last_step = (positions, req_ids)
++        self._check_previous()
++        timed = self._timeline is not None
++        if timed:
++            torch.cuda.synchronize()
++            t_issue = time.perf_counter()
++        self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
++        self.tables.bind_step(window_tables, compressed_tables)
++        key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
++
++        def first() -> None:
++            self._prepare(rows)
++            self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
++
++        if self._graph is not None and self._graph[0] == key:
++            self._graph[1].replay()
++        elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
++            # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
++            # table) captures again.
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
++                first()
++            self._graph = (key, graph)
++            logger.info("gfx1250 step: captured the step graph (rank %d)", self.rank)
++            graph.replay()
++        else:
++            self._seen = key
++            first()
++        self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
++        if timed:
++            self._ev_target.synchronize()
++            t_target = time.perf_counter()
++            t0, e0, e1 = self._stamps
++            stamps = self.scratch["tcom"].view(torch.int64)[t0:e1].cpu().numpy()
++            target = step_ms(int(stamps[0]), stamps[e0 - t0 :])
++        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
++        self._steps += 1
++        self.sampling.launched()
++        if timed:
++            torch.cuda.synchronize()
++            t_draft = time.perf_counter()
++            done = self._t_done
++            idle = 0.0 if done is None else (t_issue - done) * 1e3
++            self._t_done = t_draft
++            at = dict(marks or {}, issue=t_issue)
++            cols = ",".join(
++                f"{(at[k] - done) * 1e3:.4f}" if done is not None and k in at else "" for k in HOST_MARKS
++            )
++            self._timeline.write(
++                f"{self._steps},{idle:.4f},{(t_target - t_issue) * 1e3:.4f},{(t_draft - t_target) * 1e3:.4f},"
++                f"{target:.4f},{cols}\n"
++            )
++
++    def verify_outputs(self, requests: int):
++        """`(tokens [requests, 6] int32, -1 past the emitted ones; verdict
++        [3, requests] int32: accepted drafts, rejected drafts, anchor row)` of
++        the last target launch, copied out of the scratch the next launch
++        rewrites: on a side stream right behind the target launch, so the
++        caller's wait for them overlaps the draft launch."""
++        cur = torch.cuda.current_stream()
++        with torch.cuda.stream(self.output_stream):
++            self.output_stream.wait_event(self._ev_target)
++            out = (
++                self.scratch["outtok"].view(torch.int32)[: D.MAX_REQ * ROWS_PER_REQ]
++                .view(D.MAX_REQ, ROWS_PER_REQ)[:requests].clone()
++            )
++            verdict = self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ].view(3, D.MAX_REQ)[:, :requests].clone()
++            self.verify_ready.record()
++            # the launch's STOP area and stamps, read at the next step (`_check_previous`)
++            self._stop_host.copy_(self._stop, non_blocking=True)
++            t0, _, e1 = self._stamps
++            self._stamps_host.copy_(self.scratch["tcom"].view(torch.int64)[t0:e1], non_blocking=True)
++            self._stop_ready.record()
++            self._owed = True
++        out.record_stream(cur)
++        verdict.record_stream(cur)
++        cur.wait_event(self.verify_ready)
++        return out, verdict
++
++    def draft_ids(self, requests: int) -> torch.Tensor:
++        """The next step's drafts `[requests, 5]` int64 (the kernel's Markov
++        block sampling)."""
++        ids = self.scratch["mids"].view(torch.int32)[: D.MAX_REQ * D.DSPARK_W]
++        return ids.view(D.MAX_REQ, D.DSPARK_W)[:requests].to(torch.int64)
++
++    def hidden(self, rows: int) -> torch.Tensor:
++        """The target's final hidden states `[rows, hidden]` bf16 of the last
++        target launch (after the final norm), a view."""
++        return self.scratch["xh"][: rows * D.HID * 2].view(torch.bfloat16).view(rows, D.HID)
++
++    def forget_drafts(self, req_ids=None) -> None:
++        """Another path drew these requests' next drafts."""
++        self.sampling.forget(req_ids)
++
++    def close(self) -> None:
++        """Frees the peer buffers; only once no rank's kernel can touch them."""
++        self.peer.close()
++        if self._timeline is not None:
++            self._timeline.close()
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+new file mode 100644
+index 0000000..efeb0d7
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+@@ -0,0 +1,644 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4540 at
++# e136fee24, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/tables.py
++"""The step kernel's pointer tables, from vLLM's loaded model and caches.
++
++- `fptab`: `step.FPTRS`, then `step.ATAB`, then one `step.LKEYS` row a layer:
++  the 40 target layers, the 3 draft layers, the draft entry's row (draft
++  layer 0's attention front) and the target entry's (layer 0's);
++- `tp`: `tail.TPTRS` (head, sampling, verify, draft head, Markov);
++- `ctxtab`: `draft_ctx.CTPTRS` (the draft context KV), its address in `fptab`.
++
++Every pointer is the address of a tensor this object keeps (weights and step
++buffers) or of one of vLLM's caches and block tables. The weights and caches
++are bound once (`StepTables`); the block tables are vLLM's per-step metadata,
++bound by `bind_step`, which refills the device tables only when an address or
++a stride changed.
++
++The kernel is built with `kv_rec` (`step.build`): "fp8" for vLLM's fp8_ds_mla
++caches, "fp4" for its nvfp4_ds_mla family. A cache of another record, an
++unaligned base or stride, or a block size that is not a power of two raises
++`MonoUnsupported`.
++"""
++
++from dataclasses import dataclass
++
++import torch
++
++from . import buffers
++from . import weights as W
++from .kernels import dims as D
++from .plan import width_plan as WP
++from .weights import MonoUnsupported
++
++NL, NDR = D.LAYERS, D.DRAFT_LAYERS
++T = buffers.T_MAX
++ILW = buffers.ILW  # the scorer's row width: the widest index bound of a step
++CTX_TAPS = (NL - 4, NL - 3, NL - 2)  # rows whose outputs feed the draft context
++ENTRY_DRAFT, ENTRY_TARGET = NL + NDR, NL + NDR + 1
++# lflags (`step.py`): bit 0 a selecting layer's body, 1 compressor, 2 ratio 1,
++# 3 indexer, 4 draft-context tap, 5 produces the candidate blocks, 6 scores
++# candidates, 7 the next layer has Engram, 9 the target entry runs that
++# Engram's lookup and kv (`step.ENG_ENTRY`: every Engram layer's, here)
++F_BODY, F_COMP, F_RATIO1, F_INDEX, F_TAP, F_CAND, F_REINDEX, F_ENGRAM, F_ENTRY = (
++    1, 2, 4, 8, 16, 32, 64, 128, 512,
++)
++ENGRAM_ROW = 256  # an Engram table row's FP8 bytes (a UE8M0 scale a 32 of them follows in the scale table)
++WINDOW_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_WIN_V41}
++MAIN_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_MAIN_FP4}
++INDEX_RECORD = D.INDEX_DIM + 4  # an FP8 index key and its fp32 scale
++ALIGN = 16  # the kernel's widest store into a cache
++# row entries that are 0 when a layer has none: the values, and the pointers
++# the kernel tests (a non-zero `ibat` runs the scorer) or never reads there
++ZERO_KEYS = frozenset(
++    k for k, role in buffers.LKEYS_ROLE.items() if role == buffers.VALUE
++) | frozenset("engw engws enggw engemb ibat iscale kwd kws kmd kms mkv".split())  # (engemb: the entry looks up)
++
++
++@dataclass(frozen=True)
++class LayerPlan:
++    """What a target layer's row asks of the kernel, from the checkpoint's
++    layer topology."""
++
++    ratio: int  # 0: sliding window only
++    selects: bool  # an index source: scores and selects its own keys
++    compresses: bool  # a kv source: writes compressed and index records
++    topk_owner: int | None  # the index source whose selection it reads
++    kv_owner: int | None  # the kv source whose compressed cache it reads
++    produces_candidates: bool
++    scores_candidates: bool
++    engram_next: bool
++
++    @property
++    def lflags(self) -> int:
++        f = 0
++        if self.selects:
++            f |= F_BODY | F_INDEX
++            if self.produces_candidates:
++                f |= F_CAND
++            elif self.scores_candidates:
++                f |= F_REINDEX
++            if self.compresses:
++                f |= F_COMP | (F_RATIO1 if self.ratio == 1 else 0)
++        if self.engram_next:
++            f |= F_ENGRAM | F_ENTRY
++        return f
++
++
++def layer_plans(
++    ratios, kv_sources, index_sources, candidate_source: int, engram_layers
++) -> list[LayerPlan]:
++    """The target layers' plans from the checkpoint's `compress_ratios`,
++    `kv_source_layer_ids`, `index_source_layer_ids`,
++    `candidate_source_layer_id` and `engram_layer_ids`. A layer reads the
++    latest kv source and index source at or below it; index sources past the
++    candidate source score its candidate blocks."""
++    plans = []
++    for i in range(NL):
++        ratio = int(ratios[i])
++        if not ratio:
++            plans.append(
++                LayerPlan(0, False, False, None, None, False, False, i + 1 in engram_layers)
++            )
++            continue
++        kv_owner = max(s for s in kv_sources if s <= i)
++        topk_owner = max(s for s in index_sources if s <= i)
++        selects = i in index_sources
++        plans.append(
++            LayerPlan(
++                ratio=ratio,
++                selects=selects,
++                compresses=i in kv_sources,
++                topk_owner=topk_owner,
++                kv_owner=kv_owner,
++                produces_candidates=selects and i == candidate_source,
++                scores_candidates=selects and 0 <= candidate_source < i,
++                engram_next=i + 1 in engram_layers,
++            )
++        )
++    for i, p in enumerate(plans):
++        if p.ratio and plans[p.topk_owner].ratio != p.ratio:
++            raise MonoUnsupported(f"layer {i} reads a selection of another ratio")
++        if p.compresses and not p.selects:
++            raise MonoUnsupported(f"layer {i} compresses without an indexer")
++    return plans
++
++
++def group_agree(ok: bool, group) -> bool:
++    """Whether `ok` holds on every rank of the CPU process group `group`
++    (None: one rank). Collective: every rank calls it at the same point."""
++    if group is None:
++        return ok
++    flag = torch.tensor([int(ok)], dtype=torch.int32)
++    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
++    return bool(flag.item())
++
++
++def _log2(n: int, what: str) -> int:
++    if n <= 0 or n & (n - 1):
++        raise MonoUnsupported(f"{what} {n} is not a power of two")
++    return n.bit_length() - 1
++
++
++def cache_view(cache: torch.Tensor, record: int, what: str) -> tuple[int, int, int]:
++    """`(address, block stride in bytes, records a block)` of a packed uint8
++    cache `[blocks, records, record]`, refused unless the kernel can address
++    it: bytes, that record, an aligned base and stride."""
++    if (
++        cache.dtype != torch.uint8
++        or cache.ndim != 3
++        or cache.shape[-1] != record
++        or cache.stride(-1) != 1
++        or cache.stride(1) != record
++    ):
++        raise MonoUnsupported(
++            f"{what} {tuple(cache.shape)} {cache.dtype} strides {cache.stride()} "
++            f"(the step is built for {record}-byte records)"
++        )
++    ptr, stride = cache.data_ptr(), cache.stride(0)
++    if ptr % ALIGN or stride % ALIGN:
++        raise MonoUnsupported(f"{what} at {ptr:#x}, block stride {stride}: not {ALIGN}-byte aligned")
++    return ptr, stride, cache.shape[1]
++
++
++def table_view(table: torch.Tensor, what: str) -> tuple[int, int]:
++    """`(address, words a request)` of an int32 block table `[requests, blocks]`."""
++    if table.dtype != torch.int32 or table.ndim != 2 or table.stride(1) != 1:
++        raise MonoUnsupported(f"{what} {tuple(table.shape)} {table.dtype} strides {table.stride()}")
++    return table.data_ptr(), table.stride(0)
++
++
++def rope_table(rotary_emb) -> int:
++    """The address of a layer's RoPE table: vLLM's `cos_sin_cache`, fp32
++    `[positions][dims.RCS]` (the 32 cos, then the 32 sin)."""
++    t = rotary_emb.cos_sin_cache
++    if t.dtype != torch.float32 or t.ndim != 2 or t.shape[1] != D.RCS or not t.is_contiguous():
++        raise MonoUnsupported(f"RoPE table {tuple(t.shape)} {t.dtype}")
++    return t.data_ptr()
++
++
++def sparam_default(rows: int, dev) -> torch.Tensor:
++    """`[rows][8]` (`sample.SPW`): invT f32, top_p f32, seed i32, greedy i32 |
++    invTd f32, hasq i32, qsrc i32, seed_acc i32 -- greedy rows (argmax, no q)
++    until a step fills them."""
++    sp = torch.zeros(rows, 8, dtype=torch.float32, device=dev)
++    sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
++    sp.view(torch.int32)[:, 3] = 1
++    return sp
++
++
++class StepTables:
++    """The bound tables of one TP rank.
++
++    Args:
++        K: the kernel modules by name (`step`, `tail`, `draft_ctx`, `markov`).
++        target: the target's `DeepseekV4Model` (`layers`, `embed_tokens`, `norm`).
++        lm_head: the target's LM head.
++        draft: the DSpark `DSparkDeepseekV4Model`.
++        text_config: the checkpoint's text config (layer topology).
++        scratch: the runner's scratch buffers by name (`buffers.scratch_bytes`).
++        recv: the TP ranks' receive buffer addresses.
++        rank: this rank in the TP group.
++        tp_group: the TP device process group (the weight gathers are collective).
++        kv_rec: "fp8" or "fp4", the build's KV format.
++        flydsl_backend: `Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16`.
++        noise_token_id: the DSpark noise token (`get_parallel_drafting_token_id`).
++        cpu_group: the TP CPU process group, None for one rank. The checks of
++            what differs between ranks (cache addresses and strides) are
++            agreed over it before the first collective gather, so every rank
++            raises or none does.
++    """
++
++    def __init__(
++        self, K, target, lm_head, draft, text_config, scratch, recv, rank, tp_group,
++        kv_rec, flydsl_backend, noise_token_id, cpu_group=None,
++    ) -> None:
++        M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
++        self.M, self.ST, self.CX = M, ST, CX
++        self.kv_rec, self.recv, self.rank = kv_rec, list(recv), rank
++        dev = next(iter(scratch.values())).device
++        self.dev = dev
++        why = None
++        try:
++            self._bind_local(target, draft, text_config)
++        except MonoUnsupported as err:
++            why = err
++        if not group_agree(why is None, cpu_group):
++            raise MonoUnsupported(str(why) if why else "another TP rank cannot bind the step tables")
++        layers, dlayers = self.layers, self.dlayers
++        engram_layers = self.engram_layers
++        full = [i for i in self.selecting if not self.plans[i].scores_candidates]
++        # the anchored-selection slots of the layers that select over every key: layer // 6, distinct
++        if sorted(i // 6 for i in full) != list(range(len(full))) or len(full) > M.TK.MF_SLOTS:
++            raise MonoUnsupported(f"selecting layers {full}")
++
++        def z32(n, fill=0):
++            return torch.full((n,), fill, dtype=torch.int32, device=dev)
++
++        self.dummy = torch.zeros(1 << 20, dtype=torch.uint8, device=dev)
++        # STEP buffers, filled a step (`inputs`), sized for the widest step
++        self.step = {
++            "kmeta": z32(T * 4),
++            "knsel": z32(T),
++            "ksel": z32(T * 512),
++            "rpos": torch.zeros(T, dtype=torch.int64, device=dev),
++            "kmeta_d": z32(T * 4),
++            "rpos_d": torch.zeros(T, dtype=torch.int64, device=dev),
++            "ksel_d": z32(NDR * T * 512),
++            "knsel_d": z32(T),
++            "dids": z32(buffers.TD_MAX),
++            "ctx_rcos": torch.zeros(T * 32, dtype=torch.float32, device=dev),
++            "ctx_rsin": torch.zeros(T * 32, dtype=torch.float32, device=dev),
++            "ctx_geom": z32(2 * NDR),  # the draft caches' block bytes, then their block tables' words a request
++            "tids": z32(T),
++            "sparam": sparam_default(K["sample"].SP_ROWS, dev),
++            "ibat": z32(T, -1),
++            "ibound1": z32(T),
++            "ibound2": z32(T),
++            "cplan1": z32(T * 4, -1),
++            "cplan2": z32(T * 4, -1),
++            "wplan1": z32(T * 4, -1),
++            "wplan2": z32(T * 4, -1),
++            # names the kernel's tables hold for the product's ring pool: not read over vLLM's caches
++            "kvw": z32(T, -1),
++            "kvw_d": z32(T, -1),
++            "dgeom": z32(64),
++            # Engram's lookback snapshot [row][n-gram]: the entry hashes it (`inputs.engram_snapshot`)
++            "snap": torch.zeros(T * M.ES.NGR, dtype=torch.int64, device=dev),
++        }
++        look = self._look_words.clone()
++        look[:, M.ES.LW_SNAP] = self.step["snap"].data_ptr()
++        scratch["englook"].view(torch.int64)[: look.numel()].copy_(look.view(-1))
++        for i in self.owners:  # each kv source's state blocks (a request each)
++            self.step[f"slots{i}"] = z32(D.MAX_REQ)
++        # STATE: the draft distribution of the last kernel step, read by the next verification
++        self.state = {
++            "qlog": torch.zeros(D.MAX_REQ * D.DSPARK_W * K["markov"].VR, dtype=torch.float32, device=dev),
++            "qids": z32(D.MAX_REQ * D.DSPARK_W, -1),
++        }
++        # the selecting layers' scorer outputs and selections
++        self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
++        self.irow = {i: z32((T + 1) * 512) for i in self.selecting}  # a selected key's slot
++        self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
++        self.ibmax = torch.zeros((T + 1) * (ILW // 8), dtype=torch.float32, device=dev)
++        self.icand = z32((T + 1) * 2048)
++
++        # ---- weights
++        self.idx_w = {i: W.indexer(layers[i].attn.indexer) for i in self.selecting}
++        self.comp_w = {i: W.compressor(layers[i].attn) for i in self.owners}
++        self.engram = {}
++        for k in engram_layers:
++            self.engram[k] = W.engram(layers[k].engram, tp_group)
++        rows = [
++            W.layer_row(layers[i], layers[i + 1] if i + 1 < NL else None, None if i + 1 < NL else target.norm)
++            for i in range(NL)
++        ] + [
++            W.layer_row(dlayers[j], dlayers[j + 1] if j + 1 < NDR else None, None if j + 1 < NDR else draft.norm)
++            for j in range(NDR)
++        ]
++        dentry = W.attention_front(dlayers[0])  # the draft entry: draft layer 0's attention front
++        tentry = W.attention_front(layers[0])  # the target entry: layer 0's
++        blocks = layers + dlayers
++        experts = [
++            W.routed_experts(
++                b.ffn.experts.routed_experts,
++                getattr(b.ffn.experts.routed_experts.quant_method, "mxfp4_backend", None),
++                flydsl_backend,
++            )
++            for b in blocks
++        ]
++        shared = [W.shared_plane(b.ffn.shared_experts) for b in blocks]
++        tail = W.tail(target, lm_head, draft, tp_group, rank)
++        tail["noise"] = W.noise_row(tail["emb"], int(noise_token_id))
++        self.keep = [rows, dentry, tentry, experts, shared, tail, self.idx_w, self.comp_w, self.engram]
++
++        # ---- fp: FPTRS, ATAB
++        src = dict(scratch)
++        src.setdefault("tpep", torch.zeros(16, dtype=torch.uint8, device=dev))  # the step epoch word
++        src.update(rows[0])
++        src.update(shplane=shared[0], emb=tail["emb"], noise=tail["noise"])
++        src.update({k: v for k, v in self.step.items() if not k.startswith("ctx_")})
++        # the layer-to-layer state: a layer's FFN front reads the gates the previous attention front wrote
++        src.update(pre=scratch["anpre"], post=scratch["anpost"], comb=scratch["ancomb"], R=scratch["aRout"])
++        # (ATAB names of the product's ring pool and bf16 RoPE tables: not read over vLLM's caches)
++        src.update(kv=self.dummy, rcos=self.dummy, rsin=self.dummy)
++        self.ctx_src = {
++            **{k: scratch[k] for k in ("aux8", "auxs", "hpre", "hpref", "h8", "hs", "kvp")},
++            **{k: tail[k] for k in ("mpw", "mps", "mnw")},
++            **{f"{p}{j}": tail[f"{p}{j}"] for p in ("wkv", "wks", "knw") for j in range(NDR)},
++            "rcos": self.step["ctx_rcos"],
++            "rsin": self.step["ctx_rsin"],
++            "roff": self.step["ctx_geom"],
++            "rpos": self.step["rpos"],
++            "kmeta": self.step["kmeta"],
++            "kvw": self.step["kvw"],
++            "ring": self.dummy,
++        }
++        self.ctxtab = torch.zeros(len(CX.CTPTRS), dtype=torch.int64, device=dev)
++        src["ctxtab"] = self.ctxtab
++        tsrc = dict(scratch)
++        tsrc.update(
++            hw=tail["hw"], mw1=tail["mw1"], mw2=tail["mw2"], dids=self.step["dids"],
++            sparam=self.step["sparam"], **self.state,
++        )
++        miss = [k for k in M.FPTRS if k not in src] + [k for k in ST.TPTRS if k not in tsrc]
++        miss += [k for k in M.ATAB if k not in src and not k.startswith("recv")]
++        miss += [k for k in CX.CTPTRS if k not in self.ctx_src and k[:2] not in ("wd", "ws")]
++        if miss:
++            raise MonoUnsupported(f"step tables: no buffer for {miss[:6]}")
++        self.src, self.tsrc = src, tsrc
++        self.rows = [self._row(rows[Ly], experts[Ly], shared[Ly], Ly) for Ly in range(NL + NDR)]
++        self.rows.append(self._row({**rows[NL], **dentry}, experts[NL], shared[NL], ENTRY_DRAFT))
++        self.rows.append(self._row({**rows[0], **tentry}, experts[0], shared[0], ENTRY_TARGET))
++        self.fptab = torch.zeros(
++            len(M.FPTRS) + len(M.ATAB) + len(self.rows) * len(M.LKEYS), dtype=torch.int64, device=dev
++        )
++        self.tp = torch.tensor([tsrc[k].data_ptr() for k in ST.TPTRS], dtype=torch.int64, device=dev)
++        self._tables_key = None  # the block tables last bound (`bind_step`)
++        self._ctx_tables = [0] * NDR
++        self._fill()
++
++    # ------------------------------------------------------------ this rank's checks
++    def _bind_local(self, target, draft, text_config) -> None:
++        """The topology and vLLM's caches and RoPE tables (bound once: their
++        tensors stay put). No collective: a rank may fail here alone."""
++        layers = list(target.layers)
++        dlayers = list(draft.layers)
++        if len(layers) != NL or len(dlayers) != NDR:
++            raise MonoUnsupported(f"{len(layers)} target layers, {len(dlayers)} draft layers")
++        self.layers, self.dlayers = layers, dlayers
++        engram_layers = self.engram_layers = [i for i in range(NL) if getattr(layers[i], "engram", None) is not None]
++        self.plans = layer_plans(
++            text_config.compress_ratios,
++            text_config.kv_source_layer_ids,
++            text_config.index_source_layer_ids,
++            text_config.candidate_source_layer_id,
++            engram_layers,
++        )
++        for i, plan in enumerate(self.plans):
++            a = layers[i].attn
++            if (
++                a.compress_ratio != plan.ratio
++                or (a.indexer is not None) != plan.selects
++                or (a.compressor is not None) != plan.compresses
++            ):
++                raise MonoUnsupported(f"layer {i} is not the checkpoint's topology")
++        self.selecting = [i for i, p in enumerate(self.plans) if p.selects]
++        self.owners = [i for i, p in enumerate(self.plans) if p.compresses]
++        self.ropes = [rope_table(b.attn.rotary_emb) for b in layers + dlayers]
++        self.caches = self._bind_caches()
++        self._look_words = self._bind_engram(target)
++
++    def _bind_engram(self, target) -> torch.Tensor:
++        """The target entry's Engram lookup inputs, `engram.LW` int64 words a
++        slot (an Engram layer): the layer's hash constants (multipliers,
++        column sizes and offsets, pad id) and this rank's shard of its table
++        (its FP8 rows, their scales, its first row). The entry hashes the
++        step's lookback snapshot and reads the rows itself; `self.lookup` is
++        what the snapshot is made from (`inputs.engram_snapshot`)."""
++        from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
++
++        ES, lids = self.M.ES, self.engram_layers
++        hs = getattr(target, "engram_hash", None)
++        if hs is None or [k - 1 for k in lids] != list(self.M.ENG_ROWS) or len(lids) != ES.NSLOT:
++            raise MonoUnsupported(f"Engram layers {lids} (the step's entry serves the layers after rows {self.M.ENG_ROWS})")
++        if (
++            tuple(hs.multipliers.shape[1:]) != (ES.NGR,)
++            or tuple(hs.primes.shape[1:]) != (ES.NGR - 1, ES.NHC)
++            or tuple(hs.offsets.shape[1:]) != (ES.NCOL,)
++            or hs.lookback_depth < ES.NGR - 1
++            or hs.token_map.dtype != torch.int32
++        ):
++            raise MonoUnsupported(
++                f"Engram hashing: {tuple(hs.primes.shape[1:])} columns of {tuple(hs.multipliers.shape[1:])}-grams, "
++                f"lookback {hs.lookback_depth}"
++            )
++        self.lookup = {
++            "token_map": hs.token_map, "pad_id": int(hs.pad_id), "depth": int(hs.lookback_depth),
++            "dead_token": IMAGE_SENTINEL_BASE_ID,
++        }
++        self.engram_tables = {}
++        words = torch.zeros(ES.NSLOT, ES.LW, dtype=torch.int64)
++        for slot, k in enumerate(lids):
++            op = self.layers[k].engram
++            tab, i = op.embed_tokens, op.layer_hash_index
++            rows, scales = tab.weight.data, tab.weight_scale_inv.data
++            if tab.cpu_offload or tab.packed_fp4 or tab.dp_size != 1 or tab.peer_rows:
++                raise MonoUnsupported(
++                    f"layer {k} Engram table: host memory, MXFP4 rows or a DP-shared table "
++                    "(the step's entry reads this rank's FP8 shard on its device)"
++                )
++            if (
++                rows.dtype != torch.float8_e4m3fn
++                or scales.dtype != torch.uint8
++                or tuple(rows.shape[1:]) != (ENGRAM_ROW,)
++                or tuple(scales.shape) != (rows.shape[0], ENGRAM_ROW // 32)
++                or not (rows.is_contiguous() and scales.is_contiguous())
++                or tab.part_n_hash_cols != ES.HPR
++                or tab.head_start != self.rank * ES.HPR
++            ):
++                raise MonoUnsupported(
++                    f"layer {k} Engram table {tuple(rows.shape)} {rows.dtype}, scales {tuple(scales.shape)}, "
++                    f"columns {tab.head_start} .. +{tab.part_n_hash_cols}"
++                )
++            self.engram_tables[k] = (rows, scales)
++            words[slot, ES.LW_MULT : ES.LW_MULT + ES.NGR] = hs.multipliers[i].cpu().to(torch.int64)
++            words[slot, ES.LW_SIZE : ES.LW_SIZE + ES.NCOL] = hs.primes[i].reshape(-1).cpu().to(torch.int64)
++            words[slot, ES.LW_OFF : ES.LW_OFF + ES.NCOL] = hs.offsets[i].cpu().to(torch.int64)
++            words[slot, ES.LW_PAD] = int(hs.pad_id)
++            words[slot, ES.LW_ROW0] = int(tab.vocab_start_idx)
++            words[slot, ES.LW_WP] = rows.data_ptr()
++            words[slot, ES.LW_SP] = scales.data_ptr()
++        return words
++
++    # ------------------------------------------------------------ vLLM's caches
++    def _bind_caches(self) -> dict:
++        """Each layer's sliding-window cache, each kv source's compressed,
++        index and state caches: addresses and geometry."""
++        kv_rec = self.kv_rec
++        caches = {"win": [], "main": {}, "index": {}, "state": {}}
++        for b in self.layers + self.dlayers:
++            ptr, stride, n = cache_view(
++                b.attn.swa_cache_layer.kv_cache, WINDOW_RECORD[kv_rec],
++                f"layer {b.attn.layer_id} sliding-window cache",
++            )
++            if n != 1 << D.WBLK_SH:
++                raise MonoUnsupported(f"sliding-window cache blocks of {n} tokens")
++            caches["win"].append((ptr, stride))
++        for i in self.owners:
++            a = self.layers[i].attn
++            ptr, stride, n = cache_view(a.kv_cache, MAIN_RECORD[kv_rec], f"layer {i} compressed cache")
++            caches["main"][i] = (ptr, stride, _log2(n, f"layer {i} compressed records a block"))
++            iptr, istride, keys = cache_view(a.indexer.k_cache.kv_cache, INDEX_RECORD, f"layer {i} indexer cache")
++            if keys != n or keys % 16:
++                raise MonoUnsupported(f"layer {i} indexer cache blocks of {keys} keys ({n} records)")
++            caches["index"][i] = (iptr, istride, keys)
++            if self.plans[i].ratio == 2:
++                state = a.compressor.state_cache.kv_cache
++                if (
++                    state.dtype != torch.float32
++                    or tuple(state.shape[1:]) != (D.RING, 2 * D.KV_DIM)
++                    or state.stride(1) != 2 * D.KV_DIM
++                    or state.stride(2) != 1
++                ):
++                    raise MonoUnsupported(f"layer {i} compressor state {tuple(state.shape)} {state.dtype}")
++                caches["state"][i] = (state.data_ptr(), state.stride(0) * 4)
++        return caches
++
++    def _row(self, w, experts, shared, Ly) -> list[int]:
++        """One LKEYS row (pointers and values): the layer's weights, planes,
++        RoPE table, caches, and its selection, scorer and compressor entries.
++        The block tables are bound a step (`bind_step`)."""
++        M = self.M
++        p = {k: v.data_ptr() for k, v in w.items()}
++        p.update({k: v.data_ptr() for k, v in experts.items()})
++        entry = Ly >= NL + NDR
++        block = {ENTRY_DRAFT: NL, ENTRY_TARGET: 0}.get(Ly, Ly)  # the layer whose caches the row addresses
++        wptr, wstride = self.caches["win"][block]
++        p.update(
++            shplane=shared.data_ptr(), rcos=self.ropes[block], rsin=self.ropes[block] + D.RCS // 2 * 4,
++            wkv=wptr, wstr=wstride, lflags=0,
++        )
++        if block >= NL:  # a draft layer: window keys only
++            j = block - NL
++            p.update(
++                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 4,
++                knsel=self.step["knsel_d"].data_ptr(),
++            )
++            return self._row_values(p, Ly)
++        p.update(ksel=self.step["ksel"].data_ptr(), knsel=self.step["knsel"].data_ptr())
++        if entry:
++            return self._row_values(p, Ly)
++        plan = self.plans[Ly]
++        p["lflags"] = plan.lflags | (F_TAP if Ly in CTX_TAPS else 0)
++        if plan.engram_next:
++            p.update({k: v.data_ptr() for k, v in self.engram[Ly + 1].items()})
++        if plan.ratio:
++            mptr, mstride, msh = self.caches["main"][plan.kv_owner]
++            p.update(
++                ksel=self.irow[plan.topk_owner].data_ptr(),
++                knsel=self.step[f"ibound{plan.ratio}"].data_ptr(),
++                mkv=mptr, mstr=mstride, msh=msh,
++            )
++        if plan.selects:
++            iptr, istride, keys = self.caches["index"][plan.kv_owner]
++            p.update({k: v.data_ptr() for k, v in self.idx_w[Ly].items()})
++            p.update(
++                ibat=self.step["ibat"].data_ptr(),
++                ibound=self.step[f"ibound{plan.ratio}"].data_ptr(),
++                ilog=self.ilog.data_ptr(), ilw=ILW,
++                isel=self.isel[Ly].data_ptr(), irow=self.irow[Ly].data_ptr(),
++                ibmax=self.ibmax.data_ptr(), icand=self.icand.data_ptr(),
++                # a selected key's slot: block * irpp + id % irpp (cprow = irpp, imain 0)
++                iplane=iptr, istr=istride, irpp=keys, cprow=keys, imain=0,
++            )
++            if plan.compresses:
++                p.update({k: v.data_ptr() for k, v in self.comp_w[Ly].items()})
++                state = self.caches["state"].get(Ly)
++                p.update(
++                    cplan=self.step[f"cplan{plan.ratio}"].data_ptr(),
++                    wplan=self.step[f"wplan{plan.ratio}"].data_ptr(),
++                    ccap=T, wcap=T, slots=self.step[f"slots{Ly}"].data_ptr(),
++                    cmain=0, crpp=keys, cplane=iptr,
++                )
++                if state is not None:  # ratio 2: the request's ring of raw [kv | score] rows
++                    p.update(ckv=state[0], cscore=state[0] + D.KV_DIM * 4, cstate=state[1])
++        return self._row_values(p, Ly)
++
++    def _row_values(self, p: dict, Ly: int) -> list[int]:
++        """The row in LKEYS order: an unset value or switch (`ZERO_KEYS`) is 0,
++        any other unset pointer the zero buffer. The row's lflags also carry
++        the width plan's switch bits of table row `Ly` (a build compiles both
++        forms of a switched stage; the row's bit picks one)."""
++        p["lflags"] = p.get("lflags", 0) | WP.lflags_switches(Ly, NL, NDR)
++        return [
++            int(p[k]) if k in p else (0 if k in ZERO_KEYS else self.dummy.data_ptr())
++            for k in self.M.LKEYS
++        ]
++
++    # ------------------------------------------------------------ a step's block tables
++    def bind_step(self, window_tables, compressed_tables) -> bool:
++        """This step's block tables: `window_tables[Ly]` the sliding-window
++        cache group's of each of the 43 layers, `compressed_tables[i]` each kv
++        source's compressed cache group's (int32 `[requests, blocks]`).
++        Refills the device tables when an address or stride changed; returns
++        whether it did."""
++        wins = [table_view(t, f"layer {Ly} window block table") for Ly, t in enumerate(window_tables)]
++        mains = {i: table_view(compressed_tables[i], f"layer {i} compressed block table") for i in self.owners}
++        key = (tuple(wins), tuple(sorted(mains.items())))
++        if key == self._tables_key:
++            return False
++        self._tables_key = key
++        L = self.M.LKEYS
++        ix = {k: L.index(k) for k in ("wbt", "wbts", "btab", "bstride")}
++        for Ly, row in enumerate(self.rows):
++            block = {ENTRY_DRAFT: NL, ENTRY_TARGET: 0}.get(Ly, Ly)
++            row[ix["wbt"]], row[ix["wbts"]] = wins[block]
++        for Ly in self.selecting:
++            self.rows[Ly][ix["btab"]], self.rows[Ly][ix["bstride"]] = mains[self.plans[Ly].kv_owner]
++        geom = [self.caches["win"][NL + j][1] for j in range(NDR)] + [wins[NL + j][1] for j in range(NDR)]
++        self.step["ctx_geom"].copy_(torch.tensor(geom, dtype=torch.int32))
++        self._ctx_tables = [wins[NL + j][0] for j in range(NDR)]
++        self._fill()
++        return True
++
++    def address_map(self) -> list[tuple[int, int, str]]:
++        """`(first byte, past the last byte, name)` of every buffer the tables
++        point at, sorted: where a device memory fault's address falls names
++        the buffer the kernel ran off (check mode writes it to a file)."""
++        out: list[tuple[int, int, str]] = []
++
++        def add(name: str, t) -> None:
++            if isinstance(t, torch.Tensor):
++                if t.numel():
++                    lo = t.data_ptr()
++                    # a strided view (a cache's blocks): to the end of its storage
++                    end = t.untyped_storage().data_ptr() + t.untyped_storage().nbytes()
++                    hi = lo + t.numel() * t.element_size() if t.is_contiguous() else end
++                    out.append((lo, hi, f"{name} {tuple(t.shape)} {t.dtype}"))
++            elif isinstance(t, dict):
++                for k, v in t.items():
++                    add(f"{name}.{k}", v)
++            elif isinstance(t, (list, tuple)):
++                for i, v in enumerate(t):
++                    add(f"{name}[{i}]", v)
++
++        add("fp", self.src)
++        add("tp", self.tsrc)
++        add("ctx", self.ctx_src)
++        add("state", self.state)
++        add("weights", self.keep)
++        add("sel", [self.isel, self.irow, self.ilog, self.ibmax, self.icand])
++        add("engram", [self.engram_tables, self.lookup["token_map"]])
++        add("tables", [self.fptab, self.tp, self.ctxtab])
++        for Ly, b in enumerate(self.layers + self.dlayers):
++            a = b.attn
++            add(f"cache.window[{Ly}]", a.swa_cache_layer.kv_cache)
++            add(f"rope[{Ly}]", a.rotary_emb.cos_sin_cache)
++        for i in self.owners:
++            a = self.layers[i].attn
++            add(f"cache.main[{i}]", a.kv_cache)
++            add(f"cache.index[{i}]", a.indexer.k_cache.kv_cache)
++            if i in self.caches["state"]:
++                add(f"cache.state[{i}]", a.compressor.state_cache.kv_cache)
++        for o, addr in enumerate(self.recv):
++            out.append((addr, addr, f"recv{o} (base)"))
++        return sorted(set(out))
++
++    def _fill(self) -> None:
++        M, CX = self.M, self.CX
++        rv = {f"recv{o}": a for o, a in enumerate(self.recv)}
++        head = [self.src[k].data_ptr() for k in M.FPTRS]
++        head += [rv[k] if k in rv else self.src[k].data_ptr() for k in M.ATAB]
++        self.fptab.copy_(torch.tensor(head + [v for row in self.rows for v in row], dtype=torch.int64))
++        ctx = []
++        for k in CX.CTPTRS:
++            if k[:2] == "wd":  # the draft layers' sliding-window caches
++                ctx.append(self.caches["win"][NL + int(k[2:])][0])
++            elif k[:2] == "ws":  # their block tables
++                ctx.append(self._ctx_tables[int(k[2:])])
++            else:
++                ctx.append(self.ctx_src[k].data_ptr())
++        self.ctxtab.copy_(torch.tensor(ctx, dtype=torch.int64))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/weights.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/weights.py
+new file mode 100644
+index 0000000..1fbd179
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/weights.py
+@@ -0,0 +1,419 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) pull request 4542 at
++# c7217c23f, MIT License, Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/models/deepseek_v41/mono/gfx1250/weights/{layer,planes,draft}.py
++"""The gfx1250 step kernel's weights, from vLLM's loaded DeepSeek-V4.1 modules.
++
++Each function returns tensors by the kernel's table names (`kernels/step.py`
++LKEYS, `kernels/tail.py` TPTRS, `kernels/draft_ctx.py` CTPTRS). A tensor is the
++module's own parameter where the kernel reads that layout (FP8 linears in
++checkpoint row order with 32 x 32 E8M0 block scales, the FlyDSL MXFP4 experts,
++bf16 norms), read in place; otherwise a copy in the kernel's layout (fp32
++norms, the mHC mixes as bf16 hi / lo halves, the shared expert's plane, the
++MXFP8 head tiles, tables gathered over the TP group). The caller keeps every
++tensor alive: the kernel holds addresses.
++
++A module whose tensors are not in the layout the kernel is compiled for raises
++`MonoUnsupported`, which leaves the deployment on vLLM's regular path.
++"""
++
++import numpy as np
++import torch
++import torch.distributed as dist
++
++from .kernels import dims as D
++
++H, I, PAD = D.HID, D.MOE_I, D.MOE_IPAD
++FN_ROWS = 128  # fnh / fnl: the hc fn's 24 x 4 H, zero padded to 32 x 4 rows of H
++ATTN_SHAPES = {  # kernel name -> (attention attribute, rows, K): the rank's shard
++    "wqkv": ("fused_wqa_wkv", D.Q_RANK + D.KV_DIM, H),
++    "wqb": ("wq_b", D.HEADS * D.KV_DIM, D.Q_RANK),
++    "woa": ("wo_a", D.GROUPS * D.O_RANK, 8 * D.KV_DIM),
++    "wob": ("wo_b", H, D.GROUPS * D.O_RANK),
++}
++QKV_ROWS = D.Q_RANK + D.KV_DIM
++ENG_W, ENG_N = 6144, (D.HC + 1) * H  # Engram: embedding width; kv rows
++UGU, NUG, DNU, NDN = 160, I // 32, PAD // 128, H // 16
++EXPU = NUG * UGU + NDN * DNU  # the shared expert plane's units
++UNIT8 = 2176  # an FP8 unit: 32 lanes x 64 weight bytes + 32 lanes x 4 E8M0 codes
++# the routed experts as AITER's gfx1250 FlyDSL MoE keeps them: [E] + shape
++ROUTED = {
++    "mw13": ("w13_weight", (2 * PAD, H // 2)),
++    "ms13": ("w13_weight_scale", (2 * PAD // 32, H // 32 * 32)),
++    "mw2": ("w2_weight", (H, PAD // 2)),
++    "ms2": ("w2_weight_scale", (H // 32, PAD // 32 * 32)),
++}
++
++
++class MonoUnsupported(Exception):
++    """The loaded model is outside what the step kernel is compiled for."""
++
++
++def _bytes(t: torch.Tensor) -> torch.Tensor:
++    return t.data if t.dtype == torch.uint8 else t.data.view(torch.uint8)
++
++
++def fp8_rows(linear, rows: int, k: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
++    """An MXFP8 linear's `(weight [rows, k] uint8, scale [rows / 32, k / 32]
++    uint8)`, read in place: E4M3 in checkpoint row order, a 32 x 32 block's
++    E8M0 code. Anything else (a dequantized or preshuffled weight) is refused."""
++    weight = getattr(linear, "weight", None)
++    scale = getattr(linear, "weight_scale", None)
++    if (
++        weight is None
++        or scale is None
++        or weight.element_size() != 1
++        or scale.element_size() != 1
++        or tuple(weight.shape) != (rows, k)
++        or tuple(scale.shape) != (rows // 32, k // 32)
++        or not weight.is_contiguous()
++        or not scale.is_contiguous()
++        or getattr(linear, "weight_is_preshuffled", False)
++    ):
++        raise MonoUnsupported(
++            f"{name}: weight {None if weight is None else tuple(weight.shape)} "
++            f"{getattr(weight, 'dtype', None)}, scale "
++            f"{None if scale is None else tuple(scale.shape)}; the step reads E4M3 "
++            f"[{rows}, {k}] in checkpoint row order with E8M0 [{rows // 32}, {k // 32}]"
++        )
++    return _bytes(weight), _bytes(scale)
++
++
++def as_dtype(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
++    """`t` as `dtype`, contiguous: itself when it already is, else a copy."""
++    if t.dtype == dtype and t.is_contiguous():
++        return t.data
++    return t.data.to(dtype).contiguous()
++
++
++def hi_lo(fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """An fp32 mHC mix `fn` as bf16 `(hi, lo)` with fn ~= hi + lo, flat and
++    zero padded to FN_ROWS x H."""
++    f = fn.detach().float().reshape(-1)
++    if f.numel() > FN_ROWS * H:
++        raise MonoUnsupported(f"hc fn {tuple(fn.shape)} > {FN_ROWS} x {H}")
++    hi = torch.zeros(FN_ROWS * H, dtype=torch.bfloat16, device=f.device)
++    lo = torch.zeros_like(hi)
++    hi[: f.numel()] = f.to(torch.bfloat16)
++    lo[: f.numel()] = (f - hi[: f.numel()].float()).to(torch.bfloat16)
++    return hi, lo
++
++
++def attention(attn) -> dict[str, torch.Tensor]:
++    """A layer's attention weights (`DeepseekV4Attention`)."""
++    out = {}
++    for name, (attr, rows, k) in ATTN_SHAPES.items():
++        out[name], out[name + "_s"] = fp8_rows(
++            getattr(attn, attr), rows, k, f"layer {attn.layer_id} {attr}"
++        )
++    # qnw padded to the whole qkv row: the C epilogue loads qnw[col] for every
++    # column, the kv ones too, before it selects
++    qnw = torch.zeros(QKV_ROWS, dtype=torch.float32, device=attn.q_norm.weight.device)
++    qnw[: D.Q_RANK].copy_(attn.q_norm.weight.data.float())
++    out["qnw"] = qnw
++    out["kvnw"] = as_dtype(attn.kv_norm.weight, torch.float32)
++    sink = attn.attn_sink
++    if sink is None or sink.numel() != D.HEADS:
++        raise MonoUnsupported(f"layer {attn.layer_id} attn_sink {sink}")
++    out["sink"] = as_dtype(sink, torch.float32)
++    return out
++
++
++def ffn_front(layer) -> dict[str, torch.Tensor]:
++    """A layer's FFN front: its mHC mix, norm and router."""
++    fnh, fnl = hi_lo(layer.hc_ffn_fn)
++    gate = layer.ffn.gate
++    if tuple(gate.weight.shape) != (layer.ffn.n_routed_experts, H):
++        raise MonoUnsupported(f"router gate {tuple(gate.weight.shape)}")
++    nw = layer.ffn_norm.weight.data.to(torch.bfloat16)
++    return {
++        "fnh": fnh,
++        "fnl": fnl,
++        "hsc": as_dtype(layer.hc_ffn_scale, torch.float32),
++        "hbs": as_dtype(layer.hc_ffn_base, torch.float32),
++        "nw": as_dtype(layer.ffn_norm.weight, torch.bfloat16),
++        "gate": as_dtype(gate.weight, torch.bfloat16),
++        # the router's rows with the FFN norm weight folded in (it scales by rstd)
++        "gatef": (gate.weight.data.float() * nw.float()[None, :])
++        .to(torch.bfloat16)
++        .contiguous(),
++        "gbias": as_dtype(gate.e_score_correction_bias, torch.float32),
++    }
++
++
++def attention_front(next_layer=None, final_norm=None) -> dict[str, torch.Tensor]:
++    """The attention front that ends a layer: the next layer's attention mix
++    and norm, or (a segment's last layer) the final collapse, of which the
++    kernel reads only `final_norm`'s weight (V4.1 has no learned head mix)."""
++    if next_layer is not None:
++        afnh, afnl = hi_lo(next_layer.hc_attn_fn)
++        return {
++            "afnh": afnh,
++            "afnl": afnl,
++            "ahsc": as_dtype(next_layer.hc_attn_scale, torch.float32),
++            "ahbs": as_dtype(next_layer.hc_attn_base, torch.float32),
++            "anw": as_dtype(next_layer.attn_norm.weight, torch.bfloat16),
++        }
++    dev = final_norm.weight.device
++    zero = torch.zeros(FN_ROWS * H, dtype=torch.bfloat16, device=dev)
++    return {
++        "afnh": zero,
++        "afnl": zero,
++        "ahsc": torch.zeros(3, dtype=torch.float32, device=dev),
++        "ahbs": torch.zeros(24, dtype=torch.float32, device=dev),
++        "anw": as_dtype(final_norm.weight, torch.bfloat16),
++    }
++
++
++def layer_row(layer, next_layer=None, final_norm=None) -> dict[str, torch.Tensor]:
++    """A layer-table row's weights (the caches, RoPE table, indexer,
++    compressor and Engram entries are bound apart)."""
++    return {
++        **attention(layer.attn),
++        **ffn_front(layer),
++        **attention_front(next_layer, final_norm),
++    }
++
++
++def routed_experts(experts, backend, flydsl_backend) -> dict[str, torch.Tensor]:
++    """A layer's routed experts, read in place: AITER's gfx1250 FlyDSL MXFP4
++    layout (gate / up rows interleaved, 16 x 16 tile shuffle, n32k4 scales,
++    the rank's intermediate columns padded to `dims.MOE_IPAD`).
++
++    Args:
++        experts: the layer's `routed_experts` module.
++        backend: its MXFP4 backend (`quant_method.mxfp4_backend`).
++        flydsl_backend: `Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16`.
++    """
++    if backend != flydsl_backend:
++        raise MonoUnsupported(f"routed experts on {backend}, not {flydsl_backend}")
++    out = {}
++    for key, (name, shape) in ROUTED.items():
++        t = getattr(experts, name, None)
++        if (
++            t is None
++            or t.element_size() != 1
++            or tuple(t.shape[1:]) != shape
++            or not t.is_contiguous()
++        ):
++            raise MonoUnsupported(
++                f"routed experts {name} "
++                f"{None if t is None else (tuple(t.shape), t.dtype)}, expected "
++                f"[E]{list(shape)} bytes"
++            )
++        out[key] = _bytes(t)
++    return out
++
++
++def _shared_maps(ish: int):
++    lane = np.arange(32)
++    r = lane % 16
++    wofs = (
++        16 * (lane // 16)[:, None, None]
++        + 32 * np.arange(4)[None, :, None]
++        + np.arange(16)[None, None, :]
++    )  # [32][4][16]
++    tp = np.arange(NUG * 4)
++    ug_rows = np.where(
++        r[None, :] < 8, tp[:, None] * 8 + r[None, :], ish + tp[:, None] * 8 + (r[None, :] - 8)
++    )
++    ug_off = np.arange(40)[:, None, None, None] * 128 + wofs[None]
++    g, tl = tp // 4, tp % 4
++    ug_u = (g[:, None] * 40 + np.arange(40)[None, :]) * 4 + tl[:, None]
++    dn_rows = np.arange(NDN)[:, None] * 16 + r[None, :]
++    dn_off = np.arange(DNU)[:, None, None, None] * 128 + wofs[None]
++    dn_u = NUG * UGU + np.arange(NDN)[:, None] * DNU + np.arange(DNU)[None, :]
++    sc_ug = np.arange(40)[:, None] * 4 + np.arange(4)[None, :]
++    sc_dn = np.arange(DNU)[:, None] * 4 + np.arange(4)[None, :]
++    return ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn
++
++
++def pack_shared(gate_up, gate_up_scale, down, down_scale) -> torch.Tensor:
++    """The shared expert's FP8 plane `[EXPU][UNIT8]` in the routed planes' unit
++    order (lane l: row l % 16, K chunks 16 (l // 16) + 32 c, c < 4), from the
++    rank's checkpoint-layout parameters: gate_up `[2 I, H]` (gate rows, then
++    up rows) with its block scales `[2 I / 32, H / 32]`, down `[H, I]` with
++    `[H / 32, I / 32]`."""
++    dev = gate_up.device
++    ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn = (
++        torch.as_tensor(a, device=dev) for a in _shared_maps(gate_up.shape[0] // 2)
++    )
++    ug, dn = gate_up.view(torch.uint8), down.view(torch.uint8)
++    ugs = gate_up_scale.view(torch.uint8).repeat_interleave(32, 0)  # a code a row
++    dns = down_scale.view(torch.uint8).repeat_interleave(32, 0)
++    out = torch.empty((EXPU, UNIT8), dtype=torch.uint8, device=dev)
++    out[ug_u.reshape(-1), :2048] = ug[
++        ug_rows[:, None, :, None, None], ug_off[None]
++    ].reshape(NUG * 4 * 40, 2048)
++    out[ug_u.reshape(-1), 2048:] = ugs[
++        ug_rows[:, None, :, None], sc_ug[None, :, None, :]
++    ].reshape(NUG * 4 * 40, 128)
++    kd = dn.shape[1]
++    w = dn[dn_rows[:, None, :, None, None], dn_off.clamp(max=kd - 1)[None]]
++    w = torch.where((dn_off < kd)[None], w, torch.zeros((), dtype=torch.uint8, device=dev))
++    out[dn_u.reshape(-1), :2048] = w.reshape(NDN * DNU, 2048)
++    sc = dns[dn_rows[:, None, :, None], sc_dn.clamp(max=NUG - 1)[None, :, None, :]]
++    sc = torch.where(
++        (sc_dn < NUG)[None, :, None, :], sc, torch.full((), 127, dtype=torch.uint8, device=dev)
++    )
++    out[dn_u.reshape(-1), 2048:] = sc.reshape(NDN * DNU, 128)
++    return out
++
++
++def shared_plane(shared) -> torch.Tensor:
++    """The plane of a layer's `shared_experts` module."""
++    gate_up, gate_up_scale = fp8_rows(shared.gate_up_proj, 2 * I, H, "shared gate_up_proj")
++    down, down_scale = fp8_rows(shared.down_proj, H, I, "shared down_proj")
++    return pack_shared(gate_up, gate_up_scale, down, down_scale)
++
++
++def indexer(ix) -> dict[str, torch.Tensor]:
++    """An index source's scorer weights (`DeepseekV4Indexer`)."""
++    iqw, iqws = fp8_rows(
++        ix.wq_b, D.INDEX_HEADS * D.INDEX_DIM, D.Q_RANK, "indexer wq_b"
++    )
++    weights = ix.weights_proj.weight
++    if tuple(weights.shape) != (D.INDEX_HEADS, H):
++        raise MonoUnsupported(f"indexer weights_proj {tuple(weights.shape)}")
++    return {"iqw": iqw, "iqws": iqws, "iww": as_dtype(weights, torch.bfloat16)}
++
++
++def compressor(attn) -> dict[str, torch.Tensor]:
++    """A kv source's compressor and index-key weights. The pad position
++    embedding the kernel adds to the scores (`cape`) is zero in V4.1."""
++    cmp_, ix, ratio = attn.compressor, attn.indexer, attn.compress_ratio
++    cw = cmp_.fused_wkv_wgate.weight
++    rows = D.KV_DIM * (2 if ratio == 2 else 1)
++    if tuple(cw.shape) != (rows, H) or cw.dtype != torch.bfloat16:
++        raise MonoUnsupported(
++            f"layer {attn.layer_id} compressor wkv {tuple(cw.shape)} {cw.dtype}"
++        )
++    wk = ix.wk.weight
++    if tuple(wk.shape) != (D.INDEX_DIM, D.KV_DIM):
++        raise MonoUnsupported(f"layer {attn.layer_id} indexer wk {tuple(wk.shape)}")
++    return {
++        "cwkv": cw.data if cw.is_contiguous() else cw.data.contiguous(),
++        "cnw": as_dtype(cmp_.norm.weight, torch.bfloat16),
++        "cape": torch.zeros(2, D.KV_DIM, dtype=torch.float32, device=cw.device),
++        "cwk": as_dtype(wk, torch.bfloat16),
++        "cknw": as_dtype(ix.k_norm.weight, torch.bfloat16),
++    }
++
++
++def gather_rows(shard: torch.Tensor, group) -> torch.Tensor:
++    """A row-sharded tensor whole on every rank: the TP group's shards in rank
++    order. Collective over `group`."""
++    out = torch.empty(
++        (shard.shape[0] * dist.get_world_size(group), *shard.shape[1:]),
++        dtype=shard.dtype,
++        device=shard.device,
++    )
++    dist.all_gather_into_tensor(out, shard.contiguous(), group=group)
++    return out
++
++
++def whole(shard: torch.Tensor, rows: int, group) -> torch.Tensor:
++    """`shard` when it holds all `rows`, else its all-gather over `group`."""
++    return shard.data if shard.shape[0] == rows else gather_rows(shard.data, group)
++
++
++def engram(op, group) -> dict[str, torch.Tensor]:
++    """An Engram layer's projection and gate. vLLM shards `wkv`'s rows over the
++    TP group and gathers its output; the kernel indexes the whole projection
++    (a rank computes its hidden columns of every branch), so the rows are
++    gathered once here."""
++    wkv = op.wkv
++    w = whole(_bytes(wkv.weight), ENG_N, group)
++    ws = whole(_bytes(wkv.weight_scale), ENG_N // 32, group)
++    if (
++        tuple(w.shape) != (ENG_N, ENG_W)
++        or tuple(ws.shape) != (ENG_N // 32, ENG_W // 32)
++        or tuple(op.q_weight.shape) != (D.HC, H)
++        or tuple(op.k_weight.shape) != (D.HC, H)
++    ):
++        raise MonoUnsupported(f"engram wkv {tuple(w.shape)} / {tuple(ws.shape)}")
++    return {
++        "engw": w.contiguous(),
++        "engws": ws.contiguous(),
++        "enggw": (op.q_weight.data.float() * op.k_weight.data.float()).contiguous(),
++    }
++
++
++def tile_head(w: torch.Tensor) -> torch.Tensor:
++    """The rank's LM head shard `[V / tp, H]` bf16 as the MXFP8 head's uint8
++    `[V / 16][H / 128 x 2112]`: per (16-row tile, 128-column step) 32 lanes x
++    64 B of E4M3 (lane l: row l % 16, the 16-column chunks (l // 16) 16 + 32 c)
++    then 16 rows x 4 E8M0 codes. Codes: ceil(log2(max(amax, 1e-10) / 448)) +
++    127 in [1, 254]; values w * 2^(127 - code) clamped to +-448, round to
++    nearest even."""
++    v, h = w.shape
++    nt, ns = v // 16, h // 128
++    res = torch.empty(nt, ns * 2112, dtype=torch.uint8, device=w.device)
++    out = res.view(nt, ns, 2112)
++    for t0 in range(0, nt, 256):  # in tile chunks: the fp32 copy is 2x the shard
++        t1 = min(nt, t0 + 256)
++        x = w[t0 * 16 : t1 * 16].float().view(t1 - t0, 16, ns, 4, 32)
++        am = x.abs().amax(-1).clamp_min(1e-10) / 448.0
++        m, e = torch.frexp(am)  # am = m 2^e, m in [0.5, 1)
++        code = (e - (m == 0.5).to(e.dtype) + 127).clamp(1, 254)
++        q = (x * torch.exp2((127 - code).float()).unsqueeze(-1)).clamp(-448.0, 448.0)
++        q = q.to(torch.float8_e4m3fn).view(torch.uint8).view(t1 - t0, 16, ns, 128)
++        d = q.view(t1 - t0, 16, ns, 4, 2, 16).permute(0, 2, 4, 1, 3, 5)
++        out[t0:t1, :, :2048] = d.reshape(t1 - t0, ns, 2048)
++        out[t0:t1, :, 2048:] = code.to(torch.uint8).permute(0, 2, 1, 3).reshape(
++            t1 - t0, ns, 64
++        )
++    return res
++
++
++def tail(target_model, lm_head, draft_model, group, rank: int) -> dict[str, torch.Tensor]:
++    """The step tail's and the draft context's weights.
++
++    Args:
++        target_model: the target's `DeepseekV4Model` (its `embed_tokens`,
++            `norm`).
++        lm_head: the target's LM head (vocab-sharded).
++        draft_model: the DSpark `DSparkDeepseekV4Model` (`main_proj`,
++            `main_norm`, `layers`, `norm`, `markov_head`).
++        group: the TP process group (the gathers are collective).
++        rank: this rank in it.
++    """
++    out = {}
++    emb = whole(target_model.embed_tokens.weight, D.VOCAB, group)
++    if tuple(emb.shape) != (D.VOCAB, H) or emb.dtype != torch.bfloat16:
++        raise MonoUnsupported(f"embedding {tuple(emb.shape)} {emb.dtype}")
++    out["emb"] = emb
++    hw = lm_head.weight
++    if tuple(hw.shape) != (D.VR, H) or hw.dtype != torch.bfloat16:
++        raise MonoUnsupported(f"LM head shard {tuple(hw.shape)} {hw.dtype}")
++    out["hw"] = tile_head(hw.data)
++    markov = draft_model.markov_head
++    out["mw1"] = as_dtype(whole(markov.markov_w1.weight, D.VOCAB, group), torch.bfloat16)
++    w2 = markov.markov_w2.weight.data
++    out["mw2"] = as_dtype(
++        w2[rank * D.VR : (rank + 1) * D.VR] if w2.shape[0] == D.VOCAB else w2,
++        torch.bfloat16,
++    )
++    if out["mw1"].shape[1] != out["mw2"].shape[1] or out["mw2"].shape[0] != D.VR:
++        raise MonoUnsupported(
++            f"Markov head {tuple(out['mw1'].shape)} / {tuple(out['mw2'].shape)}"
++        )
++    out["mpw"], out["mps"] = fp8_rows(
++        draft_model.main_proj, H, D.DRAFT_LAYERS * H, "draft main_proj"
++    )
++    out["mnw"] = as_dtype(draft_model.main_norm.weight, torch.bfloat16)
++    for j, layer in enumerate(draft_model.layers):
++        w, s = fp8_rows(
++            layer.attn.fused_wqa_wkv, QKV_ROWS, H, f"draft layer {j} fused_wqa_wkv"
++        )
++        # the stage's KV projection: the rows after the q latent's
++        out[f"wkv{j}"] = w[D.Q_RANK :].contiguous()
++        out[f"wks{j}"] = s[D.Q_RANK // 32 :].contiguous()
++        out[f"knw{j}"] = as_dtype(layer.attn.kv_norm.weight, torch.bfloat16)
++    return out
++
++
++def noise_row(emb: torch.Tensor, token_id: int) -> torch.Tensor:
++    """The DSpark noise token's embedding row."""
++    return emb[token_id].contiguous()
+-- 
+2.43.0
+

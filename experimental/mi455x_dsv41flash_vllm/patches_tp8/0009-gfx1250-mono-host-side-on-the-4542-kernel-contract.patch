@@ -1,7 +1,7 @@
-From 086cc54173e2780c8185b4a3ef862bbed013161c Mon Sep 17 00:00:00 2001
+From 14b99c1d78f005b6a413349eac28de38240d4740 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:22:46 +0000
-Subject: [PATCH 10/22] gfx1250 mono: host side on the #4542 kernel contract
+Subject: [PATCH 09/21] gfx1250 mono: host side on the #4542 kernel contract
 
 - buffers: #4542's scratch sizes (no width plan, one D geometry)
 - tables: 16 B selection slots {real, tag, prow, tag}; no width-plan lflags

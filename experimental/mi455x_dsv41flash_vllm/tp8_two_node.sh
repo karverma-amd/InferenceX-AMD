@@ -11,7 +11,7 @@
 #   ./tp8_two_node.sh stop      # SIGTERM to both servers, the leader first; containers removed; VRAM and kernel log checked
 #
 # The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, SYNTHETIC, ...). PATCHES_DIR defaults to
-# patches/0001-0007 plus patches_tp8_base/ (the only step kernels here that build at TP8).
+# patches_tp8/ (the TP8 series: the only step kernels here that build at TP8).
 #
 # stop is not `docker rm -f`: on 2026-12-18 that, during the leader's start-up with the follower already gone, left
 # no-retry page faults in the kernel log and two dead workers holding ~100 GB of VRAM each on the leader.
@@ -39,8 +39,8 @@ EOF
 case ${1:-} in
   sync)
     rsync -a --delete --exclude 'runs/' --exclude 'results/' -e "ssh -q -o BatchMode=yes" "$HERE/" "$PEER:$HERE/"
-    $SSH "ls $HERE/patches/*.patch $HERE/patches_tp8_base/*.patch | wc -l; cat $HERE/patches/*.patch $HERE/patches_tp8_base/*.patch | md5sum"
-    ls "$HERE"/patches/*.patch "$HERE"/patches_tp8_base/*.patch | wc -l; cat "$HERE"/patches/*.patch "$HERE"/patches_tp8_base/*.patch | md5sum
+    $SSH "ls $HERE/patches_tp8/*.patch | wc -l; cat $HERE/patches_tp8/*.patch | md5sum"
+    ls "$HERE"/patches_tp8/*.patch | wc -l; cat "$HERE"/patches_tp8/*.patch | md5sum
     ;;
   check)
     host_state | bash
@@ -56,10 +56,10 @@ case ${1:-} in
     run="docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --network=host --security-opt seccomp=unconfined -e HIP_VISIBLE_DEVICES=0 -v $S:/s --entrypoint bash $IMAGE -lc"
     for h in local peer; do
       # hip_fabric.py is the file the fabric patch adds: taken out of the patch, next to the script
-      prep="rm -rf $S && mkdir -p $S/out $S/tree && cd $S/tree && git apply --include='*/common/hip_fabric.py' $HERE/patches_tp8_base/*fabric*.patch && cp \$(find . -name hip_fabric.py) $HERE/fabric_smoke.py $S/"
+      prep="rm -rf $S && mkdir -p $S/out $S/tree && cd $S/tree && git apply --include='*/common/hip_fabric.py' $HERE/patches_tp8/*fabric*.patch && cp \$(find . -name hip_fabric.py) $HERE/fabric_smoke.py $S/"
       if [ $h = local ]; then bash -c "$prep" >/dev/null; else $SSH "$prep" >/dev/null; fi
     done
-    [ -f $S/hip_fabric.py ] || { echo "hip_fabric.py not found in patches_tp8_base (the fabric patch)"; exit 1; }
+    [ -f $S/hip_fabric.py ] || { echo "hip_fabric.py not found in patches_tp8 (the fabric patch)"; exit 1; }
     $SSH "nohup $run 'python3 /s/fabric_smoke.py export /s/out/handle.txt' > $S/out/export.log 2>&1 &"
     for _ in $(seq 60); do h=$($SSH "cat $S/out/handle.txt 2>/dev/null") && [ -n "$h" ] && break; sleep 0.5; done
     [ -n "${h:-}" ] || { echo "the exporter on $PEER published no handle:"; $SSH "tail -5 $S/out/export.log"; exit 1; }
@@ -68,14 +68,7 @@ case ${1:-} in
     $SSH "touch $S/out/go; sleep 3; grep -E 'EXPORT|allocated|Error|error' $S/out/export.log"
     ;;
   start)
-    P=${PATCHES_DIR:-}
-    if [ -z "$P" ]; then
-      P=$HERE/runs/tp8/patches_run
-      for h in local peer; do
-        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches/000[1-7]-*.patch $HERE/patches_tp8_base/*.patch $P/"
-        if [ $h = local ]; then bash -c "$mk"; else $SSH "$mk"; fi
-      done
-    fi
+    P=${PATCHES_DIR:-$HERE/patches_tp8}
     common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} KV_DTYPE=${KV_DTYPE:-fp8} IMAGE=$IMAGE"
     mkdir -p "$OUT/node0"
     env $common NODE_RANK=0 NET_IF="$NET_IF" EXTRA_ENV="${EXTRA_ENV:-}" OUT="$OUT/node0" "$HERE/serve.sh" || exit 1

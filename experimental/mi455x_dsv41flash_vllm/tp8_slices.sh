@@ -1,12 +1,9 @@
 #!/bin/bash
-# Short AgentX C1 slices of the two-node TP8 server (tp8_two_node.sh), one server start an arm: about 3 minutes of
-# loading, then SLICE_S seconds of traffic, then a SIGTERM stop of both nodes. Not result runs. Every mono arm is the
+# Short AgentX C1 slices of the two-node TP8 server (tp8_two_node.sh), one server start an arm: about 5 minutes of
+# loading, then SLICE_S seconds of traffic, then a SIGTERM stop of both nodes. Not result runs. Every arm is the
 # measurement build (VLLM_DSV41_MONO_GAP=1): the step log splits the time between two target launches.
 #   base     the step kernel, both host switches off
 #   both     + VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1
-#   depth3   both + --async-scheduling-depth 3 (the leader's round trip to the other host's workers; vLLM #64145)
-#   depth4   both + --async-scheduling-depth 4
-#   depth6   both + --async-scheduling-depth 6 (the depth of the two-tray GB300 / Vera Rubin runs)
 #   profile  both + the layer stamps (layer_profile.py prints each rank's layers after the slice). Before the AgentX
 #            traffic it serves one long answer to a short prompt: the first sampled steps are short-context ones
 #            (no index scan), the later ones AgentX's long contexts
@@ -15,9 +12,8 @@
 #            long prompt). The measurement build logs every request's first served steps and what the regular path
 #            left queued before them: summarized after the slice
 #   hold     trace with VLLM_DSV41_MONO_HOLD_OUTPUT=1 (a regular step's tokens wait for the drafts it draws)
-#   stock    no step kernel: vLLM's regular path at TP8 (the reference the kernel must beat)
 #
-#   tmux new -d -s c1run "ARMS='base both depth3 profile' ./tp8_slices.sh"
+#   tmux new -d -s c1run "ARMS='both profile' ./tp8_slices.sh"
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARMS=${ARMS:-base both}
@@ -43,24 +39,20 @@ failed() {  # either node's server died or logged a failed engine
 "$HERE/tp8_two_node.sh" check
 BOTH="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1"
 for arm in $ARMS; do
-  mono=1; env="VLLM_DSV41_MONO_GAP=1"; depth=""; kv=fp8
+  mono=1; env="VLLM_DSV41_MONO_GAP=1"; kv=fp8
   case $arm in
     base)    ;;
     both)    env+=" $BOTH" ;;
     trace)   env+=" $BOTH" ;;
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
-    depth3)  env+=" $BOTH"; depth=3 ;;
-    depth4)  env+=" $BOTH"; depth=4 ;;
-    depth6)  env+=" $BOTH"; depth=6 ;;
     profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
     kvfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; kv=nvfp4_ds_mla ;;
-    stock)   mono=0; env="" ;;
     *) echo "unknown arm $arm"; continue ;;
   esac
   out="$AB/$arm"
-  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono${depth:+, depth $depth}, kv $kv${env:+, $env}), ${SLICE_S}s"
+  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono, kv $kv${env:+, $env}), ${SLICE_S}s"
   until idle; do echo "$(date -u +%T) waiting for idle GPUs on both hosts"; sleep 30; done
-  OUT="$out" MONO=$mono ASYNC_DEPTH=$depth KV_DTYPE=$kv EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
+  OUT="$out" MONO=$mono KV_DTYPE=$kv EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
   ok=1; t0=$(date +%s)
   until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
     if failed "$out" || [ $(( $(date +%s) - t0 )) -gt "$START_S" ]; then ok=0; break; fi

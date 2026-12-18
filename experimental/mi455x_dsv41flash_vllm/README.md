@@ -15,14 +15,8 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `ab_queue.sh` | The 0007 A/B (20-minute runs of 0001–0006 against 0001–0007 and its switches) |
 | `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
 | `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
-| `patches_tp8_pr4542/` | The earlier series on ATOM's TP8 kernel (pull request 4542), kept for the TP8 work; not used here |
-| `patches_tp8_base/` | 0008–0022 on top of `patches/0001–0007`, for TP8 over two 4-GPU hosts: ATOM's #4542 kernels on vLLM's caches (the only step kernels here that build at TP8), the host-round fixes and switches, peer buffers over HIP fabric handles, the layer-stamps measurement build. See "TP8 over two hosts" |
-| `tp8_two_node.sh` | The two-node TP8 server: `sync`, `check`, `fabric`, `start`, `status`, `stop` (rank 0 here, rank 1 on `PEER` over ssh) |
-| `tp8_slices.sh` | Short TP8 slices, one server start an arm (`base`, `both`, `depth3`, `depth4`, `depth6`, `profile`, `kvfp4`, `trace`, `hold`, `stock`) |
-| `tp8_run.sh` | One 20-minute AgentX result run of the two-node TP8 server |
-| `fabric_smoke.py` | Cross-host fabric peer memory on one GPU a host, without vLLM (`tp8_two_node.sh fabric`) |
-| `layer_profile.py` | Prints a layer-stamps run's layers: each layer's period and parts, by kind and by CTA role |
-| `stream_probe.py` | Chunk arrival times of streamed short answers (where a request's time goes after its first token) |
+| `patches_tp8_pr4542/` | An earlier series on ATOM's TP8 kernel (pull request 4542); superseded by `patches_tp8/`, not used by any run here |
+| `README_TP8.md`, `patches_tp8/`, `tp8_*.sh`, `layer_profile.py`, `stream_probe.py`, `fabric_smoke.py` | TP8 over two hosts: see `README_TP8.md` |
 
 ## Host settings
 
@@ -278,130 +272,11 @@ The #4542 kernels ported onto vLLM's caches (branch `gfx1250-mono-c1-4542` of th
 0001–0007 in a 20-minute pair (1,273 against 1,268 tok/s on a day one GPU clocked low): the kernel version is not
 the difference. ATOM reads a BF16 KV pool; this build stages and decodes vLLM's FP8 records.
 
-## TP8 over two hosts (B09-2 + B09-1)
+## TP8 over two hosts
 
-TP8 here is two 4-GPU hosts of one UALink pod (`ualink/vpod_size 8`, UALoE):
-`vllm serve --distributed-executor-backend mp --nnodes 2 --node-rank {0,1} --master-addr <rank 0>`, the follower with
-`--headless`. `tp8_two_node.sh` starts and stops both; `patches/0001–0007` plus `patches_tp8_base/` is its patch set.
-It serves: every rank builds the step kernel (50 MB of fabric receive buffer a rank), the first request answers
-correctly, both host switches engage on all eight ranks, and a SIGTERM stop leaves both hosts clean.
-
-Short slices (`tp8_slices.sh`, 2026-12-18, 110–150 s of AgentX traffic after one server start each, 12–16 requests,
-0 errors; the measurement build; not result runs). Rank 0's step log; rank 4 (the other host) reads the same within 0.01 ms:
-
-| Arm | Step period (ms) | Target launch (ms) | Before the draft | Draft launch | After it | Server tok/s | Client interactivity p50 |
-|---|---|---|---|---|---|---|---|
-| base (switches off) | 2.455 | 2.213 | 0.028 | 0.173 | 0.036 | 1,435 | ~1,400 |
-| both switches | 2.433 | 2.212 | 0.022 | 0.177 | 0.018 | 1,444 | ~1,395 |
-| both + layer stamps | 2.420 | 2.200 | 0.022 | 0.179 | 0.018 | 1,446 | ~1,415 |
-| both + layer stamps, `--kv-cache-dtype nvfp4_ds_mla` | 2.415 | 2.196 | 0.022 | 0.180 | 0.016 | 1,464 | ~1,415 |
-
-A 20-minute result run (`tp8_run.sh`, 2026-12-18 21:07 UTC, the default build with both switches, FP8 KV, 182 requests,
-0 errors), against the same on TP4 (one host, 17:32 UTC):
-
-| Run | ITL p50 (ms) | ITL p90 (ms) | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
-|---|---|---|---|---|---|---|---|
-| TP4, one host | 0.723 | 0.775 | 1,382 | 1,291 | 146 | 2.500 | 2.263 |
-| TP8, two hosts | 0.683 | 0.735 | 1,464 | 1,360 | 142 | 2.367 | 2.146 |
-
-TP8 is 5–6% faster. The slices above (the measurement build, the first minutes of the trace) read about 0.07 ms a step
-slower than this run; eight ranks still shorten the target launch by only 5%.
-
-Where the target launch goes (`layer_profile.py`, rank 0, AgentX contexts; rank 4 the same within 1%):
-
-| Part | Time |
-|---|---|
-| Entry (before layer 0) | 33 µs |
-| 30 plain layers | 44.4 µs each, 1,331 µs: 35 before the routed down, 3 the down, 5.5 the push to the next layer |
-| Indexer layers 2, 8, 14 (score every row) | 98–101 µs each |
-| Indexer layer 20 (scores every row, picks the candidate blocks) | 141 µs |
-| Indexer layers 24, 28, 32, 36 (score the candidates) | 65 µs each |
-| Last layer, head, sampling, verification | 88 µs |
-| Target launch | 2,200 µs |
-
-The eight indexer layers cost 345 µs more than eight plain layers. On the sampled steps of a 6,000-token answer to a
-47-token prompt (no long context to score) the same layers take 62–70 µs and the target launch 1.98–2.03 ms: about
-160 µs of the indexer's cost is there at any context, about 180 µs is the scan of a long AgentX context. Every rank
-scans every row; the scoring is not split over the TP group.
-
-What these runs settle:
-
-- **KV cache format.** The NVFP4 compressed cache (`nvfp4_ds_mla`, the kernel's `kv fp4`) builds and serves at TP8, and
-  changes nothing: a plain layer takes 43.7 µs against 43.6. The FP8 cache (`fp8_ds_mla`, GSM8K-validated at TP4) stays.
-- **Scheduling depth** (`--async-scheduling-depth`, the two-tray GB300 / Vera Rubin runs use 6). At the default depth
-  every one of the eight ranks, the four on the other host included, has the next step ready and waits 1.36–1.52 ms
-  for the previous target launch on 99–100% of steps. A deeper queue only helps when the host is the late one; here
-  it never is, so the flag has nothing to shorten (not run).
-- **The regular path across hosts.** Its collectives are RCCL's on gfx1250, on one host too (vLLM enables its custom
-  all-reduce for gfx94x / gfx95x only). Two decode steps a server start went to the regular path, before the first
-  served step.
-- **The first two-node starts** failed twice before they served: Gloo advertised `127.0.1.1` (fixed: `serve.sh` binds
-  Gloo and RCCL to the interface that reaches the leader), and a follower without `--headless` starts its own engine
-  (fixed). `docker rm -f` of the leader then left page faults and two dead workers holding VRAM (B09-2 was rebooted);
-  `tp8_two_node.sh stop` sends SIGTERM, leader first, and reports VRAM and the kernel log: clean on every stop since.
-
-The one-hour AgentX run (`FAST=0 ./tp8_run.sh`, 2026-12-18 21:52 UTC: the default build, FP8 KV, both host switches and
-`VLLM_DSV41_MONO_HOLD_OUTPUT=1`, described below; 524 requests, 0 errors, InferenceX's scoring), against the one-hour TP4
-run of 2026-12-17 (`patches/0001–0007`, no switches):
-
-| Run | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | ITL p90 (ms) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
-|---|---|---|---|---|---|---|---|
-| TP4, one host, one hour (12-17) | 1,326 | 1,270 | 0.750 | 0.790 | 145 | | |
-| TP8, two hosts, one hour (12-18) | 1,476 | 1,381 | 0.678 | 0.724 | 147 | 2.425 | 2.211 |
-
-11% on the median and 9% on P90, from TP8, the host fixes and the hold-output switch together. Within the hour the step
-follows the context: the trace's requests grow from a median of 120K input tokens in the first ten minutes to 600K in
-minutes 40–50, and the target launch from 2.11 to 2.32 ms (the step period from 2.33 to 2.54 ms, the interactivity
-median from 1,485 to 1,381 tok/s). The 20-minute runs above see only the first, shorter part of the trace.
-
-P90 interactivity is set by short answers. The client's decode time of a request fits a per-token rate plus a fixed
-cost: 0.676 ms a token plus 4.0 ms a request in the 20-minute TP8 run, and the slowest tenth of the requests are answers
-of 10–150 tokens. `stream_probe.py` and the measurement build's first-steps lines (slice `trace`) place most of that
-cost: the first token leaves while the regular path still draws the request's first drafts (about 2.5 ms of GPU work),
-the kernel's first step queues behind them, and the client waits 5.3–5.9 ms for the second chunk (3.0–5.1 ms on a long
-cached prompt) against 2.2–2.4 ms a step after it.
-
-`VLLM_DSV41_MONO_HOLD_OUTPUT=1` (0022, off by default) releases a regular step's tokens when its drafts are drawn. It
-moves that time, it does not remove it: the first token is about 2 ms later, the second chunk follows one step after
-it, the request ends when it did. Slices `trace` (off) and `hold` (on), the same first AgentX requests (14 and 17):
-
-| | Switch off | Switch on |
-|---|---|---|
-| First chunk to second, short prompt | 5.3–5.9 ms | 2.6–2.8 ms |
-| First chunk to second, long cached prompt | 3.0–5.1 ms | 1.3–2.6 ms |
-| Fixed cost a request (fit) | 3.61 ms | 0.62 ms |
-| Answers of 150 tokens or fewer, median | 1,224 tok/s | 1,373 tok/s |
-| Interactivity p50 / P90 | 1,412 / 1,181 | 1,437 / 1,332 |
-| TTFT p50 | 147 ms | 149 ms |
-| Step period | 2.435 ms | 2.415 ms |
-
-What 1,600 tok/s needs: a step period near 2.12 ms at 3.51 tokens a step (the client reads about 3% under the server's
-rate), 0.30 ms less than now. The host side has 0.04 ms left to give. The rest is in the kernel, and the profile says
-where: the indexer layers (345 µs, the same work on all eight ranks) and the plain layer's 35 µs before the routed down.
-
-What the TP8 set has beyond the TP4 patches (229 host tests pass with the kernels sized for TP4 and for TP8,
-`TP=8 ./run_tests.sh`):
-
-- **Peer buffers across hosts** (0013): the ranks' receive buffers are HIP fabric allocations when the TP group is
-  larger than the host's GPU count (ATOM #4542's rule and runtime); one host keeps the IPC path.
-- **Decode steps left to the regular path are counted and logged** (0016).
-- **Layer stamps** (0017, 0019; `VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers`): every CTA stamps five points of each
-  layer; `layer_profile.py` prints entry, each layer, the tail, by layer kind and CTA role. A measurement build.
-- **No draft-token gather when only its width is read** (0018, vLLM #64701's runner change; that PR was not merged).
-
-How the nine optimizations of the two-tray GB300 / Vera Rubin runs map onto this stack:
-
-| Optimization (their PR) | Here |
-|---|---|
-| Deeper async scheduling (#64145) | The flag is in this image's vLLM (`ASYNC_DEPTH`). Not needed: no rank's host is late at the default depth (above) |
-| MXFP4 index cache with sparse logits | The kernel already scores only the candidate blocks on layers 24–36 (what sparse logits are for). The MXFP4 index cache is not ported: the kernel and gfx1250's regular path serve the FP8 index cache (64-token blocks). It would halve the bytes of the 180 µs scan |
-| Plain FP8 KV rows read directly (TRT-LLM #22659) | The kernel reads vLLM's FP8 records in place (no BF16 pool), staged to LDS and decoded there. The KV format is not on the critical path (FP4 against FP8 above) |
-| Early weight loads before the layer-boundary wait (#64364) | The kernel's design already: each stage issues its weight loads before its wait |
-| Expert layers leave CUs for the shared expert, GEMM2 starts before GEMM1 ends (#64364) | The kernel's design already: fixed CTA roles for the shared and routed experts, the routed down started by per-expert flags, helper waves on the down |
-| Query rotation and FP8 quantization inside the attention kernel, KV write in the norm kernel (#64364) | One launch: the kv CTAs write the KV rows while the query runs |
-| Top-k and remap in one kernel, candidate selection on a side stream (#64364) | One launch: the selection runs on its own CTAs inside the layer |
-| Draft on the same executor, Markov split by vocabulary across ranks (#61869) | The draft launch is the same kernel's second launch; the Markov head and sampling exchange across the ranks' receive buffers |
-| Runner trims (#64701) | Ported (0018), on top of this series' own (0008–0014) |
+[`README_TP8.md`](README_TP8.md): TP8 over two 4-GPU hosts of one UALink pod with ATOM's #4542 step kernel
+(`patches_tp8/`), how to run it, its one-hour AgentX run (1,476 tok/s median, 1,381 P90, against 1,326 / 1,270 for the
+one-hour TP4 run above), its GSM8K run (95.30%) and what its measurements showed.
 
 ## Results (zip folders)
 
@@ -414,6 +289,7 @@ on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
 | Performance: AgentX, C1, 20 min, both host switches on (2026-12-18) | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `server.log.gz`, `patches.log`, `queue.log`, the queue script |
 | Performance: TP8 over two hosts, AgentX, C1, 60 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp8_conc1_mono1.json`), aiperf artifacts, client and benchmark logs, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
 | Performance: TP8 over two hosts, AgentX, C1, 20 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
+| Accuracy: TP8 over two hosts, GSM8K, 1,319 questions, C1 (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_gsm8k_accuracy_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_gsm8k_accuracy_20261218.zip) | `gsm8k.json`, the `gsm8k_test.jsonl` used, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
 | Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
 
 ```bash
