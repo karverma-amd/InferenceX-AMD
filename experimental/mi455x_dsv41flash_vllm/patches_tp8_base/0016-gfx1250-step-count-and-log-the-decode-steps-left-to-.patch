@@ -1,7 +1,7 @@
 From b96477e6dc2be118ba6c46530c0343d639e82d67 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:14:54 +0000
-Subject: [PATCH 16/21] gfx1250 step: count and log the decode steps left to
+Subject: [PATCH 16/22] gfx1250 step: count and log the decode steps left to
  vLLM's regular path
 
 A decode step the kernel does not take runs the regular forward: several

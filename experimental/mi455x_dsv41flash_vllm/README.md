@@ -16,12 +16,13 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
 | `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
 | `patches_tp8_pr4542/` | The earlier series on ATOM's TP8 kernel (pull request 4542), kept for the TP8 work; not used here |
-| `patches_tp8_base/` | 0008–0019 on top of `patches/0001–0007`, for TP8 over two 4-GPU hosts: ATOM's #4542 kernels on vLLM's caches (the only step kernels here that build at TP8), the host-round fixes and switches, peer buffers over HIP fabric handles, the layer-stamps measurement build. See "TP8 over two hosts" |
+| `patches_tp8_base/` | 0008–0022 on top of `patches/0001–0007`, for TP8 over two 4-GPU hosts: ATOM's #4542 kernels on vLLM's caches (the only step kernels here that build at TP8), the host-round fixes and switches, peer buffers over HIP fabric handles, the layer-stamps measurement build. See "TP8 over two hosts" |
 | `tp8_two_node.sh` | The two-node TP8 server: `sync`, `check`, `fabric`, `start`, `status`, `stop` (rank 0 here, rank 1 on `PEER` over ssh) |
-| `tp8_slices.sh` | Short TP8 slices, one server start an arm (`base`, `both`, `depth3`, `depth4`, `depth6`, `profile`, `kvfp4`, `stock`) |
+| `tp8_slices.sh` | Short TP8 slices, one server start an arm (`base`, `both`, `depth3`, `depth4`, `depth6`, `profile`, `kvfp4`, `trace`, `hold`, `stock`) |
 | `tp8_run.sh` | One 20-minute AgentX result run of the two-node TP8 server |
 | `fabric_smoke.py` | Cross-host fabric peer memory on one GPU a host, without vLLM (`tp8_two_node.sh fabric`) |
 | `layer_profile.py` | Prints a layer-stamps run's layers: each layer's period and parts, by kind and by CTA role |
+| `stream_probe.py` | Chunk arrival times of streamed short answers (where a request's time goes after its first token) |
 
 ## Host settings
 
@@ -338,6 +339,27 @@ What these runs settle:
   Gloo and RCCL to the interface that reaches the leader), and a follower without `--headless` starts its own engine
   (fixed). `docker rm -f` of the leader then left page faults and two dead workers holding VRAM (B09-2 was rebooted);
   `tp8_two_node.sh stop` sends SIGTERM, leader first, and reports VRAM and the kernel log: clean on every stop since.
+
+P90 interactivity is set by short answers. The client's decode time of a request fits a per-token rate plus a fixed
+cost: 0.676 ms a token plus 4.0 ms a request in the 20-minute TP8 run, and the slowest tenth of the requests are answers
+of 10–150 tokens. `stream_probe.py` and the measurement build's first-steps lines (slice `trace`) place most of that
+cost: the first token leaves while the regular path still draws the request's first drafts (about 2.5 ms of GPU work),
+the kernel's first step queues behind them, and the client waits 5.3–5.9 ms for the second chunk (3.0–5.1 ms on a long
+cached prompt) against 2.2–2.4 ms a step after it.
+
+`VLLM_DSV41_MONO_HOLD_OUTPUT=1` (0022, off by default) releases a regular step's tokens when its drafts are drawn. It
+moves that time, it does not remove it: the first token is about 2 ms later, the second chunk follows one step after
+it, the request ends when it did. Slices `trace` (off) and `hold` (on), the same first AgentX requests (14 and 17):
+
+| | Switch off | Switch on |
+|---|---|---|
+| First chunk to second, short prompt | 5.3–5.9 ms | 2.6–2.8 ms |
+| First chunk to second, long cached prompt | 3.0–5.1 ms | 1.3–2.6 ms |
+| Fixed cost a request (fit) | 3.61 ms | 0.62 ms |
+| Answers of 150 tokens or fewer, median | 1,224 tok/s | 1,373 tok/s |
+| Interactivity p50 / P90 | 1,412 / 1,181 | 1,437 / 1,332 |
+| TTFT p50 | 147 ms | 149 ms |
+| Step period | 2.41 ms | 2.415 ms |
 
 What 1,600 tok/s needs: a step period near 2.12 ms at 3.51 tokens a step (the client reads about 3% under the server's
 rate), 0.30 ms less than now. The host side has 0.04 ms left to give. The rest is in the kernel, and the profile says

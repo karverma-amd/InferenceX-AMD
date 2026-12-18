@@ -1,0 +1,145 @@
+From ba60a866f9477b3498a0e5668b83d09c9476efff Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:43:15 +0000
+Subject: [PATCH 22/22] gfx1250 step: a regular step's tokens can wait for the
+ drafts it draws (VLLM_DSV41_MONO_HOLD_OUTPUT=1)
+
+The trace of TP8 (stream_probe.py, the first-steps lines): a request's first
+token leaves while the regular path still draws its first drafts (about
+2.5 ms of GPU work), and the kernel's first step queues behind them, so the
+client waits 5.2-5.9 ms for the second chunk against 2.2-2.4 ms a step after
+it. That is most of the 4 ms a request the client's decode time carries over
+its per-token rate, and short answers (P90 interactivity) are a few steps.
+
+With the switch the step's output waits for the main stream
+(AsyncOutput.wait_for_stream, vLLM's own path for KV connectors that need a
+completed step), through a new ModelState.step_holds_output hook: the first
+token is later by the drafts' GPU time, the second chunk follows one step
+after it, and the request ends when it did. Off by default; not yet run.
+---
+ .../deepseek_v41/amd/test_gfx1250_step_seam.py   | 14 ++++++++++++++
+ vllm/models/deepseek_v41/amd/model_state.py      |  4 ++++
+ .../models/deepseek_v41/amd/mono/gfx1250/seam.py | 16 ++++++++++++++++
+ vllm/v1/worker/gpu/model_runner.py               |  6 +++++-
+ vllm/v1/worker/gpu/model_states/interface.py     |  7 +++++++
+ 5 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+index 381bcb9..b8f2f3b 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -104,6 +104,20 @@ def test_any_other_batch_keeps_the_regular_path(changes):
+     assert s.takes(batch())
+ 
+ 
++def test_a_regular_steps_output_is_held_for_its_drafts_only_when_asked(monkeypatch):
++    s = seam()
++    regular, mine = batch(has_prefill=True), batch()
++    assert not s.holds_output(regular)  # off by default
++    monkeypatch.setenv(S.HOLD_OUTPUT_ENV, "1")
++    s = seam()
++    assert s.holds_output(regular)
++    assert s.takes(mine)
++    s.served = mine  # the kernel served it: its own drafts, nothing to wait for
++    assert not s.holds_output(mine)
++    s.served, s.off = None, "a cache the kernel cannot address"
++    assert not s.holds_output(regular)  # the regular path serves decode: the overlap is its own
++
++
+ def test_the_decode_steps_left_to_the_regular_path_are_counted():
+     """Prefill batches are the regular path's by design; a decode batch there
+     is what costs latency, so those are counted apart (and logged)."""
+diff --git a/vllm/models/deepseek_v41/amd/model_state.py b/vllm/models/deepseek_v41/amd/model_state.py
+index 51db53b..9944f99 100644
+--- a/vllm/models/deepseek_v41/amd/model_state.py
++++ b/vllm/models/deepseek_v41/amd/model_state.py
+@@ -137,6 +137,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+         seam = self._step_lean()
+         return seam is not None and seam.fills_inputs()
+ 
++    def step_holds_output(self, input_batch: Any) -> bool:
++        seam = self._step_seam
++        return seam is not None and seam.holds_output(input_batch)
++
+     def step_draft_tokens(self, input_batch: Any) -> torch.Tensor | None:
+         seam = self._step_seam
+         if seam is None or not seam.round or seam.served is not input_batch:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 265a0ae..f4437dd 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -55,6 +55,11 @@ CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
+ # Neither applies in check mode, where the regular forward reads all of them every step.
+ TABLE_REUSE_ENV = "VLLM_DSV41_MONO_TABLE_REUSE"
+ ROUND_ENV = "VLLM_DSV41_MONO_ROUND"
++# "1": a step the regular path served (a request's prefill, with the first drafts it draws) releases its tokens when
++# all of its GPU work is done, not while the drafts are still being drawn. The kernel's next step queues behind those
++# drafts either way, so the request ends when it did; its first token is later by the drafts' GPU time (about 2.5 ms
++# of TTFT) and the time from it to the second token shorter by the same. Off by default.
++HOLD_OUTPUT_ENV = "VLLM_DSV41_MONO_HOLD_OUTPUT"
+ CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
+ 
+ _draft: Any = None  # the DSpark model of this worker (a weak reference)
+@@ -161,6 +166,7 @@ class StepSeam:
+         self.check = os.environ.get(CHECK_ENV, "0") == "1"
+         self.reuse_tables = os.environ.get(TABLE_REUSE_ENV, "0") == "1" and not self.check
+         self.round = os.environ.get(ROUND_ENV, "0") == "1" and not self.check
++        self.hold_output = os.environ.get(HOLD_OUTPUT_ENV, "0") == "1"
+         self._mapped: tuple | None = None  # (the runner's tables, vLLM's groups) -> the step's kernel tables (`_inputs`)
+         # (ROUND) vLLM's request states of the step being prepared, and whether vLLM left the step's positions, input
+         # ids, sequence lengths and lookback window to the preparation launch (the model state's `prepare_inputs`)
+@@ -230,6 +236,16 @@ class StepSeam:
+         self.batch = batch
+         return True
+ 
++    def holds_output(self, input_batch) -> bool:
++        """Whether the regular path's step for `input_batch` releases its
++        tokens only once its GPU work, the drafts it draws included, is done
++        (`HOLD_OUTPUT_ENV`): while the kernel serves decode, for a batch it
++        did not serve."""
++        held = self.hold_output and self.off is None and self.served is not input_batch
++        if held:
++            logger.info_once("gfx1250 step: a regular step's tokens are released when its drafts are drawn.")
++        return held
++
+     def _build(self) -> str | None:
+         from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
+ 
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index f7103ab..d4e91ca 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2737,7 +2737,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.kv_connector.finalize_step()
+         model_runner_output.ec_connector_output = ec_connector_output
+ 
+-        if self.speculator is not None and self.kv_connector.requires_step_completion:
++        if self.speculator is not None and (
++            self.kv_connector.requires_step_completion
++            # (or the model asks for it: `ModelState.step_holds_output`)
++            or (step_drafts is None and self.model_state.step_holds_output(input_batch))
++        ):
+             # The output copy was enqueued before the drafter's KV writes.
+             async_output.wait_for_stream(self.main_stream)
+ 
+diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
+index bb010fe..5b7438a 100644
+--- a/vllm/v1/worker/gpu/model_states/interface.py
++++ b/vllm/v1/worker/gpu/model_states/interface.py
+@@ -283,6 +283,13 @@ class ModelState(ABC):
+         states, as the runner would."""
+         return False
+ 
++    def step_holds_output(self, input_batch: InputBatch) -> bool:
++        """Whether this step's output waits for all of the step's GPU work,
++        the speculator's proposal included, instead of overlapping with it.
++        For a model whose next step queues behind that proposal anyway: the
++        tokens then reach the client as the next step starts."""
++        return False
++
+     def step_draft_tokens(self, input_batch: InputBatch) -> torch.Tensor | None:
+         """The next step's draft tokens `[num_reqs, num_speculative_steps]`
+         (contiguous) when the model drew them itself while it served
+-- 
+2.43.0
+

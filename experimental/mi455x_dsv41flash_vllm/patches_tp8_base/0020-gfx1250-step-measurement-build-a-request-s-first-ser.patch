@@ -1,7 +1,7 @@
 From e8f8ad6a8d863a1e824e94f3bd0aeb37f72dbd63 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 21:16:24 +0000
-Subject: [PATCH 20/21] gfx1250 step (measurement build): a request's first
+Subject: [PATCH 20/22] gfx1250 step (measurement build): a request's first
  served steps, one line a request
 
 P90 interactivity is set by short answers (10-150 tokens: a few steps), and
