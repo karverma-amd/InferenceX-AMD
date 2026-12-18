@@ -71,11 +71,12 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 
 ### Pull requests
 
-Patches 0001–0005 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) (rebased on
-it, merged in order on 2026-12-17). 0007 is open as [#6](https://github.com/karverma-amd/vllm/pull/6) against that
-`main`; it does not depend on 0006 (FP4 KV), which is not in the fork. 0008–0014 are not in the fork yet: its `main` is
-a newer vLLM than the image's, and 0009 / 0012 conflict there in `model_runner.py`, `model_states/interface.py` and
-`deepseek_v41/amd/model_state.py`.
+Patches 0001–0005 and 0007 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm)
+(rebased on it; 0001–0005 merged in order on 2026-12-17, 0007 as [#6](https://github.com/karverma-amd/vllm/pull/6) on
+2026-12-18). 0007 does not depend on 0006 (FP4 KV), which is not in the fork. 0008–0014 are not merged as they are
+here: the TP8 series that followed carries the same host changes on ATOM's #4542 kernels and is merged there as
+[#7](https://github.com/karverma-amd/vllm/pull/7)–[#21](https://github.com/karverma-amd/vllm/pull/21) (see
+`README_TP8.md`).
 
 | PR | Patch | What it optimizes |
 |---|---|---|

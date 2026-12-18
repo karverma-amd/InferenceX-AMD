@@ -1,4 +1,4 @@
-"""Cross-host smoke test of the HIP fabric peer memory the TP8 step kernel needs (patches_tp8_base 0013).
+"""Cross-host smoke test of the HIP fabric peer memory the TP8 step kernel needs (patches_tp8 0012).
 
 One GPU a host, no vLLM: the exporter allocates a fabric buffer, writes a pattern and publishes its handle; the
 importer (the other host of the same UALink pod) maps the handle, checks the pattern and writes a word back; the

@@ -93,6 +93,41 @@ the set as it is here was checked with the host tests (227 pass at TP4 and at TP
 `serve.sh` applies them for you (the `vllm/` files only). By hand, in a vLLM checkout at the image's revision:
 `git am patches_tp8/*.patch`.
 
+### Pull requests
+
+The whole series is merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) (2026-12-18, in
+this order; `main` is then at `93f29cb8d`). 0001–0005 were merged with the TP4 work
+([#1](https://github.com/karverma-amd/vllm/pull/1)–[#5](https://github.com/karverma-amd/vllm/pull/5)); the rest:
+
+| PR | Patch | What it does |
+|---|---|---|
+| [#6](https://github.com/karverma-amd/vllm/pull/6) | 0006 | ATOM #4542's host overlap and cluster rotation on the TP4 kernel |
+| [#7](https://github.com/karverma-amd/vllm/pull/7) | 0007 | ROCm/ATOM #4542's C1 kernels (c7217c23f), vendored: the step kernels that build at TP8 |
+| [#8](https://github.com/karverma-amd/vllm/pull/8) | 0008 | Those kernels on vLLM's packed KV records (`fp8_ds_mla`), read in place |
+| [#9](https://github.com/karverma-amd/vllm/pull/9) | 0009 | The host side on the #4542 kernel contract |
+| [#10](https://github.com/karverma-amd/vllm/pull/10) | 0010 | The routed up / gate activations as a build switch |
+| [#11](https://github.com/karverma-amd/vllm/pull/11) | 0011 | Fewer launches between two target launches, the two host switches, the measurement build |
+| [#12](https://github.com/karverma-amd/vllm/pull/12) | 0012 | Peer buffers over HIP fabric handles when the TP group spans hosts |
+| [#13](https://github.com/karverma-amd/vllm/pull/13) | 0013 | Less host work between a target launch's end and the next launch |
+| [#14](https://github.com/karverma-amd/vllm/pull/14) | 0014 | The host tests follow the TP width the kernels are built for |
+| [#15](https://github.com/karverma-amd/vllm/pull/15) | 0015 | Decode steps left to the regular path are counted and logged |
+| [#16](https://github.com/karverma-amd/vllm/pull/16) | 0016 | Measurement build: every CTA stamps each layer's parts |
+| [#17](https://github.com/karverma-amd/vllm/pull/17) | 0017 | Model Runner V2: no draft-token gather when only its width is read |
+| [#18](https://github.com/karverma-amd/vllm/pull/18) | 0018 | Measurement build: two more stamp points inside a layer |
+| [#19](https://github.com/karverma-amd/vllm/pull/19) | 0019 | Measurement build: a request's first served steps |
+| [#20](https://github.com/karverma-amd/vllm/pull/20) | 0020 | Measurement build: the GPU work queued before a request's first served step |
+| [#21](https://github.com/karverma-amd/vllm/pull/21) | 0021 | `VLLM_DSV41_MONO_HOLD_OUTPUT=1`: a regular step's tokens wait for the drafts it draws |
+
+The fork's `main` is a newer vLLM than the image's, so the results above are of `patches_tp8/` on the image, not of
+that `main`:
+
+- The step kernel's own files (`mono/gfx1250/`, `mono/common/hip_fabric.py`, `peer_memory.py`, the tests) are the
+  same there as in the patches. In vLLM's own files one change needed a hand merge ([#11](https://github.com/karverma-amd/vllm/pull/11):
+  `model_runner.py`, `model_states/interface.py`, `deepseek_v41/amd/model_state.py`, where that `main` already has
+  hooks for the logits rows and the draft counts); the others applied as they are.
+- On that `main` the 227 gfx1250 host tests pass with the kernels sized for TP4 and for TP8 (its `mono/gfx1250`,
+  `mono/common` and tests, over the image's vLLM). Nothing has run on a GPU there.
+
 ## Run it
 
 Both hosts need the image, the model at `/data/DeepSeek-V4.1-Flash`, and this folder at the same path; the leader
@@ -159,9 +194,17 @@ What to see in the leader's `server.log` once it serves: `gfx1250 step: built in
 ### 6. Host tests (no GPU)
 
 ```bash
-VLLM_TREE=/path/to/vllm-with-the-patches ./run_tests.sh          # the kernels sized for TP4
-TP=8 VLLM_TREE=/path/to/vllm-with-the-patches ./run_tests.sh     # sized for TP8
+git clone https://github.com/karverma-amd/vllm && T=$PWD/vllm    # or a checkout with patches_tp8/ applied
+TESTS="/t/models/deepseek_v41/amd/test_gfx1250_step_build.py /t/models/deepseek_v41/amd/test_gfx1250_step_config.py \
+  /t/models/deepseek_v41/amd/test_gfx1250_step_inputs.py /t/models/deepseek_v41/amd/test_gfx1250_step_records.py \
+  /t/models/deepseek_v41/amd/test_gfx1250_step_runner.py /t/models/deepseek_v41/amd/test_gfx1250_step_seam.py \
+  /t/models/deepseek_v41/amd/test_gfx1250_step_tables.py /t/models/deepseek_v41/amd/test_gfx1250_step_weights.py \
+  /t/models/deepseek_v41/amd/test_hip_fabric.py"
+VLLM_TREE=$T ./run_tests.sh $TESTS          # the kernels sized for TP4: 227 passed
+TP=8 VLLM_TREE=$T ./run_tests.sh $TESTS     # sized for TP8: 227 passed
 ```
+
+It mounts the tree's `mono/gfx1250`, `mono/common` and tests into the image (no GPU device) and runs pytest there.
 
 ## What had to be fixed to serve on two hosts
 
