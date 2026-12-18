@@ -73,14 +73,22 @@ EXTRA=""
 ASYNC_DEPTH=${ASYNC_DEPTH:-}
 [ -n "$ASYNC_DEPTH" ] && EXTRA+=" --async-scheduling-depth $ASYNC_DEPTH"
 # NNODES / NODE_RANK / MASTER_ADDR: vLLM's TP over several hosts (--distributed-executor-backend mp --nnodes ...), one
-# serve.sh a host with the same TP and its own NODE_RANK; rank 0 serves the API. The step kernel then needs the hosts in
-# one UALink pod (fabric peer memory: patches_tp8_base). Not yet run.
+# serve.sh a host with the same TP and its own NODE_RANK; rank 0 serves the API, the others run --headless (without it
+# a follower starts an engine of its own and fails in its first collective_rpc). The step kernel then needs the hosts
+# in one UALink pod (fabric peer memory: patches_tp8_base). tp8_two_node.sh starts and stops both hosts.
+# NET_IF: the interface the ranks reach each other on. Gloo and RCCL otherwise advertise the address the host name
+# resolves to, 127.0.1.1 on these hosts, and the group's full mesh fails with "connection refused".
 NNODES=${NNODES:-1}
 NODE_RANK=${NODE_RANK:-0}
 MASTER_ADDR=${MASTER_ADDR:-}
 if [ "$NNODES" -gt 1 ]; then
   [ -n "$MASTER_ADDR" ] || { echo "NNODES=$NNODES needs MASTER_ADDR (node rank 0's address)" >&2; exit 2; }
   EXTRA+=" --distributed-executor-backend mp --nnodes $NNODES --node-rank $NODE_RANK --master-addr $MASTER_ADDR"
+  [ "$NODE_RANK" -gt 0 ] && EXTRA+=" --headless"
+  NET_IF=${NET_IF:-$(ip -o -4 addr show | awk -v a="$MASTER_ADDR" '{split($4, x, "/"); if (x[1] == a) print $2}')}
+  NET_IF=${NET_IF:-$(ip -o route get "$MASTER_ADDR" | sed -n 's/.* dev \([^ ]*\).*/\1/p')}
+  [ -n "$NET_IF" ] || { echo "no interface reaches MASTER_ADDR $MASTER_ADDR (set NET_IF)" >&2; exit 2; }
+  ENVS+=" -e GLOO_SOCKET_IFNAME=$NET_IF -e NCCL_SOCKET_IFNAME=$NET_IF"
 fi
 [ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
 [ -n "$KV_DTYPE" ] && EXTRA+=" --kv-cache-dtype $KV_DTYPE"
