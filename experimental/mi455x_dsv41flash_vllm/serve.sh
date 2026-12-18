@@ -75,7 +75,7 @@ ASYNC_DEPTH=${ASYNC_DEPTH:-}
 # NNODES / NODE_RANK / MASTER_ADDR: vLLM's TP over several hosts (--distributed-executor-backend mp --nnodes ...), one
 # serve.sh a host with the same TP and its own NODE_RANK; rank 0 serves the API, the others run --headless (without it
 # a follower starts an engine of its own and fails in its first collective_rpc). The step kernel then needs the hosts
-# in one UALink pod (fabric peer memory: patches_tp8_base). tp8_two_node.sh starts and stops both hosts.
+# in one UALink pod (fabric peer memory: patches_tp8). tp8_two_node.sh starts and stops both hosts.
 # NET_IF: the interface the ranks reach each other on. Gloo and RCCL otherwise advertise the address the host name
 # resolves to, 127.0.1.1 on these hosts, and the group's full mesh fails with "connection refused".
 NNODES=${NNODES:-1}

@@ -2,7 +2,7 @@
 # GPU-free tests of the gfx1250 step patches: mounts a patched vLLM checkout's gfx1250 package and
 # tests into the image (no GPU device is passed to the container) and runs pytest.
 #   VLLM_TREE=~/vllm455 ./run_tests.sh [pytest args]
-#   TP=8 VLLM_TREE=~/vllm455 ./run_tests.sh      # the kernels sized for TP8 (the patches_tp8_base tree only)
+#   TP=8 VLLM_TREE=~/vllm455 ./run_tests.sh      # the kernels sized for TP8 (a tree with patches_tp8 only)
 set -euo pipefail
 V=${VLLM_TREE:-$HOME/vllm455}
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
