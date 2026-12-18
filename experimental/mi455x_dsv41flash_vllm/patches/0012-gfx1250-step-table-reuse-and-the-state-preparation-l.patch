@@ -1,0 +1,1226 @@
+From c654993f2485bab7fe54ba5e31428d1ef15044ac Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:52:48 +0000
+Subject: [PATCH 12/14] gfx1250 step: table reuse and the state preparation
+ launch, behind switches (off by default)
+
+Two more ways to launch less between two target launches. Both are off
+unless asked for and neither has run on a GPU.
+
+VLLM_DSV41_MONO_TABLE_REUSE=1
+- BlockTables.version counts every change of the block tables and every
+  rewrite of the forward-pass tables; for a batch the model serves itself the
+  runner gathers the tables when it moved, not every step, and computes no
+  slot mappings; the seam keeps the kernel block tables mapped from the same
+  tuple of tables.
+- The tables are then those of the last gather less the sliding-window
+  masking of blocks that fell out of the window since, which the kernel does
+  not read. A path that reads vLLM's inputs after all (its metadata builders,
+  a declined step's regular forward) refreshes them in place first
+  (ModelState.step_refresh).
+
+VLLM_DSV41_MONO_ROUND=1
+- The drafts the kernel drew are stored by vLLM's state update (post_update's
+  draft argument) after the draft launch: the speculator's copy and the store
+  into the request states were two more launches.
+- kernels/prep.py state build: the rows' positions and tokens and the
+  lookback window from vLLM's request states, as prepare_pos_seq_lens,
+  combine_sampled_and_draft_tokens and the lookback gather derive them, and
+  vLLM's step tensors written too. The runner holds it against vLLM's values
+  and against the regular preparation launch's step buffers on the first two
+  served steps (the step runs on vLLM's values either way); once equal, vLLM
+  leaves those three launches out for served steps. The default preparation
+  build is instruction-identical.
+
+Neither applies in check mode. CPU only: 211 host and compile tests.
+---
+ .../amd/test_gfx1250_step_build.py            |  18 ++
+ .../amd/test_gfx1250_step_runner.py           |  58 +++++
+ .../amd/test_gfx1250_step_seam.py             |  47 +++++
+ vllm/models/deepseek_v41/amd/model_state.py   |  63 ++++++
+ .../amd/mono/gfx1250/kernels/prep.py          | 103 +++++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 145 +++++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     |  38 +++-
+ vllm/v1/worker/gpu/block_table.py             |   9 +
+ vllm/v1/worker/gpu/model_runner.py            | 199 +++++++++++++++---
+ vllm/v1/worker/gpu/model_states/interface.py  |  30 +++
+ 10 files changed, 646 insertions(+), 64 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index d9bd09c..172cd2c 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -151,3 +151,21 @@ def test_the_preparation_launch_compiles():
+     assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
+     assert Q.scratch_bytes(elf) == 0
+     assert len(prep.keys(3)) == len(set(prep.keys(3)))
++
++
++def test_the_state_preparation_launch_compiles_and_keeps_the_pointer_places():
++    """A `state` build reads the rows' positions, tokens and the lookback
++    window from vLLM's request states; its pointers are past every other,
++    so one pointer table serves both builds."""
++    args = (C.ROWS_PER_REQ, C.SPEC_TOKENS, D.T_MAX, 3, 4, 3, 7, 129264, 4096, 8256, 480, 97 * 8)
++    plain = prep.build(*args)
++    plain(0, C.ROWS_PER_REQ, 1)
++    launch = prep.build(*args, state=True)
++    launch(0, C.ROWS_PER_REQ, 1)
++    (elf,) = launcher_code_objects(launch)
++    assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
++    assert Q.scratch_bytes(elf) == 0
++    assert elf != launcher_code_objects(plain)[0]
++    names = prep.keys(3, state=True)
++    assert names[: len(prep.keys(3))] == prep.keys(3) and names[len(prep.keys(3)) :] == list(prep.STATE_KEYS)
++    assert len(names) == len(set(names))
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 4654f6c..fbb971a 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -9,6 +9,7 @@ import os
+ from types import SimpleNamespace as NS
+ 
+ import numpy as np
++import torch
+ import pytest
+ 
+ pytest.importorskip("flydsl")
+@@ -108,6 +109,63 @@ def test_the_draft_launch_is_issued_once_and_before_another_path_takes_over():
+     assert calls == [(R.DRAFT, ("args",)), "launched", ("forget", ["a"])]
+ 
+ 
++def _prep_runner(state_prep):
++    """A runner's preparation-launch binding over stand-in buffers: one
++    state cache, a 3-token lookback window."""
++    from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep
++
++    r = R.StepRunner.__new__(R.StepRunner)
++    names = ("rpos tids dids kmeta ibat ibound1 ibound2 cplan1 wplan1 cplan2 wplan2 ctx_rcos ctx_rsin sparam snap "
++             "slots4").split()
++    r.tables = NS(lookup={"depth": 3, "token_map": torch.zeros(8, dtype=torch.int32)}, caches={"state": {4: None}},
++                  step={k: torch.zeros(8, dtype=torch.int32) for k in names})
++    r.scratch = {k: torch.zeros(8, dtype=torch.int32) for k in ("cnt", "ss", "mbest")}
++    r.draft_rope = torch.zeros(8)
++    r.sampling = NS(pinned=torch.zeros(8))
++    r.K = {"prep": prep}
++    r._state_prep = state_prep
++    r._prep_keys = prep.keys(1, state_prep)
++    r._ptab = torch.zeros(len(r._prep_keys), dtype=torch.int64)
++    r._prep_bound = None
++    step = dict(
++        input_ids=torch.zeros(6, dtype=torch.int32), positions=torch.zeros(6, dtype=torch.int64),
++        table_rows=torch.zeros(6, dtype=torch.int32), state_tables={4: torch.zeros(1, 4, dtype=torch.int32)},
++        lookback=torch.zeros(1, 3, dtype=torch.int32),
++    )
++    state = (
++        torch.zeros(1, dtype=torch.int64), torch.zeros(4, dtype=torch.int32), torch.zeros(4, 1, dtype=torch.int64),
++        torch.zeros(4, 5, dtype=torch.int64), torch.zeros(4, 64, dtype=torch.int32), torch.zeros(1, dtype=torch.int32),
++    )
++    return r, step, state
++
++
++def test_the_state_preparation_launch_is_pointed_at_the_request_states():
++    r, step, state = _prep_runner(True)
++    key = r._bind_prep(**step, state=state)
++    word = dict(zip(r._prep_keys, r._ptab.tolist()))
++    idx, computed, last, drafts, history, seq_lens = state
++    assert word["idx"] == idx.data_ptr() and word["nct"] == computed.data_ptr() and word["last"] == last.data_ptr()
++    assert word["drf"] == drafts.data_ptr() and word["atok"] == history.data_ptr() and word["seql"] == seq_lens.data_ptr()
++    assert (word["dstr"], word["astr"]) == (5, 64)
++    assert word["pos"] == step["positions"].data_ptr() and word["look"] == step["lookback"].data_ptr()
++    # the same tensors: the same key, nothing rebound; no request states: another key, their words zero
++    assert r._bind_prep(**step, state=state) == key
++    other = r._bind_prep(**step)
++    assert other != key
++    word = dict(zip(r._prep_keys, r._ptab.tolist()))
++    assert all(word[k] == 0 for k in r.K["prep"].STATE_KEYS) and word["pos"] == step["positions"].data_ptr()
++    # a layout the launch does not read as vLLM's
++    bad = (*state[:2], state[2].to(torch.int32), *state[3:])
++    with pytest.raises(R.MonoUnsupported, match="request states"):
++        r._bind_prep(**step, state=bad)
++
++
++def test_a_runner_without_the_state_launch_binds_as_before():
++    r, step, _ = _prep_runner(False)
++    r._bind_prep(**step)
++    assert len(r._ptab) == len(r.K["prep"].keys(1)) and "idx" not in r._prep_keys
++
++
+ def test_the_rotation_switch():
+     assert R.rotation_mode(None) is None and R.rotation_mode("off") is None
+     assert R.rotation_mode("vote") == "vote" and R.rotation_mode("2") == 2
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+index aeedac2..7962610 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_seam.py
+@@ -18,6 +18,8 @@ from test_gfx1250_step_config import text_config, vllm_config  # noqa: E402, I00
+ 
+ 
+ class Runner:
++    round_ok = False
++
+     def __init__(self):
+         self.forgot = 0
+         self.asked = []
+@@ -214,6 +216,51 @@ def test_a_taken_batch_reads_the_runner_tables_not_the_builders():
+     assert table_rows.tolist() == [0] * 6 and s.input_batch is ib
+ 
+ 
++def test_the_kernel_tables_stand_while_the_runner_hands_the_same_tables(monkeypatch):
++    """`TABLE_REUSE_ENV`: the runner hands a served batch the tuple of tables
++    of its last gather while no block table changed; the kernel block
++    tables mapped from them are then not mapped again. The step's bound on
++    the request's end is checked every step."""
++    monkeypatch.setenv(S.TABLE_REUSE_ENV, "1")
++    s = seam()
++    assert s.reuse_tables
++    ib, tables, slots, groups = step_model(s)
++    for _ in range(3):
++        assert s.takes(batch())
++        assert s.step_metadata(ib, tables, slots, groups) == {}
++    assert [g[0].mapped for g in groups] == [1, 1, 1, 1]
++    windows = s.inputs[0]
++    gathered = tuple(t.clone() for t in tables)  # a gather: another tuple
++    assert s.takes(batch())
++    assert s.step_metadata(ib, gathered, slots, groups) == {}
++    assert [g[0].mapped for g in groups] == [2, 2, 2, 2] and s.inputs[0][0] is not windows[0]
++    far = NS(num_reqs=1, num_tokens=6, seq_lens_cpu_upper_bound=np.array([1 << 30]), query_start_loc=ib.query_start_loc)
++    assert s.takes(batch())
++    assert s.step_metadata(far, gathered, slots, groups) is None and s.off is not None
++    # off unless asked for, and in check mode
++    monkeypatch.delenv(S.TABLE_REUSE_ENV)
++    assert not seam().reuse_tables
++    monkeypatch.setenv(S.TABLE_REUSE_ENV, "1")
++    monkeypatch.setenv(S.CHECK_ENV, "1")
++    assert not seam().reuse_tables
++
++
++def test_the_round_switch_fills_inputs_only_once_the_runner_checked(monkeypatch):
++    """`ROUND_ENV`: vLLM leaves a served step's inputs to the preparation
++    launch only after the runner held that launch's values against vLLM's
++    (`round_ok`), never once the kernel is off, never in check mode."""
++    assert not seam().round and not seam().fills_inputs()
++    monkeypatch.setenv(S.ROUND_ENV, "1")
++    s = seam()
++    assert s.round and not s.fills_inputs()
++    s.runner.round_ok = True
++    assert s.fills_inputs()
++    s.off = "a step's inputs"
++    assert not s.fills_inputs()
++    monkeypatch.setenv(S.CHECK_ENV, "1")
++    assert not seam().round
++
++
+ def test_check_mode_keeps_vllm_metadata_beside_the_step():
+     s = seam()
+     s.check = True
+diff --git a/vllm/models/deepseek_v41/amd/model_state.py b/vllm/models/deepseek_v41/amd/model_state.py
+index 201f960..e50a808 100644
+--- a/vllm/models/deepseek_v41/amd/model_state.py
++++ b/vllm/models/deepseek_v41/amd/model_state.py
+@@ -29,6 +29,9 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+         self._zero_replay_start: torch.Tensor | None = None
+         # the batch of the step whose attention metadata was built last
+         self._step_batch: Any | None = None
++        # gfx1250: the lookback window the step kernel fills itself, should
++        # the regular path need it after all (`_refresh_step`)
++        self._lookback_left: tuple | None = None
+ 
+     def _build_attn_metadata(
+         self,
+@@ -45,11 +48,13 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+         prelaunched: list[Any] = []
+         if not for_capture:
+             self._step_batch = input_batch
++            self._lookback_left = None  # (a previous step's: this step's is set by `prepare_inputs`, after this)
+             if self._step_seam is not None:
+                 # gfx1250: a batch the step kernel takes reads the block tables
+                 # and slot mappings directly; no builder runs for it, unless
+                 # the kernel declines the step once the forward has it.
+                 def regular() -> dict[str, Any]:
++                    self._refresh_step()
+                     return super(DeepseekV41RocmModelState, self)._build_attn_metadata(
+                         input_batch,
+                         cudagraph_mode,
+@@ -66,6 +71,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+                 )
+                 if step is not None:
+                     return step
++                # vLLM's builders read the runner's inputs of the batch
++                self._refresh_step()
+             if step_glue_on():
+                 prelaunched = swa_group_meta.prelaunch_swa(
+                     input_batch,
+@@ -108,6 +115,62 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+         seam = self._step_seam
+         return seam is not None and seam.takes(batch_req_state)
+ 
++    def _step_lean(self) -> Any:
++        """The seam, when the runner may leave inputs of a served batch as
++        they were: nothing else of this model state reads them then (the
++        decoder replay reads the tables and slot mappings of every batch; 2D
++        positions are derived from the runner's)."""
++        seam = self._step_seam
++        if seam is None or self.decoder_replay_layers is not None or self.rope_state is not None:
++            return None
++        return seam
++
++    def step_reuses_tables(self) -> bool:
++        seam = self._step_lean()
++        return seam is not None and seam.reuse_tables
++
++    def step_fills_inputs(self) -> bool:
++        seam = self._step_lean()
++        return seam is not None and seam.fills_inputs()
++
++    def step_draft_tokens(self, input_batch: Any) -> torch.Tensor | None:
++        seam = self._step_seam
++        if seam is None or not seam.round or seam.served is not input_batch:
++            return None
++        return seam.drafts(input_batch)
++
++    def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
++        seam = self._step_seam
++        if seam is not None and seam.round:
++            # what the state preparation launch reads: the batch's index
++            # map, the request states, vLLM's sequence lengths
++            seam.state = (
++                input_batch.idx_mapping,
++                req_states.num_computed_tokens.gpu,
++                req_states.last_sampled_tokens,
++                req_states.draft_tokens,
++                req_states.all_token_ids.gpu,
++                input_batch.seq_lens,
++            )
++            seam.inputs_left = self.step_inputs_left
++        if not self.step_inputs_left or self.lookback_token_ids is None:
++            self._lookback_left = None
++            return super().prepare_inputs(input_batch, req_states)
++        # The step kernel's preparation launch gathers the lookback window
++        # (and the positions it is gathered at) itself.
++        self._lookback_left = (input_batch, req_states)
++        return {"lookback_token_ids": self.lookback_token_ids}
++
++    def _refresh_step(self) -> None:
++        """Before a path that reads the runner's inputs of a served batch:
++        whatever the runner and this state left as the previous step had it
++        (`ModelState.step_refresh`), brought up to date in place."""
++        if self.step_refresh is not None:
++            self.step_refresh()
++        left, self._lookback_left = self._lookback_left, None
++        if left is not None:
++            self._fill_lookback(*left)
++
+     def _step_samplers(self, sampler: Any) -> tuple[Any, Any]:
+         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
+index 7f48fd0..bd0dbfa 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/prep.py
+@@ -24,7 +24,17 @@
+     all     the hand-off counters and sums of squares zeroed, the Markov maxima at INT64_MIN
+ 
+ The pointers come from one int64 table (``keys``), filled by the host when an address changes; the sizes are the
+-build's."""
++build's.
++
++A ``state`` build takes the positions, the tokens and the lookback window from vLLM's request states instead of from the
++step tensors, as vLLM's own launches derive them for a decode step (``prepare_pos_seq_lens``,
++``combine_sampled_and_draft_tokens``, the model state's lookback gather), and writes those step tensors too:
++
++    request q of the batch: its state row r = idx[q], its computed tokens nc = nct[r]   (r * astr < 2^31: the host checks)
++    row t (request t // ROWS, row j = t % ROWS of it): position nc + j; token: the last sampled one (last[r]) at j = 0,
++            else draft j - 1 (drf[r][j - 1])
++    lookback column c of request q: atok[r][nc - 1 - c], -1 before the request's first token
++    CTA 5   vLLM's positions, input ids, sequence lengths (nc + ROWS) and lookback window"""
+ from __future__ import annotations
+ 
+ import flydsl.compiler as flyc
+@@ -41,12 +51,19 @@ WORDS = 4   # attention.KMETA
+ RATIOS = (1, 2)   # the compression ratios of the plans (vis1 / cp1 / wp1, then vis2 / cp2 / wp2)
+ 
+ 
+-def keys(nstate):
++# a ``state`` build's pointers, past every other: the batch's index map [requests] i64, the request states' computed
++# tokens [max] i32, last sampled tokens [max][1] i64, draft tokens [max][dstr] i64 and token history [max][astr] i32
++# (dstr / astr: words a request), and vLLM's sequence lengths [requests] i32
++STATE_KEYS = ("idx", "nct", "last", "drf", "dstr", "atok", "astr", "seql")
++
++
++def keys(nstate, state=False):
+     """The pointer table's names, in order. ring<i> / rstr<i> / slots<i>: state cache i's block table, its words a
+     request, and the step buffer of its requests' state blocks; look / lstr: the lookback window and its words a
+-    request."""
+-    return ("pos ids breq rpos tids dids kmeta ibat vis1 vis2 cp1 wp1 cp2 wp2 rope ctxcos ctxsin spsrc spdst cnt ss "
+-            "mbest tmap look lstr snap").split() + [f"{k}{i}" for i in range(nstate) for k in ("ring", "rstr", "slots")]
++    request. state: with ``STATE_KEYS`` (appended: the other names keep their places)."""
++    return (("pos ids breq rpos tids dids kmeta ibat vis1 vis2 cp1 wp1 cp2 wp2 rope ctxcos ctxsin spsrc spdst cnt ss "
++             "mbest tmap look lstr snap").split() + [f"{k}{i}" for i in range(nstate) for k in ("ring", "rstr", "slots")]
++            + (list(STATE_KEYS) if state else []))
+ 
+ 
+ def _i32(p, i):
+@@ -57,17 +74,55 @@ def _i64(p, i):
+     return hx.gload(p + I64(i) * 8, I64)
+ 
+ 
+-def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp):
++def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp,
++          state=False):
+     """The launcher. cap: the step buffers' rows (plans, kmeta, ibat); nstate: compressor state caches; ngram / depth:
+     the Engram n-gram length and the lookback window's columns; pad_id: the compressed pad id; dead_token: the image
+     token; ncnt / nss / nsp: 4-byte words of the hand-off counters, the sums of squares and the sampling rows;
+-    nmbest: 8-byte words of the Markov maxima."""
++    nmbest: 8-byte words of the Markov maxima. state: the positions, tokens and lookback window from vLLM's request
++    states (the module's docstring)."""
+     ROWS = rows_per_request
+     RA, RB = RATIOS
+-    KEYS = keys(nstate)
+-    keyed = (ROWS, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp)
++    state = bool(state)
++    KEYS = keys(nstate, state)
++    keyed = (ROWS, extra_write, cap, nstate, ngram, depth, pad_id, dead_token, ncnt, nss, nmbest, nsp) + (("state",) if state else ())
+     assert cap <= THREADS and 0 < depth and ngram - 1 <= depth
+ 
++    # (a state build) every index of its loads is a 32-bit lane value behind opaque_v: with a wave-uniform or a 64-bit
++    # index LLVM selects a scaled-offset global load on a 64-bit VGPR address, which gfx1250 rejects ("scale_offset is not
++    # supported for this instruction"; kernels/compressor.py stage_crow) -- also for the plan loop's scalar row index,
++    # whose base pointer a state build keeps in VGPRs (_ix). The plain build's code is unchanged (_ix: identity).
++    _ix = hx.opaque_v if state else (lambda x: x)
++
++    def _sources(P, pos, ids):
++        """(plain python, traced inside the body) The rows' positions and tokens, the lookback window's words and a
++        request's computed tokens: from the step tensors, or (a state build) from vLLM's request states."""
++        if not state:
++            return (lambda i: _i64(pos, i)), (lambda i: _i32(ids, i)), (lambda q, col, lrow: _i32(lrow, col)), None
++        sidx, snct = P("idx"), P("nct")
++
++        def row_of(q):   # request q's row of the request states
++            return hx.opaque_v(_i64(sidx, hx.opaque_v(q)).to(I32))
++
++        def nc_of(q):   # request q's computed tokens (i32)
++            return _i32(snct, row_of(q))
++
++        def pos_at(i):
++            return hx.opaque_v(nc_of(i // ROWS) + i % ROWS).to(I64)
++
++        def id_at(i):
++            r = row_of(i // ROWS)
++            j = i % ROWS
++            drafted = _i64(P("drf"), hx.opaque_v(r * P("dstr").to(I32) + fx.max(j - I32(1), I32(0)))).to(I32)
++            return hx.opaque_v((j == I32(0)).select(_i64(P("last"), r).to(I32), drafted))
++
++        def look_at(q, col, lrow):   # (q: the request of the batch)
++            at = nc_of(q) - I32(1) - col
++            tok = _i32(P("atok"), hx.opaque_v(row_of(q) * P("astr").to(I32) + fx.max(at, I32(0))))
++            return hx.opaque_v((at >= I32(0)).select(tok, I32(-1)))
++
++        return pos_at, id_at, look_at, nc_of
++
+     @flyc.kernel(known_block_size=[THREADS, 1, 1])
+     def body(tab: Int64, n: fx.Int32, req: fx.Int32):
+         _ = keyed
+@@ -80,11 +135,23 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+         pos = P("pos")
+         ids = P("ids")
+         breq = P("breq")
++        pos_at, id_at, look_at, nc_of = _sources(P, pos, ids)
++        if fx.const_expr(state):
++            if b == 5:   # vLLM's own step tensors, as its launches fill them
++                if t < n:
++                    hx.gstore(pos + I64(t) * 8, pos_at(t))
++                    hx.gstore(ids + I64(t) * 4, id_at(t))
++                if t < req:
++                    hx.gstore(P("seql") + I64(t) * 4, nc_of(t) + I32(ROWS))
++                for k0 in range_constexpr(0, (cap // ROWS) * depth, THREADS):
++                    k = t + k0
++                    if k < req * depth:
++                        hx.gstore(P("look") + (I64(k // depth) * P("lstr") + I64(k % depth)) * 4, look_at(k // depth, k % depth, None))
+         if b == 0:
+             kmeta = P("kmeta")
+             ibat = P("ibat")
+             if t < n:
+-                p = _i64(pos, t)
++                p = pos_at(t)
+                 q = _i32(breq, t)
+                 first = fx.max(p - I64(D.WINDOW - 1), I64(0))
+                 hx.gstore(kmeta + I64(t * WORDS) * 4, first.to(I32))
+@@ -92,7 +159,7 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+                 hx.gstore(kmeta + I64(t * WORDS + 2) * 4, q)
+                 hx.gstore(kmeta + I64(t * WORDS + 3) * 4, I32(0))
+                 hx.gstore(P("rpos") + I64(t) * 8, p)
+-                hx.gstore(P("tids") + I64(t) * 4, _i32(ids, t))
++                hx.gstore(P("tids") + I64(t) * 4, id_at(t))
+                 hx.gstore(ibat + I64(t) * 4, q)
+                 hx.gstore(P("vis1") + I64(t) * 4, ((p + I64(1)) // I64(RA)).to(I32))
+                 hx.gstore(P("vis2") + I64(t) * 4, ((p + I64(1)) // I64(RB)).to(I32))
+@@ -101,7 +168,7 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+                     hx.gstore(kmeta + I64(t * WORDS + u) * 4, I32(0))
+                 hx.gstore(ibat + I64(t) * 4, I32(-1))
+             if t < req * (ROWS - 1):
+-                hx.gstore(P("dids") + I64(t) * 4, _i32(ids, (t // (ROWS - 1)) * ROWS + 1 + t % (ROWS - 1)))
++                hx.gstore(P("dids") + I64(t) * 4, id_at((t // (ROWS - 1)) * ROWS + 1 + t % (ROWS - 1)))
+             if t < req:
+                 for s in range_constexpr(nstate):
+                     blk = _i32(P(f"ring{s}"), I64(t) * P(f"rstr{s}"))
+@@ -112,7 +179,7 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+             for k0 in range_constexpr(0, cap * half, THREADS):
+                 k = t + k0
+                 if k < n * half:
+-                    src = _i64(pos, k // half) * I64(D.RCS) + I64(k % half)
++                    src = pos_at(k // half) * I64(D.RCS) + I64(k % half)
+                     hx.gstore(P("ctxcos") + I64(k) * 4, hx.gload(rope + src * 4, fx.Float32))
+                     hx.gstore(P("ctxsin") + I64(k) * 4, hx.gload(rope + (src + I64(half)) * 4, fx.Float32))
+         if b == 2:   # the plans: every row -1, then the kept rows [row, request, position, window] in order
+@@ -132,12 +199,12 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+                     wi = I32(0)
+                     for i_ in range(n):
+                         i = I32(i_)
+-                        p = _i64(pos, i).to(I32)
++                        p = pos_at(i).to(I32)
+                         j = i % ROWS
+                         end = p - j + ROWS   # the request's end: its rows are consecutive positions
+                         cm = ((p + I32(1)) % I32(R)) == I32(0)
+                         wm = (p + I32(R + extra_write)) >= end
+-                        rec = [i, _i32(breq, i), p, fx.max(I32(R - 1) - j, I32(0))]
++                        rec = [i, _i32(breq, _ix(i)), p, fx.max(I32(R - 1) - j, I32(0))]
+                         if cm & (ci < I32(cap)):
+                             for u in range_constexpr(4):
+                                 hx.gstore(cp + I64(ci * 4 + u) * 4, rec[u])
+@@ -159,13 +226,13 @@ def build(rows_per_request, extra_write, cap, nstate, ngram, depth, pad_id, dead
+                 look = P("look")
+                 local = t % ROWS
+                 q = _i32(breq, t)
+-                p = _i64(pos, t)
++                p = pos_at(t)
+                 lrow = look + I64(q) * P("lstr") * 4
+                 for shift in range_constexpr(ngram):
+                     inb = local >= I32(shift)   # the step's own token
+-                    tok = _i32(ids, inb.select(t - I32(shift), I32(0)))
++                    tok = id_at(inb.select(t - I32(shift), I32(0)))
+                     col = fx.min(fx.max(I32(shift - 1) - local, I32(0)), I32(depth - 1))
+-                    wt = _i32(lrow, col)
++                    wt = look_at(t // ROWS, col, lrow)   # (a state build: from the request states -- CTA 5 is writing vLLM's window)
+                     known = (I32(shift - 1) - local < I32(depth)) & (wt >= I32(0))
+                     src = inb.select(tok, fx.max(wt, I32(0)))
+                     cv = (src == I32(dead_token)).select(I64(-1), hx.gload(tmap + I64(src) * 4, I32).to(I64))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index f1ac617..cdcf50f 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -88,6 +88,10 @@ GAP_ENV = "VLLM_DSV41_MONO_GAP"
+ # attention metadata was being built, the model's forward was entered, the launch was issued
+ HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "issue")
+ PREP, TARGET, DRAFT = 0, 1, 2  # the step's launchers, in stream order
++PREP_STATE = 3  # the preparation launch that reads vLLM's request states (`StepRunner(state_prep=True)`)
++ROUND_CHECKS = 2  # served steps on which that launch's values are held against vLLM's before it replaces them
++# the step buffers the kernel fills, not the preparation launch
++NOT_PREPARED = ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")
+ 
+ 
+ def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
+@@ -323,9 +327,14 @@ class StepRunner:
+         kv_rec: "fp8" (`fp8_ds_mla` caches) or "fp4" (`nvfp4_ds_mla`).
+         forced: `config.forced_acceptance` of the deployment, or None.
+         noise_token_id: the DSpark noise token.
++        state_prep: also build the preparation launch that takes a step's
++            positions, tokens and lookback window from vLLM's request states
++            and writes vLLM's step tensors (`kernels/prep.py`, a state
++            build). It replaces the regular one once `round_ok`: its values
++            matched vLLM's on `ROUND_CHECKS` served steps (`_round_check`).
+     """
+ 
+-    def __init__(self, target, lm_head, draft, text_config, kv_rec, forced, noise_token_id) -> None:
++    def __init__(self, target, lm_head, draft, text_config, kv_rec, forced, noise_token_id, state_prep=False) -> None:
+         from vllm.distributed.parallel_state import get_tp_group
+         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+ 
+@@ -419,7 +428,10 @@ class StepRunner:
+         )
+         self.sampling = SamplingRows(forced)
+         # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
+-        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]))
++        self._state_prep = bool(state_prep)
++        self.round_ok = False
++        self._round_checks = 0
++        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]), self._state_prep)
+         self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
+         self._prep_bound = None
+         self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
+@@ -434,7 +446,7 @@ class StepRunner:
+         self._steps = 0
+         t0 = time.perf_counter()
+         self.launchers = self._build()
+-        self._fast: list = [None, None, None]
++        self._fast: list = [None, None, None, None]
+         logger.info(
+             "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+@@ -466,16 +478,30 @@ class StepRunner:
+             S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
+         )
+         launchers = (prep, *(b[0] for b in built))
++        if self._state_prep:
++            try:  # (a failure here leaves the regular preparation launch: alike on every rank, the same source)
++                state = self.K["prep"].build(
++                    ROWS_PER_REQ, ROWS_PER_REQ - 1, buffers.T_MAX, len(self.tables.caches["state"]), NGRAM,
++                    look["depth"], look["pad_id"], look["dead_token"],
++                    S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
++                    state=True,
++                )
++                with compile_only():
++                    state(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
++                launchers = (*launchers, state)
++            except Exception as err:
++                self._state_prep = False
++                logger.warning("gfx1250 step: no state preparation launch (%s: %s)", type(err).__name__, err)
+         why = None
+         try:
+             with compile_only():
+                 prep(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
+-                for launch in launchers[1:]:
++                for launch in launchers[1:3]:
+                     launch(*self._launch_args(), stream=torch.cuda.current_stream())
+             props = torch.cuda.get_device_properties(self.device)
+             binaries = [
+                 (elf, entry_symbol(elf), D.CTAS, info["BLOCK"], info["SMEM"], D.CL)
+-                for launch, (_, info) in zip(launchers[1:], built)
++                for launch, (_, info) in zip(launchers[1:3], built)
+                 for elf in launcher_code_objects(launch)
+             ]
+             why = admission_refusal(
+@@ -584,10 +610,11 @@ class StepRunner:
+             logger.info("gfx1250 step: %s", line)
+         return ms
+ 
+-    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback) -> tuple:
++    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback, state=None) -> tuple:
+         """Points the preparation launch at this step's tensors; returns their
+         addresses and strides (the key of the step's CUDA graph: a replay
+-        reads the same addresses)."""
++        reads the same addresses). state: vLLM's request states for the state
++        preparation launch (`step`), or None."""
+         if (
+             input_ids.dtype != torch.int32 or positions.dtype != torch.int64 or table_rows.dtype != torch.int32
+             or lookback.dtype != torch.int32 or lookback.ndim != 2 or lookback.stride(1) != 1
+@@ -606,9 +633,23 @@ class StepRunner:
+         key = (
+             input_ids.data_ptr(), positions.data_ptr(), table_rows.data_ptr(), lookback.data_ptr(),
+             lookback.stride(0), tuple(sorted(rings.items())),
++            None if state is None else tuple(t.data_ptr() for t in state),
+         )
+         if key == self._prep_bound:
+             return key
++        from_state: dict = {}
++        if state is not None:
++            idx, computed, last, drafts, history, seq_lens = state
++            if (
++                idx.dtype != torch.int64 or computed.dtype != torch.int32 or last.dtype != torch.int64
++                or drafts.dtype != torch.int64 or history.dtype != torch.int32 or seq_lens.dtype != torch.int32
++                or last.ndim != 2 or last.stride(0) != 1 or drafts.ndim != 2 or drafts.shape[1] != D.DSPARK_W
++                or drafts.stride(1) != 1 or history.ndim != 2 or history.stride(1) != 1
++                or history.shape[0] * history.stride(0) >= 1 << 31 or drafts.shape[0] * drafts.stride(0) >= 1 << 31
++                or not (idx.is_contiguous() and computed.is_contiguous() and seq_lens.is_contiguous())
++            ):
++                raise MonoUnsupported("the request states' layout (the state preparation launch)")
++            from_state = {"idx": idx, "nct": computed, "last": last, "drf": drafts, "atok": history, "seql": seq_lens}
+         if list(state_tables) != list(self.tables.caches["state"]):
+             raise MonoUnsupported(f"state block tables of layers {list(state_tables)}")
+         S, C = self.tables.step, self.scratch
+@@ -622,14 +663,70 @@ class StepRunner:
+             **{f"slots{n}": S[f"slots{layer}"] for n, layer in enumerate(state_tables)},
+         }
+         values = {"lstr": lookback.stride(0), **rings}
++        if self._state_prep:  # (the state launch's pointers: zero for a step that does not take it)
++            values.update({k: 0 for k in self.K["prep"].STATE_KEYS})
++            if state is not None:
++                at.update(from_state)
++                for k in from_state:
++                    del values[k]
++                values.update(dstr=from_state["drf"].stride(0), astr=from_state["atok"].stride(0))
+         words = [values[k] if k in values else at[k].data_ptr() for k in self._prep_keys]
+         self._ptab.copy_(torch.tensor(words, dtype=torch.int64))
+         self._prep_bound = key
+         return key
+ 
+-    def _prepare(self, rows: int) -> None:
+-        """The preparation launch of a step of `rows` rows, on the current stream."""
+-        self._launch(PREP, (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()))
++    def _prepare(self, rows: int, from_state: bool = False) -> None:
++        """The preparation launch of a step of `rows` rows, on the current
++        stream (from_state: the one that reads vLLM's request states)."""
++        self._launch(
++            PREP_STATE if from_state else PREP,
++            (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()),
++        )
++
++    def _round_check(self, rows: int, input_ids, positions, lookback, seq_lens) -> None:
++        """One of the first `ROUND_CHECKS` served steps of a runner with a
++        state preparation launch: that launch's values against vLLM's.
++
++        vLLM's launches filled the step's positions, input ids, sequence
++        lengths and lookback window; they are set aside and overwritten, the
++        state launch fills them and the step buffers from the request states,
++        and both are compared with vLLM's values and with the step buffers
++        the regular preparation launch derives from them. vLLM's values are
++        put back either way: this step runs on them. Equal on `ROUND_CHECKS`
++        steps: `round_ok`. Any difference: the state launch is not used."""
++        req = rows // ROWS_PER_REQ
++        S = self.tables.step
++        names = [k for k in S if k not in NOT_PREPARED]
++        mine = {"positions": positions[:rows], "input ids": input_ids[:rows], "sequence lengths": seq_lens[:req],
++                "lookback window": lookback[:req]}
++        theirs = {k: v.clone() for k, v in mine.items()}
++        for v in mine.values():
++            v.fill_(-7)
++        self._prepare(rows, from_state=True)
++        torch.cuda.synchronize()
++        got = {k: v.clone() for k, v in mine.items()} | {k: S[k].clone() for k in names}
++        for k, v in mine.items():
++            v.copy_(theirs[k])
++        self._prepare(rows)
++        torch.cuda.synchronize()
++        want = theirs | {k: S[k] for k in names}
++        bad = [k for k in got if not torch.equal(got[k].view(torch.uint8), want[k].reshape(got[k].shape).view(torch.uint8))]
++        if bad:
++            self._state_prep = False
++            k = bad[0]
++            logger.warning(
++                "gfx1250 step: the state preparation launch differs from vLLM's values in %s (rank %d; %s: %s against "
++                "%s); not used", bad, self.rank, k, got[k].flatten()[:12].tolist(), want[k].flatten()[:12].tolist(),
++            )
++            return
++        self._round_checks += 1
++        if self._round_checks >= ROUND_CHECKS:
++            self.round_ok = True
++            logger.info(
++                "gfx1250 step: the state preparation launch matched vLLM's values on %d steps; it fills the served "
++                "steps' positions, input ids, sequence lengths and lookback window from now on (rank %d)",
++                self._round_checks, self.rank,
++            )
+ 
+     def check_inputs(self, input_ids, positions, table_rows, state_tables, lookback) -> list[str]:
+         """Check mode: the step buffers the preparation launch wrote against
+@@ -637,7 +734,7 @@ class StepRunner:
+         Returns the names of those that differ."""
+         self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
+         S, look = self.tables.step, self.tables.lookup
+-        names = [k for k in S if k not in ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")]
++        names = [k for k in S if k not in NOT_PREPARED]
+         held = {"cnt": self.scratch["cnt"], "ss": self.scratch["ss"], "mbest": self.scratch["mbest"]}
+         self._prepare(input_ids.numel())
+         torch.cuda.synchronize()
+@@ -653,6 +750,7 @@ class StepRunner:
+     def step(
+         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
+         lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
++        state: tuple | None = None, state_only: bool = False,
+     ) -> None:
+         """One step's preparation and target launches, on the current stream;
+         its draft launch is held for `launch_draft`.
+@@ -670,6 +768,13 @@ class StepRunner:
+                 requests' sampling (`SamplingRows.fill`).
+             marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
+                 on the way to this step, for the timeline.
++            state: vLLM's request states for the state preparation launch
++                (the batch's index map, the computed tokens, last sampled
++                tokens, draft tokens and token history, and vLLM's sequence
++                lengths), or None.
++            state_only: vLLM left the step's positions, input ids, sequence
++                lengths and lookback window to that launch: refused
++                (`MonoUnsupported`) when it cannot run.
+ 
+         The preparation and target launches read fixed addresses only: the
+         second step with the same addresses captures them as a CUDA graph,
+@@ -689,7 +794,15 @@ class StepRunner:
+             t_issue = time.perf_counter()
+         self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+         self.tables.bind_step(window_tables, compressed_tables)
+-        key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
++        if not self._state_prep:
++            state = None
++        from_state = state is not None and self.round_ok
++        if state_only and not from_state:
++            raise MonoUnsupported("the step's inputs were left to the state preparation launch, which is not in use")
++        key = (
++            self._bind_prep(input_ids, positions, table_rows, state_tables, lookback, state),
++            self.tables._tables_key, from_state,
++        )
+         # The previous launch's STOP area: its copy queues behind that step's draft launch for GPU room, so this
+         # step's host preparation, which needs none of it, runs first.
+         self._check_previous()
+@@ -701,13 +814,17 @@ class StepRunner:
+                 if vote.left > 0:
+                     vote.add(self._lite_host.numpy())
+ 
++        if state is not None and not self.round_ok:
++            self._round_check(rows, input_ids, positions, lookback, state[5])
++
+         def first() -> None:
+-            self._prepare(rows)
++            self._prepare(rows, from_state)
+             self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
+ 
++        prep = PREP_STATE if from_state else PREP
+         if self._graph is not None and self._graph[0] == key:
+             self._graph[1][vote.rot].replay()
+-        elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
++        elif self._seen == key and self._fast[prep] is not None and self._fast[TARGET] is not None:
+             # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
+             # table) captures again. Voting: a graph a rotation (the launch's argument is baked into it), every one
+             # now, so a later vote replays one that exists.
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index adbc7ce..c865e8d 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -45,6 +45,16 @@ logger = init_logger(__name__)
+ # (`kernels/dims.py`), so they are imported where a step first needs them.
+ KV_RECORD = {"auto": "fp8", "fp8": "fp8", "fp8_ds_mla": "fp8", "nvfp4_ds_mla": "fp4"}
+ CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
++# Fewer launches between two target launches, each off unless "1" (not yet validated on a GPU):
++#   TABLE_REUSE  the runner gathers a served batch's block tables, and this seam maps them to kernel blocks, when a
++#                block table changed, not every step; the runner computes no slot mappings for it;
++#   ROUND        the drafts the kernel drew are stored by vLLM's state update (one launch), and, once the state
++#                preparation launch's values matched vLLM's on the first served steps (`runner.ROUND_CHECKS`), it fills
++#                the step's positions, input ids, sequence lengths and lookback window from the request states instead
++#                of three vLLM launches.
++# Neither applies in check mode, where the regular forward reads all of them every step.
++TABLE_REUSE_ENV = "VLLM_DSV41_MONO_TABLE_REUSE"
++ROUND_ENV = "VLLM_DSV41_MONO_ROUND"
+ CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
+ 
+ _draft: Any = None  # the DSpark model of this worker (a weak reference)
+@@ -149,6 +159,13 @@ class StepSeam:
+         )
+         self.masked = bool(vllm_config.model_config.masked_token_ids)
+         self.check = os.environ.get(CHECK_ENV, "0") == "1"
++        self.reuse_tables = os.environ.get(TABLE_REUSE_ENV, "0") == "1" and not self.check
++        self.round = os.environ.get(ROUND_ENV, "0") == "1" and not self.check
++        self._mapped: tuple | None = None  # (the runner's tables, vLLM's groups) -> the step's kernel tables (`_inputs`)
++        # (ROUND) vLLM's request states of the step being prepared, and whether vLLM left the step's positions, input
++        # ids, sequence lengths and lookback window to the preparation launch (the model state's `prepare_inputs`)
++        self.state: tuple | None = None
++        self.inputs_left = False
+         self.req_ok = torch.zeros(sampler.sampling_states.max_num_reqs, dtype=torch.bool).numpy()
+         self.runner: Any = None
+         self.off: str | None = None  # why the kernel serves nothing more
+@@ -218,7 +235,7 @@ class StepSeam:
+         try:
+             self.runner = StepRunner(
+                 self.model.model, self.model.lm_head, draft.model, text, self.kv_rec,
+-                self.forced, get_parallel_drafting_token_id(text),
++                self.forced, get_parallel_drafting_token_id(text), state_prep=self.round,
+             )
+         except MonoUnsupported as err:
+             self.off = str(err)
+@@ -272,6 +289,12 @@ class StepSeam:
+         self._skipped = ({}, regular)
+         return self._skipped[0]
+ 
++    def fills_inputs(self) -> bool:
++        """Whether the preparation launch fills the next served step's
++        positions, input ids, sequence lengths and lookback window itself
++        (`ROUND_ENV`, once its values matched vLLM's: `StepRunner.round_ok`)."""
++        return self.round and self.off is None and self.runner is not None and self.runner.round_ok
++
+     def _decline(self, why: str, base, args):
+         """A taken step the kernel does not run after all: the kernel serves
+         nothing more, and vLLM's regular forward serves this step -- over
+@@ -303,6 +326,15 @@ class StepSeam:
+         it."""
+         from .inputs import step_refusal
+ 
++        end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
++        kept = self._mapped
++        if self.reuse_tables and kept is not None and kept[0] is block_tables and kept[1] is attn_groups:
++            # the runner gathered nothing since (the same tuple of tables: `ModelState.step_reuses_tables`): the kernel
++            # block tables mapped from them stand (a launch a cache group otherwise)
++            windows, compressed, states = kept[2]
++            why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
++            return why if why is not None else (windows, compressed, states, self._table_rows)
++        self._mapped = None
+         t, groups, mapped = self.runner.tables, self._groups(attn_groups), {}
+ 
+         def table(prefix):
+@@ -332,10 +364,11 @@ class StepSeam:
+                 # slot is that block * RING + position % RING; the runner's slot mapping, a paged cache's, is not it):
+                 # the preparation launch reads it there
+                 states[i] = ring
+-        end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
+         why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
+         if why is not None:
+             return why
++        if self.reuse_tables:
++            self._mapped = (block_tables, attn_groups, (windows, compressed, states))
+         return windows, compressed, states, self._table_rows
+ 
+     def _check_inputs(self, md: dict) -> None:
+@@ -405,6 +438,7 @@ class StepSeam:
+                 batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx],
+                 [int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
+                 draft_temperatures=states_np.draft_temperature.np[idx], marks=self.marks,
++                state=self.state if self.round else None, state_only=self.inputs_left,
+             )
+         except MonoUnsupported as err:  # refused before any launch: the regular path serves the step
+             return self._decline(f"a taken step's launch: {err}", base, args)
+diff --git a/vllm/v1/worker/gpu/block_table.py b/vllm/v1/worker/gpu/block_table.py
+index 56f4855..519abde 100644
+--- a/vllm/v1/worker/gpu/block_table.py
++++ b/vllm/v1/worker/gpu/block_table.py
+@@ -102,6 +102,11 @@ class BlockTables:
+             torch.zeros_like(b.gpu) for b in self.block_tables
+         ]
+         self._num_dirty_rows = 0
++        # Bumped by every change of the block tables and by every rewrite of
++        # the forward-pass tables (`input_block_tables`): while it stands,
++        # the tables a gather left there are that gather's, less the
++        # sliding-window masking of blocks that fell out of the window since.
++        self.version = 0
+ 
+         self.slot_mappings = make_slot_mappings(
+             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
+@@ -141,6 +146,8 @@ class BlockTables:
+         new_block_ids: tuple[list[int], ...],
+         overwrite: bool,
+     ) -> None:
++        if overwrite or any(new_block_ids):
++            self.version += 1
+         for i in range(self.num_kv_cache_groups):
+             start = self.num_blocks.np[i, req_index] if not overwrite else 0
+             block_ids = new_block_ids[i]
+@@ -203,6 +210,7 @@ class BlockTables:
+             out_ptrs = self.input_block_table_ptrs
+             num_rows = max(num_rows, self._num_dirty_rows)
+             self._num_dirty_rows = num_reqs
++            self.version += 1
+         else:
+             assert out_ptrs is not None
+             assert len(out) == self.num_kv_cache_groups
+@@ -233,6 +241,7 @@ class BlockTables:
+         # block rather than through the previous real step's (stale) block
+         # ids, which may point at blocks since freed and reallocated.
+         num_rows = max(num_reqs, self._num_dirty_rows)
++        self.version += 1
+         for block_table in self.input_block_tables:
+             block_table[:num_rows].zero_()
+         # Profiling may populate the returned rows with valid block IDs.
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 233ba22..91848a8 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -390,6 +390,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self._step_uploads: dict[str, tuple[Any, torch.Tensor]] = {}
+         self._step_query_start_loc: bytes | None = None
+         self._step_expanded: tuple | None = None
++        # (the block-table version, the index map, the padded request count,
++        # the gathered tables) of the last such batch whose tables were
++        # gathered (`ModelState.step_reuses_tables`)
++        self._step_tables: tuple | None = None
++        # the batch whose positions, sequence lengths and input ids were left
++        # for the model to fill (`ModelState.step_fills_inputs`), and the
++        # logits indices kept for such batches
++        self._step_inputs_left: InputBatch | None = None
++        self._step_logits_indices: tuple | None = None
+ 
+         # Expert parallelism load balancer.
+         self.eplb = EPLBController(self.parallel_config, self.device)
+@@ -1664,30 +1673,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.req_states.num_computed_tokens.gpu,
+             )
+ 
+-        # Prepare positions and seq_lens.
+-        prepare_pos_seq_lens(
+-            idx_mapping,
+-            query_start_loc,
+-            self.req_states.num_computed_tokens.gpu,
+-            self.input_buffers.positions,
+-            self.input_buffers.seq_lens,
++        # A decode batch the model serves itself and fills itself
++        # (`ModelState.step_fills_inputs`): the positions, sequence lengths
++        # and input ids are left to it, and the logits indices are those of
++        # the previous such batch of the same shape (`_refresh_step_inputs`
++        # fills them here after all for a path that reads them).
++        kept = self._step_logits_indices
++        left = (
++            step_taken
++            and uploaded is not None
++            and not batch_req_state.has_prefill
++            and self.pcp_manager is None
++            and kept is not None
++            and kept[0] is cu_num_logits
++            and kept[1] == uploaded
++            and kept[2] == total_num_logits
++            and self.model_state.step_fills_inputs()
+         )
++        if not left:
++            # Prepare positions and seq_lens.
++            prepare_pos_seq_lens(
++                idx_mapping,
++                query_start_loc,
++                self.req_states.num_computed_tokens.gpu,
++                self.input_buffers.positions,
++                self.input_buffers.seq_lens,
++            )
+         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+ 
+-        # Some input token ids are directly read from the last sampled tokens
+-        # and draft tokens. Also, get the logits indices to sample tokens from.
+-        logits_indices = combine_sampled_and_draft_tokens(
+-            self.input_buffers.input_ids,
+-            idx_mapping,
+-            self.req_states.last_sampled_tokens,
+-            query_start_loc,
+-            seq_lens,
+-            self.req_states.prefill_len.gpu,
+-            self.req_states.draft_tokens,
+-            cu_num_logits,
+-            total_num_logits,
+-            self.model_state.num_new_sampled_tokens_per_step,
+-        )
++        if left:
++            assert kept is not None
++            logits_indices = kept[3]
++        else:
++            # Some input token ids are directly read from the last sampled tokens
++            # and draft tokens. Also, get the logits indices to sample tokens from.
++            logits_indices = combine_sampled_and_draft_tokens(
++                self.input_buffers.input_ids,
++                idx_mapping,
++                self.req_states.last_sampled_tokens,
++                query_start_loc,
++                seq_lens,
++                self.req_states.prefill_len.gpu,
++                self.req_states.draft_tokens,
++                cu_num_logits,
++                total_num_logits,
++                self.model_state.num_new_sampled_tokens_per_step,
++            )
++            self._step_logits_indices = (
++                (cu_num_logits, uploaded, total_num_logits, logits_indices)
++                if step_taken and uploaded is not None
++                else None
++            )
+ 
+         fast_prefill = None
+         if self.fast_prefill is not None:
+@@ -1762,6 +1798,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+         if self.pcp_manager is not None:
+             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
++        self._step_inputs_left = input_batch if left else None
++        self.model_state.step_inputs_left = left
+         return input_batch
+ 
+     def _step_upload(
+@@ -1779,26 +1817,110 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         return uploaded
+ 
+     def prepare_attn(
+-        self, input_batch: InputBatch
++        self, input_batch: InputBatch, step_taken: bool = False
+     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+         if self.pcp_manager is not None:
+             return self.pcp_manager.prepare_attn(input_batch)
+ 
+-        # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
+-        block_tables = self.block_tables.gather_block_tables(
++        tables = self.block_tables
++        reuse = step_taken and self.model_state.step_reuses_tables()
++        filled = self._step_inputs_left is input_batch
++        kept = self._step_tables
++        if (
++            reuse
++            and kept is not None
++            and kept[0] == tables.version
++            and kept[1] is input_batch.idx_mapping
++            and kept[2] == input_batch.num_reqs_after_padding
++        ):
++            # No block table changed since the previous such step gathered
++            # them for these requests: the same tables (the same tuple).
++            block_tables = kept[3]
++        else:
++            # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
++            block_tables = tables.gather_block_tables(
++                input_batch.idx_mapping,
++                num_reqs_padded=input_batch.num_reqs_after_padding,
++                num_computed_tokens=self.req_states.num_computed_tokens.gpu,
++            )
++            self._step_tables = (
++                (
++                    tables.version,
++                    input_batch.idx_mapping,
++                    input_batch.num_reqs_after_padding,
++                    block_tables,
++                )
++                if reuse
++                else None
++            )
++        if reuse or filled:
++            # Nothing reads the batch's slot mappings (and its positions may
++            # not be filled yet): the buffer as it is.
++            slot_mappings = tables.slot_mappings[
++                :, : input_batch.num_tokens_after_padding
++            ]
++            self.model_state.step_refresh = lambda: self._refresh_step_inputs(
++                input_batch
++            )
++        else:
++            # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
++            # Kernel pads beyond num_tokens with PAD_SLOT_ID.
++            slot_mappings = tables.compute_slot_mappings(
++                input_batch.idx_mapping,
++                input_batch.query_start_loc,
++                input_batch.positions,
++                num_tokens_padded=input_batch.num_tokens_after_padding,
++            )
++            self.model_state.step_refresh = None
++        return block_tables, slot_mappings
++
++    def _refresh_step_inputs(self, input_batch: InputBatch) -> None:
++        """Everything `prepare_inputs` / `prepare_attn` left as the previous
++        step had it for a batch the model serves itself (`ModelState.
++        step_refresh`), in place: the positions, sequence lengths and input
++        ids, the block tables (with their sliding-window masking), the slot
++        mappings."""
++        left = self._step_inputs_left is input_batch
++        self._step_inputs_left = None
++        self._step_tables = None
++        self.model_state.step_refresh = None
++        self.model_state.step_inputs_left = False
++        if left:
++            self._fill_decode_inputs(input_batch)
++        self.block_tables.gather_block_tables(
+             input_batch.idx_mapping,
+             num_reqs_padded=input_batch.num_reqs_after_padding,
+             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+         )
+-        # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
+-        # Kernel pads beyond num_tokens with PAD_SLOT_ID.
+-        slot_mappings = self.block_tables.compute_slot_mappings(
++        self.block_tables.compute_slot_mappings(
+             input_batch.idx_mapping,
+             input_batch.query_start_loc,
+             input_batch.positions,
+             num_tokens_padded=input_batch.num_tokens_after_padding,
+         )
+-        return block_tables, slot_mappings
++
++    def _fill_decode_inputs(self, input_batch: InputBatch) -> torch.Tensor:
++        """The positions, sequence lengths and input ids of a decode batch
++        from the request states; returns its logits indices."""
++        prepare_pos_seq_lens(
++            input_batch.idx_mapping,
++            input_batch.query_start_loc,
++            self.req_states.num_computed_tokens.gpu,
++            self.input_buffers.positions,
++            self.input_buffers.seq_lens,
++        )
++        return combine_sampled_and_draft_tokens(
++            self.input_buffers.input_ids,
++            input_batch.idx_mapping,
++            self.req_states.last_sampled_tokens,
++            input_batch.query_start_loc,
++            input_batch.seq_lens,
++            self.req_states.prefill_len.gpu,
++            self.req_states.draft_tokens,
++            input_batch.cu_num_logits,
++            input_batch.logits_indices.shape[0],
++            self.model_state.num_new_sampled_tokens_per_step,
++        )
+ 
+     def prepare_dummy_attn(
+         self, input_batch: InputBatch, valid_state_slots: bool = False
+@@ -2070,7 +2192,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 step_taken=step_taken,
+             )
+             self._model_step_batch = input_batch if step_taken else None
+-            block_tables, slot_mappings = self.prepare_attn(input_batch)
++            block_tables, slot_mappings = self.prepare_attn(input_batch, step_taken)
+             # Mamba prefix-cache pre-copy: migrate recurrent state across block
+             # boundaries before the forward. Runs only on real batches, and
+             # before model_state.prepare_attn gathers num_accepted_tokens so the
+@@ -2094,6 +2216,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         else:
+             self._model_step_batch = None
+             self._step_query_start_loc = None  # the dummy batch rewrites the buffer
++            self._step_inputs_left = None
++            self.model_state.step_refresh = None
+             # No actual tokens to run. A dummy run for DP or memory profiling.
+             # DP padding can exceed max_model_len; split so each dummy request
+             # fits a block-table row (bounded by max_num_reqs).
+@@ -2531,15 +2655,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # ensuring that `copy_event` is recorded before calling postprocess.
+         # This sequencing may slightly reduce latency as async D2H copy does not
+         # need to wait for the postprocess to finish.
++        # A model that served the batch itself and drew the next drafts too
++        # (`ModelState.step_draft_tokens`) hands them over here: the state
++        # update below stores them, in its one launch (the speculator's copy
++        # and the store into the request states were two more).
++        step_drafts = None
++        if (
++            self._model_step_batch is input_batch
++            and self.speculator is not None
++            and self.pcp_manager is None
++            and self.pp_handler is None
++            and self.adaptive_verification is None
++            and num_spec_tokens == self.num_speculative_steps
++        ):
++            step_drafts = self.model_state.step_draft_tokens(input_batch)
+         self.postprocess_sampled(
+             input_batch.idx_mapping,
+             sampler_output.sampled_token_ids,
+             num_sampled,
+             num_rejected,
+             input_batch.query_start_loc,
++            draft_tokens=step_drafts,
+         )
+ 
+-        if self.speculator is not None:
++        if self.speculator is not None and step_drafts is None:
+             assert self.sampler is not None
+             if isinstance(self.speculator, DraftModelSpeculator):
+                 self.speculator.prepare_propose(
+diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
+index 7aaeb43..bb010fe 100644
+--- a/vllm/v1/worker/gpu/model_states/interface.py
++++ b/vllm/v1/worker/gpu/model_states/interface.py
+@@ -260,6 +260,36 @@ class ModelState(ABC):
+     ) -> dict[str, Any]:
+         raise NotImplementedError
+ 
++    # Set by the runner for a batch the model serves itself when the runner
++    # left some of the batch's inputs as the previous step had them (below):
++    # brings them all up to date in place. A path that reads the runner's
++    # inputs after all (vLLM's attention metadata, the regular forward)
++    # calls it first.
++    step_refresh: Any = None
++    # Set by the runner: it left the batch's positions, sequence lengths and
++    # input ids for the model to fill (`step_fills_inputs`).
++    step_inputs_left: bool = False
++
++    def step_reuses_tables(self) -> bool:
++        """Whether a batch the model serves itself reads its block tables
++        only where they hold live blocks, and no slot mappings: the runner
++        then gathers the tables when a block table changed, not every step,
++        and computes no slot mappings."""
++        return False
++
++    def step_fills_inputs(self) -> bool:
++        """Whether the model fills the positions, the input ids and the
++        sequence lengths of a batch it serves itself, from the request
++        states, as the runner would."""
++        return False
++
++    def step_draft_tokens(self, input_batch: InputBatch) -> torch.Tensor | None:
++        """The next step's draft tokens `[num_reqs, num_speculative_steps]`
++        (contiguous) when the model drew them itself while it served
++        `input_batch`, for the runner to store with the step's state update;
++        None: the speculator proposes."""
++        return None
++
+     def step_runs_eagerly(self, batch_req_state: Any) -> bool:
+         """Whether the model serves this scheduled batch itself, outside the
+         runner's CUDA graphs (the model then owns the step's launches and
+-- 
+2.43.0
+

@@ -1,0 +1,39 @@
+From 291ab1a70ea8bb302f2126fa6f2ac6c93d247a12 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:25:24 +0000
+Subject: [PATCH 11/14] gfx1250 step: the drafted / verified counts of a served
+ step as host tensors
+
+The output's copies of them then launch nothing: two device-to-host copies
+fewer between a target launch and its draft launch. CPU only.
+---
+ vllm/v1/worker/gpu/model_runner.py | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index c752939..233ba22 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2609,12 +2609,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             return None, None
+         if self._model_step_batch is input_batch:
+             # A batch the model serves itself verifies every draft it was
+-            # scheduled, all of them drafted: the host's counts, uploaded
+-            # when they change (the six launches below ran every step).
+-            counts = self._step_upload(
+-                "num_drafts",
+-                np.ascontiguousarray(input_batch.num_draft_tokens_per_req),
+-                torch.int64,
++            # scheduled, all of them drafted: the host's counts, as host
++            # tensors (the output's copies of them then launch nothing; the
++            # six launches below and two device-to-host copies ran every step).
++            counts = torch.from_numpy(
++                np.ascontiguousarray(
++                    input_batch.num_draft_tokens_per_req, dtype=np.int64
++                )
+             )
+             return counts, counts
+         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+-- 
+2.43.0
+

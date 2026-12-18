@@ -6,11 +6,15 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 
 | File | What it is |
 |---|---|
-| `patches/` | The vLLM patch series (6 patches, `git format-patch`), against the vLLM inside `rocm/vllm-dev:nightly_455_wip__torch__1216_b499` |
+| `patches/` | The vLLM patch series (14 patches, `git format-patch`), against the vLLM inside `rocm/vllm-dev:nightly_455_wip__torch__1216_b499` |
+| `patches_untested/` | Patches that pass the host tests but have not run on a GPU (0015); `ab_fix_queue.sh` / `slices.sh` arm `next` adds them |
 | `serve.sh` | Starts the server in Docker; applies `patches/` to the image's vLLM first |
 | `bench.sh`, `wait_and_bench.sh` | The InferenceX AgentX client at concurrency 1 (one hour by default) |
 | `gsm8k.py` | GSM8K accuracy of the running server (stdlib only) |
 | `run_tests.sh` | The host-only tests of the patches (no GPU) |
+| `ab_queue.sh` | The 0007 A/B (20-minute runs of 0001–0006 against 0001–0007 and its switches) |
+| `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
+| `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
 | `patches_tp8_pr4542/` | The earlier series on ATOM's TP8 kernel (pull request 4542), kept for the TP8 work; not used here |
 
 ## Host settings
@@ -55,6 +59,14 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 | 0005 | Host-only tests |
 | 0006 | The regular path's side of the `nvfp4_ds_mla` KV cache on gfx1250 (inert unless that dtype is asked for; not validated on a GPU with the kernel) |
 | 0007 | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, and cluster rotation (`ROTATION`, on by default in `serve.sh`). About 1.2% ITL p50 together (see the A/B below) |
+| 0008 | Measurement build (`VLLM_DSV41_MONO_GAP=1`, off by default): the draft launch stamps its start and end, and the step log splits the time between two target launches |
+| 0009 | Fewer launches between two target launches: the step's outputs for vLLM in one launch (checked against the kernel's own at the first served step), the drafts handed over without a conversion, and in vLLM's runner for served steps kept uploads, the kept expanded index map, host draft counts and no logits-row gather |
+| 0010 | The measurement build logs every rank and the host's waits |
+| 0011 | The drafted / verified counts of a served step as host values (two device-to-host copies fewer) |
+| 0012 | Two switches, off by default: `VLLM_DSV41_MONO_TABLE_REUSE=1` (block tables gathered and mapped when one changes, no slot mappings for served steps) and `VLLM_DSV41_MONO_ROUND=1` (vLLM's state update stores the kernel's drafts; a preparation launch that fills positions, input ids, sequence lengths and the lookback window from vLLM's request states, used once it matched vLLM's values on two served steps) |
+| 0013 | The two switches no longer depend on the decoder replay being off |
+| 0014 | The measurement build times the host's steps between two launches |
+| 0015 (`patches_untested/`) | The sampling words computed before the wait for the previous target launch; a cache group's table address read once a step. Host tests only |
 
 ### Pull requests
 
@@ -92,7 +104,8 @@ MONO=1 SYNTHETIC=0 CHECK=1 ./serve.sh       # check mode: vLLM's regular forward
 | `TIMELINE` | unset | A path prefix: per-step CSV a rank. It waits for every launch, so its idle column is not a real run's |
 | `ROTATION` | vote | The step kernel's cluster rotation (0007): `vote` picks each request's rotation from its first 5 steps' CTA start stamps (ATOM's default); `0`..`3` fixes one (A/B arms); `off` builds the kernel unchanged |
 | `ATOM_ENV` | 0 | 1 adds the runtime environment of ATOM's C1 job: `HSA_ENABLE_SDMA=1`, `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1`, `HSA_USE_SVM=1`, `HSA_XNACK=1`, `OMP_NUM_THREADS=4`, GC threshold 20000,50,50 (`GC_THRESHOLD` sets it alone) |
-| `EXTRA_ENV` | unset | More container environment, `"K=V K2=V2"` |
+| `ASYNC_DEPTH` | unset | vLLM's `--async-scheduling-depth` (default 2); untested here |
+| `EXTRA_ENV` | unset | More container environment, `"K=V K2=V2"`: the switches of 0008 / 0012 go here (`VLLM_DSV41_MONO_GAP=1`, `VLLM_DSV41_MONO_TABLE_REUSE=1`, `VLLM_DSV41_MONO_ROUND=1`) |
 | `NAME`, `OUT`, `GPUS`, `PORT`, `TP`, `IMAGE`, `MODEL` | | Container name, run directory, devices, port, TP size, image, model path |
 
 The deployment the kernel serves is the one `serve.sh` starts: TP4, one request (`--max-num-seqs 1`),
@@ -212,6 +225,40 @@ B09-2, same host settings, mono decode, forced acceptance 3.51:
 0007 with rotation is about 1.2% ITL p50 (1.8% p90) over the control, so `serve.sh` turns rotation on by
 default. ATOM's runtime environment is neutral and stays opt-in. The target launch is the same within 2%
 in every arm, and that is where the remaining gap to ATOM's C1 kernel (#4542) lies.
+
+### Host-round patches (0008–0014) A/B (2026-12-18)
+
+`ab_fix_queue.sh`: two 20-minute AgentX runs back to back on B09-2 (179 requests each, 0 errors), same host
+settings, mono decode, forced acceptance 3.51, rotation vote; the switches of 0012 off:
+
+| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
+|---|---|---|---|---|---|---|---|
+| p7: 0001–0007 | 0.738 | 0.790 | 0.750 | 1,355 | 142 | 2.547 | 2.253 |
+| fix: 0001–0013 | 0.729 | 0.790 | 0.745 | 1,371 | 140 | 2.521 | 2.271 |
+
+About 1.1% ITL p50 (one pair; p90 unchanged). The launches between two target launches are 0.041 ms shorter,
+the target launch 0.018 ms longer in every run of the fix build (not explained: the host is not the late one).
+
+Where the time between two target launches goes (`slices.sh`, rank 0, short slices, not result runs):
+
+| Build | Before the draft launch | Draft launch | After it | Sum of the two gaps |
+|---|---|---|---|---|
+| 0001–0007 | 0.056 ms | 0.188 ms | 0.053 ms | 0.109 ms |
+| + 0009 / 0011 (`patches/`, switches off) | 0.029 ms | 0.185 ms | 0.036 ms | 0.065 ms |
+| + `VLLM_DSV41_MONO_ROUND=1` | 0.024 ms | 0.182 ms | 0.038 ms | 0.062 ms |
+| + both switches | 0.024 ms | 0.186 ms | 0.019 ms | 0.043 ms |
+
+Both switches ran clean in slices (the state preparation launch matched vLLM's values on every rank) but have no
+20-minute run or accuracy run yet: they stay off by default.
+
+ATOM's own C1 server on the same machine and client (its `ATOM_c1` tree: ATOM main + #4542, BF16 KV), back to
+back with 0001–0007 in 7–9 minute slices: 1,446 tok/s interactivity p50 against about 1,320 at the same request
+count; step period 2.40 against 2.58 ms; target launch 2.19 against 2.28 ms (ATOM's includes its preparation
+launch); the rest of the step 0.20 against 0.30 ms. ATOM's 1,490 tok/s was measured on B09-1.
+
+The #4542 kernels ported onto vLLM's caches (branch `gfx1250-mono-c1-4542` of the patches tree) ran level with
+0001–0007 in a 20-minute pair (1,273 against 1,268 tok/s on a day one GPU clocked low): the kernel version is not
+the difference. ATOM reads a BF16 KV pool; this build stages and decodes vLLM's FP8 records.
 
 ## Results (zip folders)
 

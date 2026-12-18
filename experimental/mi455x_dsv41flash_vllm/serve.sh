@@ -68,6 +68,10 @@ else
   SPEC="{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":false$TSCALE}"
 fi
 EXTRA=""
+# ASYNC_DEPTH: vLLM's --async-scheduling-depth (steps in flight; default 2). vLLM #64145 measured TP8 at one request
+# going from 885 to 1,359 tok/s between depth 2 and 6 on its own specialized decode; untested here.
+ASYNC_DEPTH=${ASYNC_DEPTH:-}
+[ -n "$ASYNC_DEPTH" ] && EXTRA+=" --async-scheduling-depth $ASYNC_DEPTH"
 [ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
 [ -n "$KV_DTYPE" ] && EXTRA+=" --kv-cache-dtype $KV_DTYPE"
 [ "$MONO" = 1 ] && EXTRA+=" --monokernel"

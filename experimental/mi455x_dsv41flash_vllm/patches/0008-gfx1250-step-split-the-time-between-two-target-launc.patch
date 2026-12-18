@@ -1,0 +1,243 @@
+From c4cad2034c56c5479ec8bd9aae00313cb5d5b01a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 02:40:17 +0000
+Subject: [PATCH 08/14] gfx1250 step: split the time between two target
+ launches (measurement build)
+
+VLLM_DSV41_MONO_GAP=1: the draft launch stamps its start and its end in
+tcom's two free words past COM_T0 (step.build draft_stamps, off by default:
+the default builds' code and keys are unchanged), and the statistics line
+adds the medians of the time before the draft launch, the draft launch and
+the time after it. Same-session slices on B09-2 put ATOM's own server at
+0.20 ms outside its target launch and this build at 0.30 ms.
+
+CPU only: 206 host and compile tests pass; not yet run on a GPU.
+---
+ .../amd/test_gfx1250_step_build.py            | 20 +++++++++
+ .../amd/test_gfx1250_step_runner.py           | 19 ++++++++
+ .../amd/mono/gfx1250/kernels/step.py          | 15 ++++++-
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 45 ++++++++++++++-----
+ 4 files changed, 88 insertions(+), 11 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 6b49803..d9bd09c 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -100,6 +100,26 @@ def test_the_rotating_build_is_its_own_code(part):
+     assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
+ 
+ 
++def test_the_draft_stamps_are_a_draft_only_measurement_build():
++    """`draft_stamps` adds the draft launch's start and end stamps: the
++    draft launch's code differs, within the scratch bound; the target
++    launch's code is the default build's."""
++    def elf(part, **kw):
++        launch, _ = step.build(
++            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
++            trd=C.SPEC_TOKENS, kv_rec="fp8", rotate=True, **kw,
++        )
++        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++        (code,) = launcher_code_objects(launch)
++        return code
++
++    plain, stamped = elf("draft"), elf("draft", draft_stamps=True)
++    assert stamped != plain
++    assert Q.scratch_bytes(stamped) <= SCRATCH_BOUND["draft"]
++    assert elf("target", draft_stamps=True) == elf("target")
++
++
++
+ def test_the_start_stamps_are_past_every_peer_written_area():
+     assert step.LITE_OFF == step.IXR_OFF + step.IXR_BYTES
+     assert step.LITE_OFF >= step.STOP_OFF + 8192 + 256 * 16 * 16
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 62d6124..4654f6c 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -179,6 +179,25 @@ def test_the_statistics_line_leaves_the_waits_between_requests_out():
+     assert stats.steps == 0 and stats.add(5016 * tick, 5.5, 1) is None and stats.periods == [8.0]
+ 
+ 
++def test_the_statistics_line_splits_the_time_between_two_targets():
++    """A measurement build's draft stamps: before the draft launch, the
++    draft launch, after it; a step after a wait for a request is left out."""
++    stats = R.StepStats(every=3)
++    ms = 100_000  # ticks a millisecond
++    # target 0: starts at 10 ms, runs 2 ms
++    assert stats.add(10 * ms, 2.0, 4, end=12 * ms, draft=(0, 0)) is None
++    # its draft: 12.05 .. 12.25 ms; target 1 starts at 12.30 ms
++    assert stats.add(1_230_000, 2.0, 4, end=1_430_000, draft=(1_205_000, 1_225_000)) is None
++    # a new request 400 ms later: no period, no split
++    line = stats.add(41_430_000, 2.0, 4, end=41_630_000, draft=(1_435_000, 1_455_000))
++    assert "period 2.300 ms" in line
++    assert "between targets: 0.050 ms before the draft launch, draft launch 0.200 ms, 0.050 ms after it (1 steps)" in line
++    # a build without the stamps says nothing of it
++    plain = R.StepStats(every=2)
++    plain.add(10 * ms, 2.0, 4, end=12 * ms)
++    assert "between targets" not in plain.add(1_230_000, 2.0, 4, end=1_430_000)
++
++
+ def test_the_numa_opt_out_only_replaces_the_default_policy(tmp_path, monkeypatch):
+     from vllm.models.deepseek_v41.amd.mono.gfx1250 import numa_opt_out as N
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 39f800a..b503892 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -683,7 +683,7 @@ def lds_audit(TR, TRD, ndr, dg, dnl, mx0w=(), x8g_min=15, y2hi=False):
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+           index_fp4=False, kv_fp4=False, cn_const=None, awsplit=None, postpf_max=None, lazy_min=None, dnu_min=None, dnud_min=None, sgdrf_max=None, stripe_min=None, mx0w=None, cb_lds=None, kv_rec=False,
+-          rotate=False):
++          rotate=False, draft_stamps=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -700,6 +700,13 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
+     rotate = bool(rotate)
++    # (vLLM, measurement) the draft launch stamps its start and its end (CTA 0, the steady counter) in tcom's two free words
++    # past COM_T0: with the target's stamps they split the time between two target launches into what ran before the draft
++    # launch, the draft launch, and what ran after it. Off by default: the default build's code and key are unchanged.
++    draft_stamps = bool(draft_stamps)
++    if draft_stamps:
++        assert ST.SPF.COM_T0 + 2 < ST.SPF.COM_EXIT, "tcom: two free words past COM_T0"
++        keyed = keyed + (("draft_stamps", True),)
+     if rotate:
+         assert CTAS == 16 * CL == 256, "rot_bid: 16 clusters of 16 CTAs"
+         keyed = keyed + (("rotate", True),)
+@@ -752,6 +759,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
+         if fx.const_expr(rotate and part != "draft"):   # (rot, kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
+             hx.lite_put(recv[rank] + i64(LITE_OFF) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
++        if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's start
++            if (hx.opaque_s(fx.block_idx.x) == 0) & (hx.opaque_v(fx.thread_idx.x) == 0):
++                hx.gstore(ST.tptr(tp, "tcom") + i64((ST.SPF.COM_T0 + 1) * 8), hx.clock())
+         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
+         gen_ = (lambda: hx.opaque_s(tep) | fx.Int32(-2147483648)) if hx.sgb(hx.SGB_COLD) else tep | fx.Int32(-2147483648)   # (sgpr-budget SGB_COLD) formed in each cold block
+         hx.fail_ctx(stops[rank], stops, gen_, rank, stopcold=plan.stopcold, hangsite=plan.hangsite, barstamp=plan.barstamp, waitmap=plan.waitmap)
+@@ -891,6 +901,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 sm = hx.lds_base()
+                 rv_d = [atab(fpo(), f"recv{o}")() + i64(tep & 1) * RECV_HALF for o in range(D.TP)] if hx.sgb(hx.SGB_ONCE) else recv   # (sgpr-budget SGB_ONCE)
+                 ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), rv_d, rank, head_d=4, tep=tep, TRD=TRD)   # (S3 epz)
++                if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's end (CTA 0: the Markov drafts' CTA)
++                    if (b == 0) & (t == 0):
++                        hx.gstore(ST.tptr(tp, "tcom") + i64((ST.SPF.COM_T0 + 2) * 8), hx.clock())
+         tp_epoch_end(fpo(), tep, (hi == fx.Int32(NL)) if split else None)
+         hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(hx.rot_bid()),
+                     fptr(fpo(), "cyc") + i64(CODE_END_OFF + (8 if part == "draft" else 0)))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 3ef978d..b4855b5 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -79,6 +79,10 @@ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
+ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
++# "1": the draft launch stamps its start and end, and the statistics line splits the time between two target launches
++# into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
++# it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
++GAP_ENV = "VLLM_DSV41_MONO_GAP"
+ # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
+ # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
+ # attention metadata was being built, the model's forward was entered, the launch was issued
+@@ -243,18 +247,27 @@ class StepStats:
+ 
+     def __init__(self, every: int = STATS_STEPS) -> None:
+         self.every = every
+-        self.last = 0
++        self.last = self.last_end = 0
+         self.periods: list[float] = []
+         self.targets: list[float] = []
++        self.gaps: list[tuple[float, float, float]] = []
+         self.tokens = self.steps = 0
+ 
+-    def add(self, start: int, target_ms: float, tokens: int) -> str | None:
++    def add(self, start: int, target_ms: float, tokens: int, end: int = 0, draft: tuple[int, int] | None = None) -> str | None:
+         """One target launch: its start stamp (100 MHz ticks), GPU
+         milliseconds and emitted tokens. Returns the line to log when
+-        `every` steps are in, else None."""
+-        if self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5:
++        `every` steps are in, else None.
++
++        `end` (the launch's last exit stamp) and `draft` (the start and end
++        stamps of the draft launch before it, a `GAP_ENV` build's) split the
++        time since the previous target launch's end into before the draft
++        launch, the draft launch and after it."""
++        in_period = self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5
++        if in_period:
+             self.periods.append((start - self.last) / 1e5)
+-        self.last = start
++            if draft is not None and 0 < self.last_end <= draft[0] <= draft[1] <= start:
++                self.gaps.append(((draft[0] - self.last_end) / 1e5, (draft[1] - draft[0]) / 1e5, (start - draft[1]) / 1e5))
++        self.last, self.last_end = start, end
+         self.targets.append(target_ms)
+         self.tokens += tokens
+         self.steps += 1
+@@ -266,7 +279,13 @@ class StepStats:
+             f"{self.steps} steps: period {period:.3f} ms, target launch {float(np.median(self.targets)):.3f} ms, "
+             f"{per_step:.2f} tokens a step" + (f", {per_step / period * 1e3:.0f} tokens/s" if period else "")
+         )
+-        self.periods, self.targets, self.tokens, self.steps = [], [], 0, 0
++        if self.gaps:
++            before, launch, after = (float(np.median([g[i] for g in self.gaps])) for i in range(3))
++            line += (
++                f"; between targets: {before:.3f} ms before the draft launch, draft launch {launch:.3f} ms, "
++                f"{after:.3f} ms after it ({len(self.gaps)} steps)"
++            )
++        self.periods, self.targets, self.gaps, self.tokens, self.steps = [], [], [], 0, 0
+         return line
+ 
+ 
+@@ -371,6 +390,7 @@ class StepRunner:
+         # the cluster rotation (`RotationVote`): the launch's `rot` argument; while a request votes, its target
+         # launches' start stamps are copied with the STOP area
+         self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
++        self._gap = os.environ.get(GAP_ENV, "0") == "1"
+         self._vote = RotationVote(self.rank)
+         if isinstance(self._rotation, int):
+             self._vote.rot = self._rotation
+@@ -407,7 +427,8 @@ class StepRunner:
+             "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+             nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}",
+-            "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
++            ("" if self._rotation is None else f", cluster rotation {self._rotation}")
++            + (", draft launch stamps (a measurement build)" if self._gap else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -422,7 +443,8 @@ class StepRunner:
+         M = self.K["step"]
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+-                    sources=self._sources, kv_rec=self.kv_rec, rotate=self._rotation is not None)
++                    sources=self._sources, kv_rec=self.kv_rec, rotate=self._rotation is not None,
++                    draft_stamps=self._gap)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+@@ -521,14 +543,17 @@ class StepRunner:
+         self._owed = False
+         t0, e0, e1 = self._stamps
+         stamps = self._stamps_host.numpy()
+-        ms = step_ms(int(stamps[0]), stamps[e0 - t0 : e1 - t0])
++        exits = stamps[e0 - t0 : e1 - t0]
++        ms = step_ms(int(stamps[0]), exits)
+         if ms > STEP_MS_LIMIT:
+             self._report_failure(self._stop_host.tolist())
+             raise StepTimeout(
+                 f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device wait ran out, rank {self.rank}); "
+                 "its outputs are invalid"
+             )
+-        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1)
++        # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
++        draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
++        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1, int(exits.max()), draft)
+         if line is not None and self.rank == 0:
+             logger.info("gfx1250 step: %s", line)
+         return ms
+-- 
+2.43.0
+

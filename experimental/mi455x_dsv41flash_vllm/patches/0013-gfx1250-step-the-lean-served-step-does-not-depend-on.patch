@@ -1,0 +1,66 @@
+From c94d90d478e70c7556e8c391a8240a364972f2d9 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 04:43:50 +0000
+Subject: [PATCH 13/14] gfx1250 step: the lean served step does not depend on
+ the decoder replay being off
+
+The decoder replay reads a batch's tables and slot mappings only for a
+prefilling request, a captured graph or DP, none of which a served step is;
+with the guard on it both switches did nothing on this deployment (the
+reuse slice on B09-2 matched the build without it). Logs once when the table
+reuse and the state fill take effect.
+---
+ vllm/models/deepseek_v41/amd/model_state.py      | 16 ++++++++++++----
+ .../models/deepseek_v41/amd/mono/gfx1250/seam.py |  1 +
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/model_state.py b/vllm/models/deepseek_v41/amd/model_state.py
+index e50a808..51db53b 100644
+--- a/vllm/models/deepseek_v41/amd/model_state.py
++++ b/vllm/models/deepseek_v41/amd/model_state.py
+@@ -117,11 +117,15 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+ 
+     def _step_lean(self) -> Any:
+         """The seam, when the runner may leave inputs of a served batch as
+-        they were: nothing else of this model state reads them then (the
+-        decoder replay reads the tables and slot mappings of every batch; 2D
+-        positions are derived from the runner's)."""
++        they were: nothing else of this model state reads them then. 2D
++        positions are derived from the runner's. The decoder replay
++        (`_prepare_replay_batch`) reads the tables and slot mappings only of
++        a batch with a prefilling request, a captured graph or DP: a served
++        batch is an eager decode step of one TP group (`StepSeam._refusal`,
++        `config_refusal`), and that method runs after the builders, which
++        refresh the inputs when they run."""
+         seam = self._step_seam
+-        if seam is None or self.decoder_replay_layers is not None or self.rope_state is not None:
++        if seam is None or self.rope_state is not None:
+             return None
+         return seam
+ 
+@@ -158,6 +162,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
+             return super().prepare_inputs(input_batch, req_states)
+         # The step kernel's preparation launch gathers the lookback window
+         # (and the positions it is gathered at) itself.
++        logger.info_once(
++            "gfx1250 step: the preparation launch fills the served steps' "
++            "positions, input ids, sequence lengths and lookback window."
++        )
+         self._lookback_left = (input_batch, req_states)
+         return {"lookback_token_ids": self.lookback_token_ids}
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index c865e8d..b81fa49 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -332,6 +332,7 @@ class StepSeam:
+             # the runner gathered nothing since (the same tuple of tables: `ModelState.step_reuses_tables`): the kernel
+             # block tables mapped from them stand (a launch a cache group otherwise)
+             windows, compressed, states = kept[2]
++            logger.info_once("gfx1250 step: the block tables of a served step are gathered when one changed.")
+             why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
+             return why if why is not None else (windows, compressed, states, self._table_rows)
+         self._mapped = None
+-- 
+2.43.0
+

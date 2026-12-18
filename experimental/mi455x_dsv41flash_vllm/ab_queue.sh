@@ -26,8 +26,11 @@ if [ -n "$NOT_BEFORE" ]; then
   while [ "$(date +%s)" -lt "$t" ]; do sleep 30; done
 fi
 
+# (patches/ holds later patches too: this A/B is of 0007 alone)
 NOP7="$AB/patches_no0007"
-mkdir -p "$NOP7" && cp "$HERE"/patches/*.patch "$NOP7"/ && rm -f "$NOP7"/0007-*.patch
+mkdir -p "$NOP7" && cp "$HERE"/patches/000[1-6]-*.patch "$NOP7"/
+P7="$AB/patches_0007"
+mkdir -p "$P7" && cp "$HERE"/patches/000[1-7]-*.patch "$P7"/
 
 gpus_idle() {
   rocm-smi --showuse --showmemuse --json 2>/dev/null | python3 -c '
@@ -50,10 +53,10 @@ host_settings() {
 for arm in $ARMS; do
   case $arm in
     control) env=(PATCHES_DIR="$NOP7") ;;
-    p7)      env=(ROTATION=off) ;;
-    p7_rot)  env=(ROTATION=vote) ;;
-    p7_env)  env=(ROTATION=off ATOM_ENV=1) ;;
-    p7_both) env=(ROTATION=vote ATOM_ENV=1) ;;
+    p7)      env=(PATCHES_DIR="$P7" ROTATION=off) ;;
+    p7_rot)  env=(PATCHES_DIR="$P7" ROTATION=vote) ;;
+    p7_env)  env=(PATCHES_DIR="$P7" ROTATION=off ATOM_ENV=1) ;;
+    p7_both) env=(PATCHES_DIR="$P7" ROTATION=vote ATOM_ENV=1) ;;
     *) echo "unknown arm $arm"; continue ;;
   esac
   out="$AB/$arm"

@@ -1,0 +1,102 @@
+From ce65dc3793460e0a6642816255125acd9d2daed3 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:55:44 +0000
+Subject: [PATCH 14/14] gfx1250 step: the measurement build times the host's
+ steps and the launch's wait on the device
+
+VLLM_DSV41_MONO_GAP=1: the host's time from the previous target launch's end
+to this one's issue, split into the sampling rows, the tables and checks, and
+the launch call; and how long an issued launch then waited behind the
+device's queue (the least over a statistics line is a launch that started as
+soon as it was issued: the host was the late one). The fix build's target
+launch is 0.018 ms longer than 0007's in a 20-minute A/B (2.271 against
+2.253 ms) while the launches between two targets are 0.041 ms shorter.
+---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 36 +++++++++++++++----
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index cdcf50f..dd60e7e 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -400,8 +400,10 @@ class StepRunner:
+         # launches' start stamps are copied with the STOP area
+         self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
+-        self._host_times: list[tuple[float, float, float]] = []  # (a GAP_ENV build) the host's side of each step
++        self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
++        self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
++        self._queued: list[float] = []  # the launches' start stamps less those times (seconds, an unknown clock offset)
+         self._vote = RotationVote(self.rank)
+         if isinstance(self._rotation, int):
+             self._vote.rot = self._rotation
+@@ -594,17 +596,31 @@ class StepRunner:
+             )
+         # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
+         draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
++        if self._gap and self._t_issued:  # this launch's start on the device clock, less when the host had issued it
++            self._queued.append(int(stamps[0]) * 1e-8 - self._t_issued)
+         line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1, int(exits.max()), draft)
+         if line is not None and self._gap:  # (measurement) every rank, with the host's side of the step
+-            waits = np.array(self._host_times) if self._host_times else np.zeros((1, 3))
++            waits = np.array(self._host_times) if self._host_times else np.zeros((1, 6))
+             self._host_times = []
+             late = float((waits[:, 0] < 0.005).mean())
++            med = [float(np.median(waits[:, i])) for i in range(6)]
+             line += (
+-                f"; host: waited {float(np.median(waits[:, 0])):.3f} ms for the previous target launch "
+-                f"(no wait on {late:.0%} of steps), {float(np.median(waits[:, 1])):.3f} ms for its STOP copy, "
+-                f"issued {float(np.median(waits[:, 2])):.3f} ms after it (p90 {float(np.percentile(waits[:, 2], 90)):.3f}) "
+-                f"(rank {self.rank})"
++                f"; host: waited {med[0]:.3f} ms for the previous target launch "
++                f"(no wait on {late:.0%} of steps), {med[1]:.3f} ms for its STOP copy, "
++                f"issued {med[2]:.3f} ms after it (p90 {float(np.percentile(waits[:, 2], 90)):.3f}): sampling rows "
++                f"{med[3]:.3f}, tables and checks {med[4]:.3f}, launch {med[5]:.3f}"
+             )
++            if len(self._queued) > 8:
++                # How long an issued launch then sat behind the device's queue: the stamps are the device's clock and
++                # the issue times the host's, so only their spread over these steps is known -- the least of them is
++                # a launch that started as soon as it was issued (the host was the late one).
++                q = (np.array(self._queued) - min(self._queued)) * 1e3
++                line += (
++                    f"; issued launches waited {float(np.median(q)):.3f} ms on the device (p10 "
++                    f"{float(np.percentile(q, 10)):.3f}), under 0.010 ms on {float((q < 0.010).mean()):.0%} of steps"
++                )
++            self._queued = []
++            line += f" (rank {self.rank})"
+             logger.info("gfx1250 step: %s", line)
+         elif line is not None and self.rank == 0:
+             logger.info("gfx1250 step: %s", line)
+@@ -793,6 +809,7 @@ class StepRunner:
+             torch.cuda.synchronize()
+             t_issue = time.perf_counter()
+         self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
++        t_fill = time.perf_counter() if self._gap else 0.0
+         self.tables.bind_step(window_tables, compressed_tables)
+         if not self._state_prep:
+             state = None
+@@ -816,6 +833,7 @@ class StepRunner:
+ 
+         if state is not None and not self.round_ok:
+             self._round_check(rows, input_ids, positions, lookback, state[5])
++        t_ready = time.perf_counter() if self._gap else 0.0
+ 
+         def first() -> None:
+             self._prepare(rows, from_state)
+@@ -843,7 +861,11 @@ class StepRunner:
+             first()
+         self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
+         if self._gap:  # (measurement) the host's wait for the previous target launch, then its time to issue this one
+-            self._host_times.append(((t_wake - t_arrive) * 1e3, self._stop_wait * 1e3, (time.perf_counter() - t_wake) * 1e3))
++            self._t_issued = time.perf_counter()
++            self._host_times.append((
++                (t_wake - t_arrive) * 1e3, self._stop_wait * 1e3, (self._t_issued - t_wake) * 1e3,
++                (t_fill - t_wake) * 1e3, (t_ready - t_fill) * 1e3, (self._t_issued - t_ready) * 1e3,
++            ))
+         if timed:
+             self._ev_target.synchronize()
+             t_target = time.perf_counter()
+-- 
+2.43.0
+
