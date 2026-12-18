@@ -1,7 +1,7 @@
 From b3a2053e9f316853b50925a7da042272ee1297b3 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 17:51:03 +0000
-Subject: [PATCH 15/15] gfx1250 step tests: the pinned TP4 expectations follow
+Subject: [PATCH 15/17] gfx1250 step tests: the pinned TP4 expectations follow
  the width the kernels are built for
 
 With the TP group's size set to 8 (no group exists in the CPU tests) the

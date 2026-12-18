@@ -1,0 +1,283 @@
+From 88892ea6edc4fbaafb04f3d3ce2bff6f639ed52a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:27:51 +0000
+Subject: [PATCH 17/17] gfx1250 step: a layer-stamps measurement build (where a
+ launch's time goes, layer by layer)
+
+VLLM_DSV41_MONO_LAYER_STAMPS=<prefix>: every CTA stamps its entry to each
+layer's three parts (the attention .. the routed up/gate, the routed down,
+the push .. the end) in the receive buffer's slack, in the target and the
+draft launch, and each rank appends one step in 256 to <prefix>.rank<r>.bin
+(read by layer_profile.py of the benchmark folder). The first TP8 runs need
+this to say which part of a layer grows or shrinks against TP4.
+
+Off by default: the default builds are byte-identical to before at TP4 and
+TP8 (compile check). The stamped builds compile at both within the scratch
+bounds (target 692 / 712 B a lane, draft 8 / 120 B). CPU only: 229 tests at
+TP4 and at TP8; no launch has run with the stamps.
+---
+ .../amd/test_gfx1250_step_build.py            | 19 +++++++
+ .../amd/test_gfx1250_step_runner.py           | 12 +++++
+ .../amd/mono/gfx1250/kernels/step.py          | 32 +++++++++++-
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 51 ++++++++++++++++++-
+ 4 files changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 0218e3c..62e5136 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -124,6 +124,25 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
+     assert elf("target", draft_stamps=True) == elf("target")
+ 
+ 
++def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
++    """`layer_stamps` adds every CTA's stamps of each layer's three parts:
++    both launches' code differs, within the scratch bounds, and the stamps
++    lie past the start stamps, inside the receive buffer's 2 MB of slack."""
++    for part in ("target", "draft"):
++        plain = launcher_code_objects(build(C.ROWS_PER_REQ, part)[0])[0]
++        launch, _ = step.build(
++            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
++            trd=C.SPEC_TOKENS, kv_rec="fp8", layer_stamps=True,
++        )
++        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++        (stamped,) = launcher_code_objects(launch)
++        assert stamped != plain and Q.scratch_bytes(stamped) <= SCRATCH_BOUND[part]
++    assert step.LSTAMP_PAD >= step.LITE_PAD + R.LITE_BYTES
++    assert step.LSTAMP_BYTES == (C.NL + C.NDR) * step.LSTAMP_PARTS * D.CTAS * 4
++    end = step.STOP_OFF + step.LSTAMP_PAD + step.LSTAMP_BYTES
++    assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
++
++
+ def test_the_start_stamps_are_past_the_stop_area():
+     assert step.LITE_PAD >= R.STOP_WORDS * 4
+ 
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 4422e48..d7dff12 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -205,6 +205,18 @@ def test_the_receive_buffer_holds_the_start_stamps():
+         R.recv_bytes(stop, stop + 4)  # inside the STOP area
+ 
+ 
++def test_a_sampled_steps_layer_stamps_are_one_fixed_record():
++    """`layer_profile.py` (the benchmark folder) reads these records."""
++    stamps = np.arange(43 * 3 * 256, dtype=np.int32).reshape(43, 3, 256)
++    rec = R.layer_stamp_record(512, 1 << 40, (1 << 40) + 226_300, (7, 9), stamps)
++    head = np.frombuffer(rec[:72], dtype=np.int64)
++    assert head.tolist() == [R.LSTAMP_MAGIC, 512, 1 << 40, (1 << 40) + 226_300, 7, 9, 43, 3, 256]
++    assert np.array_equal(np.frombuffer(rec[72:], dtype=np.int32).reshape(43, 3, 256), stamps)
++    # without the draft launch's stamps (no GAP build) the pair is 0
++    assert np.frombuffer(R.layer_stamp_record(1, 2, 3, None, stamps)[:72], dtype=np.int64)[4:6].tolist() == [0, 0]
++    assert len(rec) == 72 + stamps.nbytes and R.LSTAMP_EVERY == 256
++
++
+ def test_compile_only_is_scoped(monkeypatch):
+     monkeypatch.delenv("COMPILE_ONLY", raising=False)
+     with pytest.raises(RuntimeError), R.compile_only():
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 2753a78..6460586 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -68,6 +68,12 @@ WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_e
+ RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of a receive buffer (TP regions + tail)
+ STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
+ LITE_PAD = 4096   # the kt-lite stamps (256 CTAs x 4 B) past the STOP word, in the receive buffer's slack (no peer writes there)
++# (vLLM, measurement: build(layer_stamps=True)) the layer stamps, past the kt-lite stamps in the same slack: i32
++# [layer 0 .. LAYERS + DRAFT_LAYERS][part][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
++# CTA with that (rotated) role enters the layer's part 0 (A .. the UG), 1 (the routed down) and 2 (the push .. the end)
++LSTAMP_PAD, LSTAMP_PARTS = 8192, 3
++LSTAMP_BYTES = (D.LAYERS + D.DRAFT_LAYERS) * LSTAMP_PARTS * D.CTAS * 4
++assert LSTAMP_PAD >= LITE_PAD + 4 * D.CTAS and LSTAMP_PAD + LSTAMP_BYTES <= (2 << 20), "recv: layer stamps past the kt-lite ones, inside 2 MB"
+ assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
+ # (build-time receive-half map check, TP4 / TP8: the offsets inside one parity half, in address order, must not overlap and must
+ # fit the half; each is a constant derived from TP, so a TP change moves them)
+@@ -265,7 +271,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
+ 
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False):
++          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -290,6 +296,12 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     if draft_stamps:
+         assert ST.SPF.COM_T0 + 2 < ST.SPF.COM_EXIT, "tcom: two free words past COM_T0"
+         keyed = keyed + (("draft_stamps", True),)
++    # (vLLM, measurement) every CTA stamps its entry to each layer's three parts (LSTAMP_PAD): where a launch's time
++    # goes, layer by layer and role by role. It changes both launches' code (their times are this build's, not the
++    # default's). Off by default: the default build's code and key are unchanged.
++    layer_stamps = bool(layer_stamps)
++    if layer_stamps:
++        keyed = keyed + (("layer_stamps", True),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -311,6 +323,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         hx.IPF_FLAGS_KB = hx.IPF_FLAGS_KB_DRAFT if part == "draft" else hx.IPF_FLAGS_KB_TARGET   # (ipw20) this launch's wait_flags window
+         wv = hx.nb_enter(HWOFF)
+         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
++        rbase = recv[rank]   # (this rank's receive buffer itself: tp_epoch_begin rebinds recv to the step's half)
+         if fx.const_expr(part != "draft"):   # (C2 kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
+             hx.lite_put(recv[rank] + i64(STOP_OFF + LITE_PAD) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
+         if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's start
+@@ -434,7 +447,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 # shape (TRD rows, 128 experts top-3, the draft metadata) and its head input dh
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+-                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF), Ly)
++                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
++                                     LST=layer_stamps, lsb=rbase), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -539,6 +553,12 @@ CRF_OFF = 1177600        # (B) plog: the compressor rows' new-key flags [parity]
+ 
+ 
+ 
++def _layer_stamp(E, Ly, part):
++    """(vLLM, measurement; plain python) this CTA's stamp of layer Ly's part `part` (LSTAMP_PAD): thread 0 only."""
++    hx.lite_put(E["lsb"] + i64(STOP_OFF + LSTAMP_PAD + part * D.CTAS * 4)
++                + (i64(Ly) * (LSTAMP_PARTS * D.CTAS) + i64(hx.opaque_s(hx.rot_bid()))) * 4)
++
++
+ @ASTRewriter.transform
+ def target_layer(E, Ly):
+     """One target layer in the 16-wave CTA (hx.NB16): waves 0..7 run it as the 8-wave CTA did (layer_part 0: A .. the UG,
+@@ -550,7 +570,10 @@ def target_layer(E, Ly):
+     wv = hx.wave_s()
+     TR, DRS = E["TR"], E.get("DRS", False)
+     UD = E["moe_ids"] == "ids" and MS.udir_ok(TR, TR * (D.DRAFT_TOPK if DRS else FS.TOPK))
++    LST = E.get("LST", False)   # (vLLM, measurement: build(layer_stamps=True)) the main waves' thread 0 stamps each part
+     if wv < 8:
++        if fx.const_expr(LST):
++            _layer_stamp(E, Ly, 0)
+         layer_part(E, Ly, 0)
+         if fx.const_expr(UD):   # (udir: a routed CTA woke them at its UG's entry, in part 0)
+             b = hx.opaque_s(hx.rot_bid())
+@@ -593,8 +616,13 @@ def target_layer(E, Ly):
+             if (bk_ >= kv0_) & ((bk_ - kv0_) * 4 < TR):
+                 layer_part(E, Ly, 3)
+         hx.nb_park(E["HWOFF"], Ly - E["L0"] + 1)
++    if fx.const_expr(LST):   # (no clock read on the helper waves' path)
++        if wv < 8:
++            _layer_stamp(E, Ly, 1)
+     layer_part(E, Ly, 1)
+     if wv < 8:
++        if fx.const_expr(LST):
++            _layer_stamp(E, Ly, 2)
+         layer_part(E, Ly, 2)
+ 
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 18b4d58..95d8846 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -83,6 +83,12 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
+ # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
+ # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
+ GAP_ENV = "VLLM_DSV41_MONO_GAP"
++# A file prefix: every CTA stamps its entry to each layer's three parts (`step.build(layer_stamps=True)`), and one step
++# in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
++# layer. A measurement build: both launches' code differs, so their times are this build's.
++LAYER_STAMPS_ENV = "VLLM_DSV41_MONO_LAYER_STAMPS"
++LSTAMP_EVERY = 256
++LSTAMP_MAGIC = 0x504D54534C  # "LSTMP"
+ # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
+ # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
+ # attention metadata was being built, the model's forward was entered, the launch was issued
+@@ -141,6 +147,20 @@ def failure_report(stop: list[int], start: int, exits: np.ndarray) -> str:
+     )
+ 
+ 
++def layer_stamp_record(step: int, start: int, end: int, draft: tuple | None, stamps: np.ndarray) -> bytes:
++    """One sampled step of a `LAYER_STAMPS_ENV` build: int64 `[LSTAMP_MAGIC,
++    step, target start, target end, draft start, draft end, layers, parts,
++    CTAs]` (100 MHz ticks; the draft pair is 0 without `GAP_ENV`), then the
++    int32 stamps `[layers][parts][CTAs]` (the low 32 bits of the same clock;
++    0: not stamped). The target layers are this step's; the draft layers are
++    those of the draft launch before it (the previous step's)."""
++    stamps = np.ascontiguousarray(stamps, dtype=np.int32)
++    assert stamps.ndim == 3
++    d0, d1 = draft or (0, 0)
++    head = np.array([LSTAMP_MAGIC, step, start, end, d0, d1, *stamps.shape], dtype=np.int64)
++    return head.tobytes() + stamps.tobytes()
++
++
+ def recv_bytes(stop_off: int, lite_off: int) -> int:
+     """Bytes of a rank's receive buffer: the two parity halves (the step epoch
+     flips between them), the STOP area at `stop_off`, then the target launch's
+@@ -389,6 +409,18 @@ class StepRunner:
+         self._lite = self.peer.bytes[lite_off : lite_off + LITE_BYTES].view(torch.int32)
+         self._lite_host = torch.zeros(D.CTAS, dtype=torch.int32, pin_memory=True)
+         self._lite_owed = False
++        # (a LAYER_STAMPS_ENV build) the CTAs' layer stamps, past the start stamps in the receive buffer's slack
++        prefix = os.environ.get(LAYER_STAMPS_ENV)
++        self._layer_stamps = bool(prefix)
++        self._lstamp_owed = False
++        self._lstamp_file = None
++        if prefix:
++            lo = M.STOP_OFF + M.LSTAMP_PAD
++            if lo + M.LSTAMP_BYTES > nbytes:
++                raise MonoUnsupported("the layer stamps do not fit the receive buffer's slack")
++            self._lstamp = self.peer.bytes[lo : lo + M.LSTAMP_BYTES].view(torch.int32)
++            self._lstamp_host = torch.zeros(M.LSTAMP_BYTES // 4, dtype=torch.int32, pin_memory=True)
++            self._lstamp_file = open(f"{prefix}.rank{self.rank}.bin", "ab")  # noqa: SIM115 - closed in close()
+         self._stats = StepStats()
+         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
+         self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
+@@ -433,7 +465,8 @@ class StepRunner:
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+             nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
+             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
+-            + (", draft launch stamps (a measurement build)" if self._gap else ""), self.rank,
++            + (", draft launch stamps (a measurement build)" if self._gap else "")
++            + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -448,7 +481,8 @@ class StepRunner:
+         M = self.K["step"]
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+-                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap)
++                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap,
++                    layer_stamps=self._layer_stamps)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+@@ -572,6 +606,14 @@ class StepRunner:
+             )
+         # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
+         draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
++        if self._lstamp_owed:  # (a LAYER_STAMPS_ENV build) this launch was a sampled one: its layer stamps, to the file
++            self._lstamp_owed = False
++            M = self.K["step"]
++            self._lstamp_file.write(layer_stamp_record(
++                self._steps, int(stamps[0]), int(exits.max()), draft,
++                self._lstamp_host.numpy().reshape(-1, M.LSTAMP_PARTS, D.CTAS),
++            ))
++            self._lstamp_file.flush()
+         if self._gap and self._t_issued:  # this launch's start on the device clock, less when the host had issued it
+             self._queued.append(int(stamps[0]) * 1e-8 - self._t_issued)
+         line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1, int(exits.max()), draft)
+@@ -902,6 +944,9 @@ class StepRunner:
+             if self._rotation == "vote" and self._vote.left > 0:  # only while the request votes
+                 self._lite_host.copy_(self._lite, non_blocking=True)
+                 self._lite_owed = True
++            if self._layer_stamps and self._steps % LSTAMP_EVERY == 0:  # a sampled step's layer stamps
++                self._lstamp_host.copy_(self._lstamp, non_blocking=True)
++                self._lstamp_owed = True
+             self._stop_ready.record()
+             self._owed = True
+         wide.record_stream(cur)
+@@ -965,3 +1010,5 @@ class StepRunner:
+         self.peer.close()
+         if self._timeline is not None:
+             self._timeline.close()
++        if self._lstamp_file is not None:
++            self._lstamp_file.close()
+-- 
+2.43.0
+

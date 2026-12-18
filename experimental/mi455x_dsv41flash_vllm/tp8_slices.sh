@@ -1,0 +1,101 @@
+#!/bin/bash
+# Short AgentX C1 slices of the two-node TP8 server (tp8_two_node.sh), one server start an arm: about 3 minutes of
+# loading, then SLICE_S seconds of traffic, then a SIGTERM stop of both nodes. Not result runs. Every mono arm is the
+# measurement build (VLLM_DSV41_MONO_GAP=1): the step log splits the time between two target launches.
+#   base     the step kernel, both host switches off
+#   both     + VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1
+#   depth3   both + --async-scheduling-depth 3 (the leader's round trip to the other host's workers; vLLM #64145)
+#   depth4   both + --async-scheduling-depth 4
+#   rccl     both, SYMM_AR=0: the regular path's collectives in RCCL over sockets (not AITER over the pod's fabric)
+#   profile  both + the layer stamps (layer_profile.py prints each rank's layers after the slice)
+#   stock    no step kernel: vLLM's regular path at TP8 (the reference the kernel must beat)
+#
+#   tmux new -d -s c1run "ARMS='base both depth3 profile' ./tp8_slices.sh"
+set -uo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ARMS=${ARMS:-base both}
+SLICE_S=${SLICE_S:-180}
+START_S=${START_S:-600}   # give a start this long to report healthy
+AB=${AB:-$HERE/runs/tp8/slices_$(date -u +%m%d_%H%M)}
+PEER=${PEER:-ctheliosr-1b112-b09-1}
+NAME=${NAME:-c1run}
+SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
+mkdir -p "$AB"
+exec > >(tee -a "$AB/slices.log") 2>&1
+
+idle() {  # both hosts: no VRAM in use, no KFD process
+  local q='[ "$(rocm-smi --showmemuse 2>/dev/null | grep "VRAM%" | sed -E "s/.*: //" | tr -d "\n")" = 0000 ] && [ "$(rocm-smi --showpids 2>/dev/null | grep -c -E "^[0-9]")" = 0 ]'
+  bash -c "$q" && $SSH "$q"
+}
+failed() {  # either node's server died or logged a failed engine
+  local q="! docker ps --format '{{.Names}}' | grep -qx $NAME || grep -qE 'EngineCore failed|Engine core initialization failed' $1/NODE/server.log 2>/dev/null"
+  bash -c "${q//NODE/node0}" || $SSH "${q//NODE/node1}"
+}
+
+"$HERE/tp8_two_node.sh" sync >/dev/null
+"$HERE/tp8_two_node.sh" check
+BOTH="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1"
+for arm in $ARMS; do
+  mono=1; env="VLLM_DSV41_MONO_GAP=1"; depth=""; symm=1
+  case $arm in
+    base)    ;;
+    both)    env+=" $BOTH" ;;
+    depth3)  env+=" $BOTH"; depth=3 ;;
+    depth4)  env+=" $BOTH"; depth=4 ;;
+    rccl)    env+=" $BOTH"; symm=0 ;;
+    profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
+    stock)   mono=0; env="" ;;
+    *) echo "unknown arm $arm"; continue ;;
+  esac
+  out="$AB/$arm"
+  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono${depth:+, depth $depth}, SYMM_AR=$symm${env:+, $env}), ${SLICE_S}s"
+  until idle; do echo "$(date -u +%T) waiting for idle GPUs on both hosts"; sleep 30; done
+  OUT="$out" MONO=$mono ASYNC_DEPTH=$depth SYMM_AR=$symm EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
+  ok=1; t0=$(date +%s)
+  until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
+    if failed "$out" || [ $(( $(date +%s) - t0 )) -gt "$START_S" ]; then ok=0; break; fi
+    sleep 5
+  done
+  if [ $ok = 1 ]; then
+    echo "$(date -u +%T) healthy after $(( $(date +%s) - t0 )) s; one request:"
+    curl -sf -m 300 http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+      -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"What is 17 * 23? Answer with the number."}],"max_tokens":64}' | head -c 400; echo
+    TP=8 MONO=$mono OUT="$out" AIPERF_EXPERIMENTAL_FAST=1 "$HERE/bench.sh" > "$out/bench.out" 2>&1 &
+    sleep "$SLICE_S"
+    pkill -TERM -f "infx.bench agentic"; sleep 3; pkill -TERM -f aiperf; sleep 3; pkill -KILL -f aiperf
+    grep -E "done=|intvty" "$out/bench.out" | tail -2 | cut -c1-150
+  else
+    echo "slice $arm: the server did not come up in $(( $(date +%s) - t0 )) s"
+    LINES_SHOWN=14 "$HERE/tp8_two_node.sh" status
+  fi
+  "$HERE/tp8_two_node.sh" stop
+  rsync -a -e "ssh -q -o BatchMode=yes" "$PEER:$out/node1" "$out/" 2>/dev/null
+  for n in node0 node1; do
+    echo "-- $n"
+    grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|Custom allreduce|symm_mem|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
+      | sed -E 's/^.*(gfx1250 step|Custom allreduce|symm_mem)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
+  done
+  if [ "$arm" = profile ]; then
+    for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
+  fi
+  sleep 10
+done
+echo "=== $(date -u +%T) done"
+python3 - "$AB" $ARMS <<'EOF'
+import re, statistics, sys
+ab, arms = sys.argv[1], sys.argv[2:]
+pat = re.compile(r"period ([0-9.]+) ms, target launch ([0-9.]+) ms, ([0-9.]+) tokens a step, ([0-9.]+) tokens/s.*?between targets: ([0-9.]+) ms before the draft launch, draft launch ([0-9.]+) ms, ([0-9.]+) ms after it[^\n]*?\(rank (\d)\)")
+print(f"{'arm':8} {'rank':>4} {'lines':>5} {'period':>7} {'target':>7} {'before':>7} {'draft':>7} {'after':>7} {'tok/s':>6}   errors")
+for a in arms:
+    for node, ranks in (("node0", "0"), ("node1", "4")):
+        try:
+            s = open(f"{ab}/{a}/{node}/server.log", errors="replace").read()
+        except OSError:
+            print(f"{a:8} {node}: no log"); continue
+        bad = len(re.findall(r"Traceback|StepTimeout|gfx1250 step: off|differs from", s))
+        r = [tuple(map(float, m[:7])) for m in pat.findall(s) if m[7] in ranks]
+        if not r:
+            print(f"{a:8} {ranks:>4} no step lines; errors {bad}"); continue
+        m = lambda i: statistics.median(x[i] for x in r)
+        print(f"{a:8} {ranks:>4} {len(r):5d} {m(0):7.3f} {m(1):7.3f} {m(4):7.3f} {m(5):7.3f} {m(6):7.3f} {m(3):6.0f}   {bad}")
+EOF

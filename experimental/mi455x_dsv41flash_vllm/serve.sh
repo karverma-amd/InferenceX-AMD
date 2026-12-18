@@ -89,6 +89,14 @@ if [ "$NNODES" -gt 1 ]; then
   NET_IF=${NET_IF:-$(ip -o route get "$MASTER_ADDR" | sed -n 's/.* dev \([^ ]*\).*/\1/p')}
   [ -n "$NET_IF" ] || { echo "no interface reaches MASTER_ADDR $MASTER_ADDR (set NET_IF)" >&2; exit 2; }
   ENVS+=" -e GLOO_SOCKET_IFNAME=$NET_IF -e NCCL_SOCKET_IFNAME=$NET_IF"
+  # SYMM_AR=1 (default): vLLM's regular path (prefill, the decode steps the step kernel does not take) keeps AITER's
+  # custom all-reduce across the hosts. AITER turns it off for a group that spans nodes unless it is given the
+  # torch.symm_mem transport (MORI: peer memory over the UALink pod's fabric handles), and the collectives then run
+  # in RCCL over sockets. If MORI cannot map the other host's ranks AITER logs it and RCCL serves; SYMM_AR=0 skips
+  # the attempt (a failure inside MORI's own rendezvous has no timeout).
+  if [ "${SYMM_AR:-1}" = 1 ]; then
+    ENVS+=" -e AITER_CUSTOM_AR_USE_SYMM_MEM=1 -e MORI_SOCKET_IFNAME=$NET_IF"
+  fi
 fi
 [ -n "$ATTN_CONFIG" ] && EXTRA+=" --attention-config '$ATTN_CONFIG'"
 [ -n "$KV_DTYPE" ] && EXTRA+=" --kv-cache-dtype $KV_DTYPE"
