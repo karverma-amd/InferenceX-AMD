@@ -359,7 +359,7 @@ it, the request ends when it did. Slices `trace` (off) and `hold` (on), the same
 | Answers of 150 tokens or fewer, median | 1,224 tok/s | 1,373 tok/s |
 | Interactivity p50 / P90 | 1,412 / 1,181 | 1,437 / 1,332 |
 | TTFT p50 | 147 ms | 149 ms |
-| Step period | 2.41 ms | 2.415 ms |
+| Step period | 2.435 ms | 2.415 ms |
 
 What 1,600 tok/s needs: a step period near 2.12 ms at 3.51 tokens a step (the client reads about 3% under the server's
 rate), 0.30 ms less than now. The host side has 0.04 ms left to give. The rest is in the kernel, and the profile says
