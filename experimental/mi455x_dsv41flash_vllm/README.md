@@ -295,8 +295,16 @@ Short slices (`tp8_slices.sh`, 2026-12-18, 110–150 s of AgentX traffic after o
 | both + layer stamps | 2.420 | 2.200 | 0.022 | 0.179 | 0.018 | 1,446 | ~1,415 |
 | both + layer stamps, `--kv-cache-dtype nvfp4_ds_mla` | 2.415 | 2.196 | 0.022 | 0.180 | 0.016 | 1,464 | ~1,415 |
 
-Against TP4 on one host (20 minutes, both switches: period 2.500, target launch 2.263 ms, 1,382 tok/s p50) TP8 is 2–3%
-faster: eight ranks do not shorten the target launch.
+A 20-minute result run (`tp8_run.sh`, 2026-12-18 21:07 UTC, the default build with both switches, FP8 KV, 182 requests,
+0 errors), against the same on TP4 (one host, 17:32 UTC):
+
+| Run | ITL p50 (ms) | ITL p90 (ms) | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
+|---|---|---|---|---|---|---|---|
+| TP4, one host | 0.723 | 0.775 | 1,382 | 1,291 | 146 | 2.500 | 2.263 |
+| TP8, two hosts | 0.683 | 0.735 | 1,464 | 1,360 | 142 | 2.367 | 2.146 |
+
+TP8 is 5–6% faster. The slices above (the measurement build, the first minutes of the trace) read about 0.07 ms a step
+slower than this run; eight ranks still shorten the target launch by only 5%.
 
 Where the target launch goes (`layer_profile.py`, rank 0, AgentX contexts; rank 4 the same within 1%):
 
@@ -368,6 +376,7 @@ on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
 |---|---|---|
 | Performance: AgentX, C1, 60 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip) (5.9 MB) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts (per-request export, timeslices, server metrics), client and benchmark logs, `server.log.gz`, `patches.log`, final Prometheus metrics, the run script and its log |
 | Performance: AgentX, C1, 20 min, both host switches on (2026-12-18) | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `server.log.gz`, `patches.log`, `queue.log`, the queue script |
+| Performance: TP8 over two hosts, AgentX, C1, 20 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
 | Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
 
 ```bash

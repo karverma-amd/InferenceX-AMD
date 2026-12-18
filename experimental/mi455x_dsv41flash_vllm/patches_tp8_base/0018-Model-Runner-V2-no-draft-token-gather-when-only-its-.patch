@@ -1,7 +1,7 @@
 From 73b013e3dcf3bd5dc75fa55b49bae48ea7b55af6 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:49:50 +0000
-Subject: [PATCH 18/19] Model Runner V2: no draft-token gather when only its
+Subject: [PATCH 18/21] Model Runner V2: no draft-token gather when only its
  width is read (vllm-project/vllm#64701)
 
 sample_tokens gathered req_states.draft_tokens by the batch's request

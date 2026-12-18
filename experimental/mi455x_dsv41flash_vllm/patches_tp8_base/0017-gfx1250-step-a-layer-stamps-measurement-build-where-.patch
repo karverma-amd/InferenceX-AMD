@@ -1,7 +1,7 @@
 From 88892ea6edc4fbaafb04f3d3ce2bff6f639ed52a Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 20:27:51 +0000
-Subject: [PATCH 17/19] gfx1250 step: a layer-stamps measurement build (where a
+Subject: [PATCH 17/21] gfx1250 step: a layer-stamps measurement build (where a
  launch's time goes, layer by layer)
 
 VLLM_DSV41_MONO_LAYER_STAMPS=<prefix>: every CTA stamps its entry to each

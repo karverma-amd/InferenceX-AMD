@@ -11,6 +11,9 @@
 #            traffic it serves one long answer to a short prompt: the first sampled steps are short-context ones
 #            (no index scan), the later ones AgentX's long contexts
 #   kvfp4    profile with --kv-cache-dtype nvfp4_ds_mla (the compressed cache as NVFP4 records; the kernel's kv fp4)
+#   trace    both, and before the AgentX traffic stream_probe.py's short answers (chunk arrival times, a short and a
+#            long prompt). The measurement build logs every request's first served steps and what the regular path
+#            left queued before them: summarized after the slice
 #   stock    no step kernel: vLLM's regular path at TP8 (the reference the kernel must beat)
 #
 #   tmux new -d -s c1run "ARMS='base both depth3 profile' ./tp8_slices.sh"
@@ -43,6 +46,7 @@ for arm in $ARMS; do
   case $arm in
     base)    ;;
     both)    env+=" $BOTH" ;;
+    trace)   env+=" $BOTH" ;;
     depth3)  env+=" $BOTH"; depth=3 ;;
     depth4)  env+=" $BOTH"; depth=4 ;;
     depth6)  env+=" $BOTH"; depth=6 ;;
@@ -69,6 +73,9 @@ for arm in $ARMS; do
         -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Write a very long, detailed story about a lighthouse keeper. Do not stop early."}],"max_tokens":6000,"temperature":1}' \
         | python3 -c 'import json,sys; u=json.load(sys.stdin)["usage"]; print("short-context request:", u)' ;;
     esac
+    if [ "$arm" = trace ]; then
+      "$HERE/stream_probe.py" --tokens 16 64 --repeat 3 --prompt-words 20 40000 2>&1 | tee "$out/probe.txt" | cut -c1-330
+    fi
     TP=8 MONO=$mono OUT="$out" AIPERF_EXPERIMENTAL_FAST=1 "$HERE/bench.sh" > "$out/bench.out" 2>&1 &
     sleep "$SLICE_S"
     pkill -TERM -f "infx.bench agentic"; sleep 3; pkill -TERM -f aiperf; sleep 3; pkill -KILL -f aiperf
@@ -84,6 +91,29 @@ for arm in $ARMS; do
     grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
       | sed -E 's/^.*(gfx1250 step)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
   done
+  if [ "$arm" = trace ]; then
+    python3 - "$out/node0/server.log" <<'PY'
+import re, statistics, sys
+rows = []
+for line in open(sys.argv[1], errors="replace"):
+    m = re.search(r"a request of (\d+) served steps, its first (\d+): periods ([0-9. ]*) ms; target launches ([0-9. ]+) ms; "
+                  r"from a launch's end to the next one's start ([0-9. -]*) ms; .*first step ([0-9.]+) ms after", line)
+    if m:
+        f = lambda t: [float(x) for x in t.split()]
+        rows.append((int(m.group(1)), f(m.group(3)), f(m.group(4)), f(m.group(5)), float(m.group(6))))
+print(f"{len(rows)} requests with their first served steps logged (rank 0)")
+if rows:
+    med = statistics.median
+    q = sorted(r[4] for r in rows)
+    print(f"GPU work queued before a request's first served step: median {med(q):.2f} ms, p90 {q[int(len(q) * 0.9)]:.2f}, max {q[-1]:.2f}")
+    for i in range(6):
+        per = [r[1][i] for r in rows if len(r[1]) > i]; tg = [r[2][i] for r in rows if len(r[2]) > i]; gp = [r[3][i] for r in rows if len(r[3]) > i]
+        if per:
+            print(f"  step {i + 1}: target launch {med(tg):.3f} ms; then {med(gp):.3f} ms to the next launch (p90 {sorted(gp)[int(len(gp) * 0.9)]:.3f}); period {med(per):.3f} ms ({len(per)} requests)")
+    for r in rows[:6]:
+        print("  e.g.", r[0], "steps: periods", " ".join(f"{x:.2f}" for x in r[1][:8]), "| launches", " ".join(f"{x:.2f}" for x in r[2][:8]), f"| queued {r[4]:.2f}")
+PY
+  fi
   if [ "$arm" = profile ] || [ "$arm" = kvfp4 ]; then
     for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
   fi
