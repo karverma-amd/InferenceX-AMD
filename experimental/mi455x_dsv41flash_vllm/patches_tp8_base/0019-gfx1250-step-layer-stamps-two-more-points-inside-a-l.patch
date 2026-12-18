@@ -1,0 +1,104 @@
+From 2e4ec88e2846dc6e12d124dab1c4f3f0a3abbd24 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:05:34 +0000
+Subject: [PATCH 19/19] gfx1250 step layer stamps: two more points inside a
+ layer
+
+Before wo_a (the attention's A .. D and, on an indexer layer, the index
+stages are behind the CTA) and past the attention's TP sum (the FFN post,
+router, top-k and routed up/gate follow): the first profile put 35 of a
+plain layer's 44 us, and 90 of an indexer layer's 100, in one part. The
+default builds are unchanged; the stamped builds compile at TP8 within the
+scratch bounds; 229 host tests.
+---
+ .../deepseek_v41/amd/test_gfx1250_step_build.py      |  2 +-
+ .../deepseek_v41/amd/test_gfx1250_step_runner.py     |  6 +++---
+ .../deepseek_v41/amd/mono/gfx1250/kernels/step.py    | 12 +++++++++---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py  |  2 +-
+ 4 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 62e5136..c273010 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -125,7 +125,7 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
+ 
+ 
+ def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
+-    """`layer_stamps` adds every CTA's stamps of each layer's three parts:
++    """`layer_stamps` adds every CTA's stamps of each layer's five points:
+     both launches' code differs, within the scratch bounds, and the stamps
+     lie past the start stamps, inside the receive buffer's 2 MB of slack."""
+     for part in ("target", "draft"):
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index d7dff12..99f7ca9 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -207,11 +207,11 @@ def test_the_receive_buffer_holds_the_start_stamps():
+ 
+ def test_a_sampled_steps_layer_stamps_are_one_fixed_record():
+     """`layer_profile.py` (the benchmark folder) reads these records."""
+-    stamps = np.arange(43 * 3 * 256, dtype=np.int32).reshape(43, 3, 256)
++    stamps = np.arange(43 * 5 * 256, dtype=np.int32).reshape(43, 5, 256)
+     rec = R.layer_stamp_record(512, 1 << 40, (1 << 40) + 226_300, (7, 9), stamps)
+     head = np.frombuffer(rec[:72], dtype=np.int64)
+-    assert head.tolist() == [R.LSTAMP_MAGIC, 512, 1 << 40, (1 << 40) + 226_300, 7, 9, 43, 3, 256]
+-    assert np.array_equal(np.frombuffer(rec[72:], dtype=np.int32).reshape(43, 3, 256), stamps)
++    assert head.tolist() == [R.LSTAMP_MAGIC, 512, 1 << 40, (1 << 40) + 226_300, 7, 9, 43, 5, 256]
++    assert np.array_equal(np.frombuffer(rec[72:], dtype=np.int32).reshape(43, 5, 256), stamps)
+     # without the draft launch's stamps (no GAP build) the pair is 0
+     assert np.frombuffer(R.layer_stamp_record(1, 2, 3, None, stamps)[:72], dtype=np.int64)[4:6].tolist() == [0, 0]
+     assert len(rec) == 72 + stamps.nbytes and R.LSTAMP_EVERY == 256
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 6460586..3df9238 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -69,9 +69,11 @@ RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of
+ STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
+ LITE_PAD = 4096   # the kt-lite stamps (256 CTAs x 4 B) past the STOP word, in the receive buffer's slack (no peer writes there)
+ # (vLLM, measurement: build(layer_stamps=True)) the layer stamps, past the kt-lite stamps in the same slack: i32
+-# [layer 0 .. LAYERS + DRAFT_LAYERS][part][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
+-# CTA with that (rotated) role enters the layer's part 0 (A .. the UG), 1 (the routed down) and 2 (the push .. the end)
+-LSTAMP_PAD, LSTAMP_PARTS = 8192, 3
++# [layer 0 .. LAYERS + DRAFT_LAYERS][point][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
++# CTA with that (rotated) role reaches the layer's point 0 (its entry: A, kv, C, the index stages, D follow), 3 (before
++# E4: wo_a, wo_b and the attention's TP sum follow), 4 (past that sum: the FFN post, router, top-k and UG follow),
++# 1 (the routed down) and 2 (the push .. the layer's end); in time order 0, 3, 4, 1, 2
++LSTAMP_PAD, LSTAMP_PARTS = 8192, 5
+ LSTAMP_BYTES = (D.LAYERS + D.DRAFT_LAYERS) * LSTAMP_PARTS * D.CTAS * 4
+ assert LSTAMP_PAD >= LITE_PAD + 4 * D.CTAS and LSTAMP_PAD + LSTAMP_BYTES <= (2 << 20), "recv: layer stamps past the kt-lite ones, inside 2 MB"
+ assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
+@@ -1204,6 +1206,8 @@ def layer_part(E, Ly, part):
+         pc0 = hx.getpc()
+         if hx.unlikely((Ly == fx.Int32(L0)) & (b % L0_MID_ONE_IN == 0)):
+             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
++    if fx.const_expr(E.get("LST", False)):   # (vLLM, measurement) this CTA's A .. D are behind it
++        _layer_stamp(E, Ly, 3)
+     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
+     AS.stage_F3(cwith(c, **v3f, NEF=AS.NWOA // 32))
+     own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0))   # (S3 epz)
+@@ -1219,6 +1223,8 @@ def layer_part(E, Ly, part):
+                              comb=fptr(fp, "comb")), TR)
+     AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0), own3)   # (S3 epz)   # (the sum -> the owner's FFN post through LDS)
+     hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
++    if fx.const_expr(E.get("LST", False)):   # (vLLM, measurement) the attention's output is summed over the ranks
++        _layer_stamp(E, Ly, 4)
+     if fx.const_expr(not DRS):   # (anchor F) the code past here on a 256-byte boundary
+         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 95d8846..d9daab2 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -83,7 +83,7 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
+ # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
+ # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
+ GAP_ENV = "VLLM_DSV41_MONO_GAP"
+-# A file prefix: every CTA stamps its entry to each layer's three parts (`step.build(layer_stamps=True)`), and one step
++# A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+ LAYER_STAMPS_ENV = "VLLM_DSV41_MONO_LAYER_STAMPS"
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From fa471c28e28e89663a3fd9e63c936b9935e6434f Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 17:40:06 +0000
-Subject: [PATCH 13/17] gfx1250 step (TP8): peer buffers over HIP fabric
+Subject: [PATCH 13/19] gfx1250 step (TP8): peer buffers over HIP fabric
  handles when the TP group spans hosts
 
 TP8 on MI455X is two 4-GPU trays. The step kernel's ranks share their

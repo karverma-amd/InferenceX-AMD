@@ -1,0 +1,47 @@
+From 73b013e3dcf3bd5dc75fa55b49bae48ea7b55af6 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:49:50 +0000
+Subject: [PATCH 18/19] Model Runner V2: no draft-token gather when only its
+ width is read (vllm-project/vllm#64701)
+
+sample_tokens gathered req_states.draft_tokens by the batch's request
+indices every step, one launch between two target launches of a served
+step. Without structured output set_draft_tokens reads only the tensor's
+width, and only a pipeline-parallel handler reads the rows. The gather now
+runs for those two cases alone, as the (unmerged) upstream PR does it.
+Not yet run on a GPU.
+---
+ vllm/v1/worker/gpu/model_runner.py | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 91848a8..f7103ab 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2719,13 +2719,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+             # not have a speculator (i.e. self.speculator is None)
+-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
++            draft_tokens = self.req_states.draft_tokens
++            # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
++            pp_handler = self.pp_handler if num_spec_tokens > 0 else None
++            # Otherwise set_draft_tokens reads only the width: no gather (a
++            # launch every step, between two target launches of a served
++            # step; vllm-project/vllm#64701).
++            if pp_handler is not None or input_batch.has_structured_output_reqs:
++                draft_tokens = draft_tokens[input_batch.idx_mapping]
+             self.draft_tokens_handler.set_draft_tokens(
+                 input_batch, draft_tokens[:, :num_spec_tokens]
+             )
+-            # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
+-            if self.pp_handler is not None and num_spec_tokens > 0:
+-                self.pp_handler.broadcast_drafts(draft_tokens)
++            if pp_handler is not None:
++                pp_handler.broadcast_drafts(draft_tokens)
+ 
+         if defer_kv_finalize:
+             self.kv_connector.finalize_step()
+-- 
+2.43.0
+

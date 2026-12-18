@@ -1,7 +1,7 @@
 From 2cde9f337846918a92d1397748194edd20b6aa9d Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 17:15:51 +0000
-Subject: [PATCH 12/17] gfx1250 step (TP8 base): the host fixes and measurement
+Subject: [PATCH 12/19] gfx1250 step (TP8 base): the host fixes and measurement
  of the TP4 host-round branch
 
 The #4542 kernels are the ones that build at TP8 (the #4540-based step does

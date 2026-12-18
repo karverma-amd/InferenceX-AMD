@@ -1,7 +1,7 @@
 From 1c4b080cd267b4b78afc408810e91ea1a474bab7 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:12:49 +0000
-Subject: [PATCH 09/17] gfx1250 mono: port kv_rec (vLLM fp8/nvfp4 ds_mla
+Subject: [PATCH 09/19] gfx1250 mono: port kv_rec (vLLM fp8/nvfp4 ds_mla
  caches) onto the #4542 kernels
 
 Three-way merge of the vLLM cache adaptation (on the #4540 kernels) onto

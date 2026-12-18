@@ -2,14 +2,16 @@
 """Where a step's GPU time goes, layer by layer, from a layer-stamps measurement build of the gfx1250 step kernel.
 
 Serve with `EXTRA_ENV="VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_GAP=1"`: every CTA then stamps its
-entry to each layer's three parts (0: the attention .. the routed up/gate, 1: the routed down, 2: the push .. the
-layer's end), and each rank appends one step in 256 to `<OUT>/layers.rank<r>.bin`. This prints, a rank file:
+five points of each layer (its entry; before wo_a; past the attention's TP sum; the routed down; the push), and
+each rank appends one step in 256 to `<OUT>/layers.rank<r>.bin`. The columns are what runs after each point: the
+attention up to D (with the index stages on an indexer layer); wo_a, wo_b and the TP sum; the FFN post, router, top-k
+and routed up/gate; the routed down; the push, combine, TP sum and the next layer's attention post. This prints, a rank file:
 
-  - the target launch: its entry (before layer 0), every layer's period and its three parts, and the tail (the last
+  - the target launch: its entry (before layer 0), every layer's period and its parts, and the tail (the last
     layer's parts, the head, sampling and verification), each the median over the CTAs' own differences, then over
     the sampled steps;
   - the layers by kind (the indexer and Engram layers of the model's config.json, the others);
-  - with --roles, the three parts by groups of 32 CTA roles;
+  - with --roles, the parts by groups of 32 CTA roles;
   - the draft launch's layers (their entry and tail only with VLLM_DSV41_MONO_GAP=1, which stamps its start and end).
 
 A stamped build's code differs from the default build's: its times are its own (compare the totals with the
@@ -30,6 +32,12 @@ HEAD = 9  # int64 words: magic, step, target start, target end, draft start, dra
 US = 0.01  # microseconds a tick of the 100 MHz steady counter
 
 
+# A layer's stamp points in time order, by the points a build stores, and what runs after each
+ORDER = {3: [0, 1, 2], 5: [0, 3, 4, 1, 2]}
+NAMES = {3: ["A .. UG", "down", "push .. end"],
+         5: ["A,kv,C,idx,D", "E4,F3,TP sum", "post,router,UG", "down", "push .. end"]}
+
+
 def records(path):
     """The file's sampled steps: (step, start, end, draft start, draft end, stamps [layers][parts][CTAs] uint32)."""
     raw = np.fromfile(path, dtype=np.uint8)
@@ -43,7 +51,8 @@ def records(path):
         body = raw[at + HEAD * 8 : at + HEAD * 8 + n]
         if body.size < n:
             break  # a record the server was still writing
-        out.append((*(int(x) for x in head[1:6]), body.view(np.uint32).reshape(layers, parts, ctas).copy()))
+        stamps = body.view(np.uint32).reshape(layers, parts, ctas)
+        out.append((*(int(x) for x in head[1:6]), stamps[:, ORDER[parts]].copy()))  # (the points in time order)
         at += HEAD * 8 + n
     return out
 
@@ -107,9 +116,10 @@ def main():
         print(f"== {path}: {len(recs)} sampled steps (steps {recs[0][0]} .. {recs[-1][0]}); microseconds")
         print(f"target launch {med(totals):8.1f} = entry {entry:6.1f} + layers 0..{NL - 2} {np.nansum(period):8.1f} + "
               f"last layer, head, sampling, verify {tail:6.1f}")
-        print(f"{'layer':>5} {'kind':16} {'period':>8} {'part 0':>8} {'part 1':>8} {'part 2':>8}")
+        names = NAMES[parts.shape[1]]
+        print(f"{'layer':>5} {'kind':16} {'period':>8} " + " ".join(f"{n:>14}" for n in names))
         for layer in range(NL):
-            print(f"{layer:5d} {kinds.get(layer, ''):16} {period[layer]:8.1f} " + " ".join(f"{x:8.1f}" for x in parts[layer]))
+            print(f"{layer:5d} {kinds.get(layer, ''):16} {period[layer]:8.1f} " + " ".join(f"{x:14.1f}" for x in parts[layer]))
         print("by kind (mean of the layers' medians; the last layer is in the tail):")
         for kind in sorted({kinds.get(layer, "plain") for layer in range(NL - 1)}):
             idx = [layer for layer in range(NL - 1) if kinds.get(layer, "plain") == kind]
@@ -117,7 +127,7 @@ def main():
                   + " / ".join(f"{np.nanmean(parts[idx, k]):6.1f}" for k in range(parts.shape[1]))
                   + f"; all {np.nansum(period[idx]):8.1f}")
         if a.roles:
-            print("parts by CTA role group (a layer's mean over layers 0..NL-2 of each group's median; part 2 runs to the next layer's entry):")
+            print("parts by CTA role group (a layer's mean over layers 0..NL-2 of each group's median; the last part runs to the next layer's entry):")
             acc = []
             for _, start, _, _, _, stamps in recs:
                 t = since(stamps[:NL], start)

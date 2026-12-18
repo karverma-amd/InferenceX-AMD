@@ -10,7 +10,7 @@
 #   ./tp8_two_node.sh status    # containers, the last server log lines of both nodes
 #   ./tp8_two_node.sh stop      # SIGTERM to both servers, the leader first; containers removed; VRAM and kernel log checked
 #
-# The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, SYMM_AR, SYNTHETIC, ...). PATCHES_DIR defaults to
+# The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, SYNTHETIC, ...). PATCHES_DIR defaults to
 # patches/0001-0007 plus patches_tp8_base/ (the only step kernels here that build at TP8).
 #
 # stop is not `docker rm -f`: on 2026-12-18 that, during the leader's start-up with the follower already gone, left
@@ -76,7 +76,7 @@ case ${1:-} in
         if [ $h = local ]; then bash -c "$mk"; else $SSH "$mk"; fi
       done
     fi
-    common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} SYMM_AR=${SYMM_AR:-1} IMAGE=$IMAGE"
+    common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} KV_DTYPE=${KV_DTYPE:-fp8} IMAGE=$IMAGE"
     mkdir -p "$OUT/node0"
     env $common NODE_RANK=0 NET_IF="$NET_IF" EXTRA_ENV="${EXTRA_ENV:-}" OUT="$OUT/node0" "$HERE/serve.sh" || exit 1
     $SSH "mkdir -p $OUT/node1 && env $common NODE_RANK=1 EXTRA_ENV='${EXTRA_ENV:-}' OUT=$OUT/node1 $HERE/serve.sh" || exit 1

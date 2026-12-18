@@ -6,8 +6,11 @@
 #   both     + VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1
 #   depth3   both + --async-scheduling-depth 3 (the leader's round trip to the other host's workers; vLLM #64145)
 #   depth4   both + --async-scheduling-depth 4
-#   rccl     both, SYMM_AR=0: the regular path's collectives in RCCL over sockets (not AITER over the pod's fabric)
-#   profile  both + the layer stamps (layer_profile.py prints each rank's layers after the slice)
+#   depth6   both + --async-scheduling-depth 6 (the depth of the two-tray GB300 / Vera Rubin runs)
+#   profile  both + the layer stamps (layer_profile.py prints each rank's layers after the slice). Before the AgentX
+#            traffic it serves one long answer to a short prompt: the first sampled steps are short-context ones
+#            (no index scan), the later ones AgentX's long contexts
+#   kvfp4    profile with --kv-cache-dtype nvfp4_ds_mla (the compressed cache as NVFP4 records; the kernel's kv fp4)
 #   stock    no step kernel: vLLM's regular path at TP8 (the reference the kernel must beat)
 #
 #   tmux new -d -s c1run "ARMS='base both depth3 profile' ./tp8_slices.sh"
@@ -36,21 +39,22 @@ failed() {  # either node's server died or logged a failed engine
 "$HERE/tp8_two_node.sh" check
 BOTH="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1"
 for arm in $ARMS; do
-  mono=1; env="VLLM_DSV41_MONO_GAP=1"; depth=""; symm=1
+  mono=1; env="VLLM_DSV41_MONO_GAP=1"; depth=""; kv=fp8
   case $arm in
     base)    ;;
     both)    env+=" $BOTH" ;;
     depth3)  env+=" $BOTH"; depth=3 ;;
     depth4)  env+=" $BOTH"; depth=4 ;;
-    rccl)    env+=" $BOTH"; symm=0 ;;
+    depth6)  env+=" $BOTH"; depth=6 ;;
     profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
+    kvfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; kv=nvfp4_ds_mla ;;
     stock)   mono=0; env="" ;;
     *) echo "unknown arm $arm"; continue ;;
   esac
   out="$AB/$arm"
-  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono${depth:+, depth $depth}, SYMM_AR=$symm${env:+, $env}), ${SLICE_S}s"
+  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono${depth:+, depth $depth}, kv $kv${env:+, $env}), ${SLICE_S}s"
   until idle; do echo "$(date -u +%T) waiting for idle GPUs on both hosts"; sleep 30; done
-  OUT="$out" MONO=$mono ASYNC_DEPTH=$depth SYMM_AR=$symm EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
+  OUT="$out" MONO=$mono ASYNC_DEPTH=$depth KV_DTYPE=$kv EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
   ok=1; t0=$(date +%s)
   until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
     if failed "$out" || [ $(( $(date +%s) - t0 )) -gt "$START_S" ]; then ok=0; break; fi
@@ -60,6 +64,11 @@ for arm in $ARMS; do
     echo "$(date -u +%T) healthy after $(( $(date +%s) - t0 )) s; one request:"
     curl -sf -m 300 http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
       -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"What is 17 * 23? Answer with the number."}],"max_tokens":64}' | head -c 400; echo
+    case $env in *LAYER_STAMPS*)   # short-context steps for the profile: one long answer to a short prompt
+      curl -sf -m 120 http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+        -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Write a very long, detailed story about a lighthouse keeper. Do not stop early."}],"max_tokens":6000,"temperature":1}' \
+        | python3 -c 'import json,sys; u=json.load(sys.stdin)["usage"]; print("short-context request:", u)' ;;
+    esac
     TP=8 MONO=$mono OUT="$out" AIPERF_EXPERIMENTAL_FAST=1 "$HERE/bench.sh" > "$out/bench.out" 2>&1 &
     sleep "$SLICE_S"
     pkill -TERM -f "infx.bench agentic"; sleep 3; pkill -TERM -f aiperf; sleep 3; pkill -KILL -f aiperf
@@ -72,10 +81,10 @@ for arm in $ARMS; do
   rsync -a -e "ssh -q -o BatchMode=yes" "$PEER:$out/node1" "$out/" 2>/dev/null
   for n in node0 node1; do
     echo "-- $n"
-    grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|Custom allreduce|symm_mem|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
-      | sed -E 's/^.*(gfx1250 step|Custom allreduce|symm_mem)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
+    grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
+      | sed -E 's/^.*(gfx1250 step)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
   done
-  if [ "$arm" = profile ]; then
+  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ]; then
     for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
   fi
   sleep 10

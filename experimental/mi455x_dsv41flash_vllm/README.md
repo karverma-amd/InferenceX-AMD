@@ -16,11 +16,12 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
 | `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
 | `patches_tp8_pr4542/` | The earlier series on ATOM's TP8 kernel (pull request 4542), kept for the TP8 work; not used here |
-| `patches_tp8_base/` | 0008–0017 on top of `patches/0001–0007`, for TP8 over two 4-GPU hosts: ATOM's #4542 kernels on vLLM's caches (the only step kernels here that build at TP8), the host-round fixes and switches, peer buffers over HIP fabric handles, and the layer-stamps measurement build. See "TP8 over two hosts"; no token has been served at TP8 yet |
+| `patches_tp8_base/` | 0008–0019 on top of `patches/0001–0007`, for TP8 over two 4-GPU hosts: ATOM's #4542 kernels on vLLM's caches (the only step kernels here that build at TP8), the host-round fixes and switches, peer buffers over HIP fabric handles, the layer-stamps measurement build. See "TP8 over two hosts" |
 | `tp8_two_node.sh` | The two-node TP8 server: `sync`, `check`, `fabric`, `start`, `status`, `stop` (rank 0 here, rank 1 on `PEER` over ssh) |
-| `tp8_slices.sh` | Short TP8 slices, one server start an arm (`base`, `both`, `depth3`, `depth4`, `rccl`, `profile`, `stock`) |
+| `tp8_slices.sh` | Short TP8 slices, one server start an arm (`base`, `both`, `depth3`, `depth4`, `depth6`, `profile`, `kvfp4`, `stock`) |
+| `tp8_run.sh` | One 20-minute AgentX result run of the two-node TP8 server |
 | `fabric_smoke.py` | Cross-host fabric peer memory on one GPU a host, without vLLM (`tp8_two_node.sh fabric`) |
-| `layer_profile.py` | Prints a layer-stamps run's layers: each layer's period and three parts, by kind and by CTA role |
+| `layer_profile.py` | Prints a layer-stamps run's layers: each layer's period and parts, by kind and by CTA role |
 
 ## Host settings
 
@@ -276,57 +277,87 @@ The #4542 kernels ported onto vLLM's caches (branch `gfx1250-mono-c1-4542` of th
 0001–0007 in a 20-minute pair (1,273 against 1,268 tok/s on a day one GPU clocked low): the kernel version is not
 the difference. ATOM reads a BF16 KV pool; this build stages and decodes vLLM's FP8 records.
 
-## TP8 over two hosts (B09-2 + B09-1): prepared, not yet serving
+## TP8 over two hosts (B09-2 + B09-1)
 
-TP8 here is two 4-GPU hosts of one UALink pod (`ualink/vpod_size 8`, UALoE), as vLLM's two-tray runs on other
-hardware: `vllm serve --distributed-executor-backend mp --nnodes 2 --node-rank {0,1} --master-addr <rank 0>`, the
-follower with `--headless`. `tp8_two_node.sh` starts both; `patches/0001–0007` plus `patches_tp8_base/` is its patch set.
+TP8 here is two 4-GPU hosts of one UALink pod (`ualink/vpod_size 8`, UALoE):
+`vllm serve --distributed-executor-backend mp --nnodes 2 --node-rank {0,1} --master-addr <rank 0>`, the follower with
+`--headless`. `tp8_two_node.sh` starts and stops both; `patches/0001–0007` plus `patches_tp8_base/` is its patch set.
+It serves: every rank builds the step kernel (50 MB of fabric receive buffer a rank), the first request answers
+correctly, both host switches engage on all eight ranks, and a SIGTERM stop leaves both hosts clean.
 
-What ran on GPUs (2026-12-18, one 10-minute window):
+Short slices (`tp8_slices.sh`, 2026-12-18, 110–150 s of AgentX traffic after one server start each, 12–16 requests,
+0 errors; the measurement build; not result runs). Rank 0's step log; rank 4 (the other host) reads the same within 0.01 ms:
 
-| Check | Result |
+| Arm | Step period (ms) | Target launch (ms) | Before the draft | Draft launch | After it | Server tok/s | Client interactivity p50 |
+|---|---|---|---|---|---|---|---|
+| base (switches off) | 2.455 | 2.213 | 0.028 | 0.173 | 0.036 | 1,435 | ~1,400 |
+| both switches | 2.433 | 2.212 | 0.022 | 0.177 | 0.018 | 1,444 | ~1,395 |
+| both + layer stamps | 2.420 | 2.200 | 0.022 | 0.179 | 0.018 | 1,446 | ~1,415 |
+| both + layer stamps, `--kv-cache-dtype nvfp4_ds_mla` | 2.415 | 2.196 | 0.022 | 0.180 | 0.016 | 1,464 | ~1,415 |
+
+Against TP4 on one host (20 minutes, both switches: period 2.500, target launch 2.263 ms, 1,382 tok/s p50) TP8 is 2–3%
+faster: eight ranks do not shorten the target launch.
+
+Where the target launch goes (`layer_profile.py`, rank 0, AgentX contexts; rank 4 the same within 1%):
+
+| Part | Time |
 |---|---|
-| Fabric peer memory across the hosts (`fabric_smoke.py`: B09-1 exports 2 MB, B09-2 maps it, reads a pattern, writes a word back) | Passed on both sides (export 0.7 ms, map 1.0 ms) |
-| Start 1 | Failed: Gloo's mesh was refused, the ranks advertised `127.0.1.1` (what the host names resolve to). `serve.sh` now binds Gloo, RCCL and MORI to the interface that reaches the leader |
-| Start 2 | All 8 ranks joined, RCCL initialised, the step's TP8 deployment checks passed, the model loaded on every rank (43 s on B09-2, 89 s on B09-1). Then the follower failed (`collective_rpc should not be called on follower node`): it needs `--headless`, which `serve.sh` now passes |
-| Stopping | `docker rm -f` on the leader while it waited for the dead follower left no-retry page faults and two dead workers holding ~100 GB of VRAM each on B09-2 (reboot needed). `tp8_two_node.sh stop` sends SIGTERM to the servers instead, leader first, and reports VRAM and the kernel log |
+| Entry (before layer 0) | 33 µs |
+| 30 plain layers | 44.4 µs each, 1,331 µs: 35 before the routed down, 3 the down, 5.5 the push to the next layer |
+| Indexer layers 2, 8, 14 (score every row) | 98–101 µs each |
+| Indexer layer 20 (scores every row, picks the candidate blocks) | 141 µs |
+| Indexer layers 24, 28, 32, 36 (score the candidates) | 65 µs each |
+| Last layer, head, sampling, verification | 88 µs |
+| Target launch | 2,200 µs |
 
-Not reached yet: KV cache initialisation, warm-up, the step kernel's build with fabric peer buffers, any token.
+The eight indexer layers cost 345 µs more than eight plain layers. On the sampled steps of a 6,000-token answer to a
+47-token prompt (no long context to score) the same layers take 62–70 µs and the target launch 1.98–2.03 ms: about
+160 µs of the indexer's cost is there at any context, about 180 µs is the scan of a long AgentX context. Every rank
+scans every row; the scoring is not split over the TP group.
 
-What the TP8 set has beyond the TP4 patches (CPU only: 229 host tests pass with the kernels sized for TP4 and for
-TP8, `TP=8 ./run_tests.sh`; the default kernels compile at TP8, target 285,408 B / draft 118,752 B):
+What these runs settle:
+
+- **KV cache format.** The NVFP4 compressed cache (`nvfp4_ds_mla`, the kernel's `kv fp4`) builds and serves at TP8, and
+  changes nothing: a plain layer takes 43.7 µs against 43.6. The FP8 cache (`fp8_ds_mla`, GSM8K-validated at TP4) stays.
+- **Scheduling depth** (`--async-scheduling-depth`, the two-tray GB300 / Vera Rubin runs use 6). At the default depth
+  every one of the eight ranks, the four on the other host included, has the next step ready and waits 1.36–1.52 ms
+  for the previous target launch on 99–100% of steps. A deeper queue only helps when the host is the late one; here
+  it never is, so the flag has nothing to shorten (not run).
+- **The regular path across hosts.** Its collectives are RCCL's on gfx1250, on one host too (vLLM enables its custom
+  all-reduce for gfx94x / gfx95x only). Two decode steps a server start went to the regular path, before the first
+  served step.
+- **The first two-node starts** failed twice before they served: Gloo advertised `127.0.1.1` (fixed: `serve.sh` binds
+  Gloo and RCCL to the interface that reaches the leader), and a follower without `--headless` starts its own engine
+  (fixed). `docker rm -f` of the leader then left page faults and two dead workers holding VRAM (B09-2 was rebooted);
+  `tp8_two_node.sh stop` sends SIGTERM, leader first, and reports VRAM and the kernel log: clean on every stop since.
+
+What 1,600 tok/s needs: a step period near 2.12 ms at 3.51 tokens a step (the client reads about 3% under the server's
+rate), 0.30 ms less than now. The host side has 0.04 ms left to give. The rest is in the kernel, and the profile says
+where: the indexer layers (345 µs, the same work on all eight ranks) and the plain layer's 35 µs before the routed down.
+
+What the TP8 set has beyond the TP4 patches (229 host tests pass with the kernels sized for TP4 and for TP8,
+`TP=8 ./run_tests.sh`):
 
 - **Peer buffers across hosts** (0013): the ranks' receive buffers are HIP fabric allocations when the TP group is
   larger than the host's GPU count (ATOM #4542's rule and runtime); one host keeps the IPC path.
-- **The regular path across hosts** (`serve.sh`, `SYMM_AR=1` by default on two nodes): AITER's custom all-reduce turns
-  itself off for a group that spans nodes unless it gets the `torch.symm_mem` transport (MORI, which maps peers over
-  the pod's fabric); otherwise prefill and every decode step the kernel does not take run their collectives in RCCL
-  over sockets. `AITER_CUSTOM_AR_USE_SYMM_MEM=1` and `MORI_SOCKET_IFNAME` are set; `SYMM_AR=0` (arm `rccl`) is the fallback.
-- **Decode steps left to the regular path are counted and logged** (0016): across hosts each costs far more than on one.
-- **Layer stamps** (0017, `VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers`): every CTA stamps its entry to each layer's three
-  parts; `layer_profile.py` prints entry, each layer, the tail, by layer kind and CTA role. A measurement build.
-- **Scheduling depth**: `ASYNC_DEPTH` (vLLM's `--async-scheduling-depth`, in this image) for the leader's round trip
-  to the other host's workers; arms `depth3` / `depth4`.
-
-The first GPU window: `./tp8_two_node.sh check`, `./tp8_two_node.sh fabric`, then
-`tmux new -d -s c1run "ARMS='base both depth3 profile stock' ./tp8_slices.sh"` (about 7 minutes an arm).
+- **Decode steps left to the regular path are counted and logged** (0016).
+- **Layer stamps** (0017, 0019; `VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers`): every CTA stamps five points of each
+  layer; `layer_profile.py` prints entry, each layer, the tail, by layer kind and CTA role. A measurement build.
+- **No draft-token gather when only its width is read** (0018, vLLM #64701's runner change; that PR was not merged).
 
 How the nine optimizations of the two-tray GB300 / Vera Rubin runs map onto this stack:
 
 | Optimization (their PR) | Here |
 |---|---|
-| Deeper async scheduling (#64145) | In this image's vLLM; `ASYNC_DEPTH`. To measure: on one host the step waits 0.02–0.04 ms on the host, across hosts the leader's messages to four workers cross the network |
-| MXFP4 index cache with sparse logits | Not ported. The step kernel and gfx1250's regular path serve the FP8 index cache (64-token blocks) and refuse `indexer_kv_dtype mxfp4` |
-| Plain FP8 KV rows read directly (TRT-LLM #22659) | Partly: the kernel reads vLLM's FP8 records in place (no BF16 pool), staged to LDS and decoded there a layer (ATOM's FP4 KV scheme). A dot product on the FP8 bytes is not written |
-| Early weight loads before the layer-boundary wait (#64364) | The step kernel's design already: each stage issues its weight loads before its wait (`stage_C_pre`, the E4 / F3 / router stages) |
+| Deeper async scheduling (#64145) | The flag is in this image's vLLM (`ASYNC_DEPTH`). Not needed: no rank's host is late at the default depth (above) |
+| MXFP4 index cache with sparse logits | The kernel already scores only the candidate blocks on layers 24–36 (what sparse logits are for). The MXFP4 index cache is not ported: the kernel and gfx1250's regular path serve the FP8 index cache (64-token blocks). It would halve the bytes of the 180 µs scan |
+| Plain FP8 KV rows read directly (TRT-LLM #22659) | The kernel reads vLLM's FP8 records in place (no BF16 pool), staged to LDS and decoded there. The KV format is not on the critical path (FP4 against FP8 above) |
+| Early weight loads before the layer-boundary wait (#64364) | The kernel's design already: each stage issues its weight loads before its wait |
 | Expert layers leave CUs for the shared expert, GEMM2 starts before GEMM1 ends (#64364) | The kernel's design already: fixed CTA roles for the shared and routed experts, the routed down started by per-expert flags, helper waves on the down |
-| Query rotation and FP8 quantization inside the attention kernel, KV write in the norm kernel (#64364) | One launch: the KV rows are written by the kv CTAs' stage while the query runs (`stage_kv`, `stage_C`) |
+| Query rotation and FP8 quantization inside the attention kernel, KV write in the norm kernel (#64364) | One launch: the kv CTAs write the KV rows while the query runs |
 | Top-k and remap in one kernel, candidate selection on a side stream (#64364) | One launch: the selection runs on its own CTAs inside the layer |
 | Draft on the same executor, Markov split by vocabulary across ranks (#61869) | The draft launch is the same kernel's second launch; the Markov head and sampling exchange across the ranks' receive buffers |
-| Runner trims (#64701) | That PR is not in this image; this series has its own (0008–0014: fewer launches between two target launches, table reuse, the state preparation launch) |
-
-So the kernel-side list is mostly what a single launch already does; what is specific to two hosts here is the fabric
-transport, the regular path's collectives and the control messages, and none of it is measured yet.
+| Runner trims (#64701) | Ported (0018), on top of this series' own (0008–0014) |
 
 ## Results (zip folders)
 
