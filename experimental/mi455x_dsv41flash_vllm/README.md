@@ -16,6 +16,7 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
 | `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
 | `patches_tp8_pr4542/` | The earlier series on ATOM's TP8 kernel (pull request 4542), kept for the TP8 work; not used here |
+| `patches_tp8_base/` | 0008–0012 on top of `patches/0001–0007`: ATOM's #4542 kernels on vLLM's caches with the host-round fixes. The only step kernels here that compile at TP8 (the 0002 kernels do not); never run at TP8, and all eight ranks would have to be on one host |
 
 ## Host settings
 
@@ -72,7 +73,9 @@ for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*
 
 Patches 0001–0005 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) (rebased on
 it, merged in order on 2026-12-17). 0007 is open as [#6](https://github.com/karverma-amd/vllm/pull/6) against that
-`main`; it does not depend on 0006 (FP4 KV), which is not in the fork.
+`main`; it does not depend on 0006 (FP4 KV), which is not in the fork. 0008–0014 are not in the fork yet: its `main` is
+a newer vLLM than the image's, and 0009 / 0012 conflict there in `model_runner.py`, `model_states/interface.py` and
+`deepseek_v41/amd/model_state.py`.
 
 | PR | Patch | What it optimizes |
 |---|---|---|

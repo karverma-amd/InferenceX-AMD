@@ -1,0 +1,150 @@
+From 8a7b1a7f21f6b38e06402d8c8d09dba9b3a06e4a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:00:42 +0000
+Subject: [PATCH 11/12] gfx1250 mono: the routed up/gate activations as a build
+ switch
+
+ROCm/ATOM #4542's target launch reads MXFP4 activations in the routed
+experts' up / gate GEMM (q8T); #4540's kernel and vLLM's regular path use
+MXFP8 there. VLLM_DSV41_MONO_UG_ACT=fp4 (default: #4542 as ATOM serves it)
+or fp8 (step.build ug_fp4=False). Compile-only: both targets build; the
+draft launch is unchanged. Host tests: 202 passed (CPU only).
+---
+ .../deepseek_v41/amd/test_gfx1250_step_build.py   | 15 +++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/kernels/moe.py  |  5 ++++-
+ .../deepseek_v41/amd/mono/gfx1250/kernels/step.py | 10 +++++++---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py       | 13 ++++++++++---
+ 4 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index ecf5a2e..5cf905f 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -89,6 +89,21 @@ def test_the_two_packed_formats_are_two_builds():
+         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
+ 
+ 
++def test_the_routed_up_gate_activations_are_a_build_switch():
++    """`ug_fp4=False` keeps MXFP8 activations in the target's routed up / gate
++    GEMM (ROCm/ATOM #4542 reads MXFP4 there); the draft launch has no such path."""
++    fp4 = launcher_code_objects(build(C.ROWS_PER_REQ, "target")[0])[0]
++    launch, _ = step.build(
++        C.ROWS_PER_REQ, 0, part="target", sources="test", NL=C.NL, ndr=C.NDR,
++        trd=C.SPEC_TOKENS, kv_rec="fp8", ug_fp4=False,
++    )
++    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++    (fp8,) = launcher_code_objects(launch)
++    assert fp8 != fp4 and Q.scratch_bytes(fp8) <= SCRATCH_BOUND["target"]
++    # the default again: a later build's trace is not left on the other setting
++    assert launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=1)[0])
++
++
+ def test_the_start_stamps_are_past_the_stop_area():
+     assert step.LITE_PAD >= R.STOP_WORDS * 4
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+index d9bec17..d12c6e4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+@@ -220,8 +220,11 @@ def ldb_g(row, srow, ks, l):
+             hx.gload(srow + i64(ks * 4), I32))
+ 
+ 
++UG_FP4 = [True]   # (trace-time, set by step.build's body) False: the target's routed UG keeps MXFP8 activations, as the draft's
++
++
+ def _q8t(c):   # (q8T) plain Python: the target launch (the routed router shape), not the draft's top-3
+-    return c.get("ktop", TOPK) == TOPK
++    return UG_FP4[0] and c.get("ktop", TOPK) == TOPK
+ 
+ 
+ X4LO, X4LS = 220000 + 8192, 250720 + 2048   # (ugbq) the f0 row's MXFP4 row (2560 B) + codes (160 B), in the dead X8LO row's span
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 429bf79..8298a4f 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -265,7 +265,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
+ 
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, kv_rec=False):
++          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -273,13 +273,16 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
+     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
+     the cache walk does not reach still rebuilds).
+-    rotate: the launch's `rot` argument shifts the role index by whole clusters (`device.rot_bid`) and the target launch stamps each
+-    CTA's start at LITE_OFF (the runner's rotation vote); without it `rot` is unread and the code is the hardware index's."""
++    ug_fp4: the target launch's routed up / gate GEMM reads MXFP4 activations (ROCm/ATOM #4542's q8T, the default); False
++    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them."""
+     assert part in ("all", "target", "draft")
+     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
+     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
+     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
++    ug_fp4 = bool(ug_fp4)
++    if not ug_fp4:   # (keyed only off its default: the default build's key is unchanged)
++        keyed = keyed + (("ug_fp4", False),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -294,6 +297,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
+              tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32):
+         hx.ROT[0] = fx.Int32(rot)
++        MS.UG_FP4[0] = ug_fp4   # (trace-time: the body is traced at its first launch, after any other build's)
+         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
+         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
+         hx.NB16 = True
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 5442a6c..6408384 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -76,6 +76,9 @@ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
+ CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+ TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
++# the activations of the target's routed up / gate GEMM: "fp4" (ROCm/ATOM #4542's kernel as it is served) or "fp8"
++# (MXFP8, as vLLM's regular path and the #4540 kernel compute them)
++UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
+ # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
+ # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
+ # attention metadata was being built, the model's forward was entered, the launch was issued
+@@ -343,6 +346,10 @@ class StepRunner:
+         # the cluster rotation (`RotationVote`): the launch's `rot` argument; while a request votes, its target
+         # launches' start stamps are copied with the STOP area
+         self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
++        ug_act = os.environ.get(UG_ACT_ENV) or "fp4"
++        if ug_act not in ("fp4", "fp8"):
++            raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
++        self._ug_fp4 = ug_act == "fp4"
+         self._vote = RotationVote(self.rank)
+         if isinstance(self._rotation, int):
+             self._vote.rot = self._rotation
+@@ -376,9 +383,9 @@ class StepRunner:
+         self.launchers = self._build()
+         self._fast: list = [None, None, None]
+         logger.info(
+-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
++            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, routed up/gate activations %s%s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+-            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}",
++            nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
+             "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
+         )
+ 
+@@ -394,7 +401,7 @@ class StepRunner:
+         M = self.K["step"]
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+-                    sources=self._sources, kv_rec=self.kv_rec)
++                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+-- 
+2.43.0
+
