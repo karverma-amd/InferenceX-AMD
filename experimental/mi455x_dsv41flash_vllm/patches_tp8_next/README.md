@@ -9,6 +9,10 @@ Three patches on top of `../patches_tp8/`. None of the results in `../README_TP8
 | 0023 | The step kernel scores and writes that cache (`index_fp4` in `kv_rec` builds): ATOM's native FP4 index path, addressed through vLLM's block layout. The build follows the model's caches; the FP8 build is byte-identical to `patches_tp8/`'s |
 | 0024 | `VLLM_DSV41_MONO_NOFENCE_EVENT=1`: the event behind the target launch is a HIP event without the system-scope memory fence (SGLang's gfx1250 step runs with the same). Off by default; on only in the run below that names it |
 
+0022 and 0023 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) as
+[#22](https://github.com/karverma-amd/vllm/pull/22) and [#23](https://github.com/karverma-amd/vllm/pull/23)
+(2026-12-19); 0024 is not in the fork.
+
 `serve.sh` takes `INDEX_DTYPE=mxfp4` (default `fp8`); `tp8_two_node.sh` passes it on and adds this folder with
 `NEXT=1`.
 

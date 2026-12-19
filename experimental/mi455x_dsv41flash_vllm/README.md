@@ -36,9 +36,10 @@ vLLM's regular path.
 
 ### Patches and pull requests
 
-`patches_tp8/` (0001–0021) is merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) as
-pull requests #1–#21. The folder's name is historical: the same series builds the step kernel for TP4 and for TP8.
-`patches_tp8_next/` (0022, 0023) has no pull request yet: it is here as patch files only.
+All 23 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm): `patches_tp8/`
+(0001–0021) as pull requests #1–#21 and `patches_tp8_next/` (0022, 0023) as #22 and #23. The folder names are
+historical: the same series builds the step kernel for TP4 and for TP8. The runs here used the patch files on the
+image's vLLM; the fork's `main` is a newer vLLM and has not run on a GPU.
 
 | Patch | PR | Content |
 |---|---|---|
@@ -63,8 +64,8 @@ pull requests #1–#21. The folder's name is historical: the same series builds 
 | 0019 | [#19](https://github.com/karverma-amd/vllm/pull/19) | Measurement build: a request's first served steps |
 | 0020 | [#20](https://github.com/karverma-amd/vllm/pull/20) | Measurement build: the GPU work queued before a request's first served step |
 | 0021 | [#21](https://github.com/karverma-amd/vllm/pull/21) | The switch `VLLM_DSV41_MONO_HOLD_OUTPUT`: a regular step's tokens are released when the drafts it draws are done |
-| 0022 | none yet | vLLM: `--attention-config '{"indexer_kv_dtype":"mxfp4"}'` on gfx1250. The indexer K cache holds MXFP4 keys (68 bytes a key against 132 in FP8); prefill writes them, and vLLM's regular path reads them through a conversion |
-| 0023 | none yet | The step kernel scores and writes that cache |
+| 0022 | [#22](https://github.com/karverma-amd/vllm/pull/22) | vLLM: `--attention-config '{"indexer_kv_dtype":"mxfp4"}'` on gfx1250. The indexer K cache holds MXFP4 keys (68 bytes a key against 132 in FP8); prefill writes them, and vLLM's regular path reads them through a conversion |
+| 0023 | [#23](https://github.com/karverma-amd/vllm/pull/23) | The step kernel scores and writes that cache |
 
 `patches_tp8_next/` also holds 0024, a switch that is off by default and that this setup does not set. It was in the
 tree the AgentX run used, so the scripts apply it too.
