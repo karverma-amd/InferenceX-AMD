@@ -1,305 +1,230 @@
-# DeepSeek-V4.1-Flash on MI455X (gfx1250) in vLLM: TP4 concurrency-1 mono decode
+# DeepSeek-V4.1-Flash on MI455X (gfx1250) in vLLM: TP4, concurrency 1
 
-Patches for vLLM that serve each DSpark decode step of one request as ATOM's gfx1250 step kernel
-(ROCm/ATOM pull request 4540: one persistent FlyDSL kernel a TP rank) instead of vLLM's per-layer
-kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how it works.
+vLLM serves each DSpark decode step of one request as ATOM's gfx1250 step kernel (one persistent FlyDSL kernel a TP
+rank, behind `--monokernel`) instead of its per-layer kernels, with the indexer's keys cached in MXFP4. This page is
+the one-host TP4 setup: the patches it needs, how to run it, and what it measured. TP8 over two hosts is in
+[`README_TP8.md`](README_TP8.md).
 
-| File | What it is |
-|---|---|
-| `patches/` | The vLLM patch series (14 patches, `git format-patch`), against the vLLM inside `rocm/vllm-dev:nightly_455_wip__torch__1216_b499` |
-| `patches_untested/` | Patches that pass the host tests but have not run on a GPU (0015); `ab_fix_queue.sh` / `slices.sh` arm `next` adds them |
-| `serve.sh` | Starts the server in Docker; applies `patches/` to the image's vLLM first |
-| `bench.sh`, `wait_and_bench.sh` | The InferenceX AgentX client at concurrency 1 (one hour by default) |
-| `gsm8k.py` | GSM8K accuracy of the running server (stdlib only) |
-| `run_tests.sh` | The host-only tests of the patches (no GPU) |
-| `ab_queue.sh` | The 0007 A/B (20-minute runs of 0001–0006 against 0001–0007 and its switches) |
-| `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `mi455x_test`) |
-| `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
-| `patches_tp8_pr4542/` | An earlier series on ATOM's TP8 kernel (pull request 4542); superseded by `patches_tp8/`, not used by any run here |
-| `README_TP8.md`, `patches_tp8/`, `tp8_*.sh`, `layer_profile.py`, `stream_probe.py`, `fabric_smoke.py` | TP8 over two hosts: see `README_TP8.md` |
-| `patches_tp8_next/` | Work past the TP8 runs, on top of `patches_tp8/`: the MXFP4 indexer K cache (`INDEX_DTYPE=mxfp4`). Its `README.md` says what ran and what did not |
-| `index_ab.sh` | The index key format on one host (TP4): AgentX runs or the GSM8K run of `fp8` and `mxfp4`, guarded against other jobs on the GPUs |
-| `recall.py` | Recall over long contexts (stdlib only): a check of the indexer's keys, on the kernel's path and on vLLM's |
-| `index_cache_check.sh`, `index_cache_check.py` | The MXFP4 indexer K cache's vLLM side on one GPU, against a torch reference (no server) |
-| `patches_tp8_wip/` | Not in use, on top of `patches_tp8_next/`: the indexer's row split (measured at TP8: slower) and the one-launch output path (not run in a server). Its `README.md` has the numbers |
+## Result (4 x MI455X, 2026-12-19)
 
-## Host settings
-
-Check before a run (set them as root if they differ):
-
-```bash
-cat /sys/module/amdgpu/parameters/no_system_mem_limit        # Y
-cat /proc/sys/kernel/numa_balancing                          # 0   (sudo sysctl -w kernel.numa_balancing=0)
-cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor    # performance
-```
-
-`numa_balancing` matters to the kernel: with it on, the driver evicts a rank's GPU queues for a few
-milliseconds several times a second and the whole step waits. Where it is on, the worker also takes
-itself out of the scan (memory policy `MPOL_LOCAL`; needs `--cap-add SYS_NICE`, which `serve.sh`
-passes) and says so in the log; that path has not been measured here.
-
-## Apply the patches
-
-`serve.sh` does it for you: it mounts `patches/` and applies every patch, in name order, to the vLLM
-installed in the container before `vllm serve` starts (the `vllm/` files only; the tests in a patch
-stay out of site-packages). The log is `<run dir>/patches.log`.
-
-By hand, in a vLLM checkout at the image's revision (or in the image's site-packages, which is a
-git-less tree: use `git apply`):
-
-```bash
-# a git checkout
-git am /path/to/patches/*.patch
-
-# the image's installed vLLM
-SITE=$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')
-for p in /path/to/patches/*.patch; do (cd "$SITE" && git apply --include='vllm/*' -p1 "$p"); done
-```
-
-| Patch | Content |
-|---|---|
-| 0001 | FlyDSL MXFP4 MoE on gfx1250 serves SiLU with MXFP8 activations (the layout the kernel reads in place) |
-| 0002 | ATOM's TP4 C1 step kernels and width plan, adapted to vLLM's caches; the one-launch step preparation |
-| 0003 | The host side: refusals, buffer catalog, weights, pointer tables, step inputs, runner |
-| 0004 | `--monokernel` on gfx1250: the seam with vLLM's model runner, sampler and DSpark proposer |
-| 0005 | Host-only tests |
-| 0006 | The regular path's side of the `nvfp4_ds_mla` KV cache on gfx1250 (inert unless that dtype is asked for; not validated on a GPU with the kernel) |
-| 0007 | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, and cluster rotation (`ROTATION`, on by default in `serve.sh`). About 1.2% ITL p50 together (see the A/B below) |
-| 0008 | Measurement build (`VLLM_DSV41_MONO_GAP=1`, off by default): the draft launch stamps its start and end, and the step log splits the time between two target launches |
-| 0009 | Fewer launches between two target launches: the step's outputs for vLLM in one launch (checked against the kernel's own at the first served step), the drafts handed over without a conversion, and in vLLM's runner for served steps kept uploads, the kept expanded index map, host draft counts and no logits-row gather |
-| 0010 | The measurement build logs every rank and the host's waits |
-| 0011 | The drafted / verified counts of a served step as host values (two device-to-host copies fewer) |
-| 0012 | Two switches, off by default: `VLLM_DSV41_MONO_TABLE_REUSE=1` (block tables gathered and mapped when one changes, no slot mappings for served steps) and `VLLM_DSV41_MONO_ROUND=1` (vLLM's state update stores the kernel's drafts; a preparation launch that fills positions, input ids, sequence lengths and the lookback window from vLLM's request states, used once it matched vLLM's values on two served steps) |
-| 0013 | The two switches no longer depend on the decoder replay being off |
-| 0014 | The measurement build times the host's steps between two launches |
-| 0015 (`patches_untested/`) | The sampling words computed before the wait for the previous target launch; a cache group's table address read once a step. Host tests only |
-
-### Pull requests
-
-Patches 0001–0005 and 0007 are merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm)
-(rebased on it; 0001–0005 merged in order on 2026-12-17, 0007 as [#6](https://github.com/karverma-amd/vllm/pull/6) on
-2026-12-18). 0007 does not depend on 0006 (FP4 KV), which is not in the fork. 0008–0014 are not merged as they are
-here: the TP8 series that followed carries the same host changes on ATOM's #4542 kernels and is merged there as
-[#7](https://github.com/karverma-amd/vllm/pull/7)–[#21](https://github.com/karverma-amd/vllm/pull/21) (see
-`README_TP8.md`).
-
-| PR | Patch | What it optimizes |
-|---|---|---|
-| [#1](https://github.com/karverma-amd/vllm/pull/1) | 0001 FlyDSL MXFP4 MoE serves SiLU with MXFP8 activations | DeepSeek-V4.1's SiLU experts run on AITER's FlyDSL MXFP4 grouped GEMM instead of being refused. They stay in the preshuffled MXFP4 layout, so the step kernel reads the same expert weights in place: no second copy in VRAM. FP8 activations match the kernel's numerics, so prefill and decode compute the same expert outputs. |
-| [#2](https://github.com/karverma-amd/vllm/pull/2) | 0002 ATOM's TP4 C1 step kernels over vLLM's caches | One persistent FlyDSL kernel per rank replaces vLLM's per-layer launches. The target launch runs the Engram lookup, 40 layers, LM head, sampling and block verification; the draft launch runs the 3 draft layers and draft head. The TP exchange happens inside the kernel through peer buffers. It reads vLLM's `fp8_ds_mla` caches, index keys, compressor ring and RoPE table in place: no KV copy or repack. One prep launch builds the step's inputs from vLLM's tensors. |
-| [#3](https://github.com/karverma-amd/vllm/pull/3) | 0003 The host side | Weight layouts and pointer tables are built once at load, so each step's host work is just writing the step inputs and issuing three launches. The previous step's completion is checked lazily on the next step, so the host doesn't sync on the hot path. A STOP word and wait timeouts turn a stuck kernel into a `StepTimeout` instead of a silent hang, and the failure report names the expired wait site and the CTAs involved. |
-| [#4](https://github.com/karverma-amd/vllm/pull/4) | 0004 `--monokernel` seam with vLLM's model runner | A C1 decode batch (one request, five drafts) skips vLLM's CUDA graph replay and attention-metadata builders. The kernel's sampled and verified tokens go straight to the samplers and its drafts to the DSpark proposer, so no logits tensor is materialized. Any other batch, or any step the kernel declines, takes vLLM's regular path over the same caches, so there is no warm-up or cache conversion when switching between the two. |
-| [#5](https://github.com/karverma-amd/vllm/pull/5) | 0005 Host-only tests | No optimization of its own. 184 GPU-free tests cover the gates the speed relies on: the config checks, the compile-only kernel builds, the cache record codecs, weight layouts, pointer tables, step inputs, runner decisions and the seam. |
-| [#6](https://github.com/karverma-amd/vllm/pull/6) (open) | 0007 ATOM #4542's host overlap and cluster rotation | The draft launch waits until DSpark asks for the drafts, so vLLM's sampled-token copy no longer queues behind the draft kernel. The previous step's STOP check moves after the host preparation. Cluster rotation shifts the kernel's role index by whole 16-CTA clusters; `vote` picks each request's rotation from its first steps' start stamps, away from the slow cluster splits. ITL p50 0.748 to 0.739 ms, target launch 2.302 to 2.268 ms (see the A/B below). |
-
-Together: a 2.5–2.7 ms step that yields about 3.5 tokens, which gives p90 interactivity of 1,270 tok/s on AgentX at C1
-(see Measured below).
-
-## Serve
-
-```bash
-./serve.sh                                  # stock vLLM path (baseline), forced acceptance 3.51
-MONO=1 ./serve.sh                           # mono decode, forced acceptance 3.51 (InferenceX throughput runs)
-MONO=1 SYNTHETIC=0 ./serve.sh               # mono decode, real block verification (accuracy runs)
-MONO=1 SYNTHETIC=0 CHECK=1 ./serve.sh       # check mode: vLLM's regular forward beside every served step
-```
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `MONO` | 0 | 1 adds `--monokernel` (and the FlyDSL MXFP4 MoE backend, `--kv-cache-dtype fp8`) |
-| `SYNTHETIC` | 1 | 1: forced acceptance (`SYNTH_AL`, 3.51: InferenceX's golden value). 0: real block verification |
-| `DRAFT_TSCALE` | unset | vLLM's `draft_temperature_scale` (ATOM's recipe uses 0.85 at C1; no measurable gain here) |
-| `CHECK` | 0 | 1: check mode (slow; logs the kernel's distance from the regular forward and top-token agreement) |
-| `TIMELINE` | unset | A path prefix: per-step CSV a rank. It waits for every launch, so its idle column is not a real run's |
-| `ROTATION` | vote | The step kernel's cluster rotation (0007): `vote` picks each request's rotation from its first 5 steps' CTA start stamps (ATOM's default); `0`..`3` fixes one (A/B arms); `off` builds the kernel unchanged |
-| `ATOM_ENV` | 0 | 1 adds the runtime environment of ATOM's C1 job: `HSA_ENABLE_SDMA=1`, `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1`, `HSA_USE_SVM=1`, `HSA_XNACK=1`, `OMP_NUM_THREADS=4`, GC threshold 20000,50,50 (`GC_THRESHOLD` sets it alone) |
-| `ASYNC_DEPTH` | unset | vLLM's `--async-scheduling-depth` (default 2); untested here |
-| `EXTRA_ENV` | unset | More container environment, `"K=V K2=V2"`: the switches of 0008 / 0012 go here (`VLLM_DSV41_MONO_GAP=1`, `VLLM_DSV41_MONO_TABLE_REUSE=1`, `VLLM_DSV41_MONO_ROUND=1`) |
-| `NAME`, `OUT`, `GPUS`, `PORT`, `TP`, `IMAGE`, `MODEL` | | Container name, run directory, devices, port, TP size, image, model path |
-
-The deployment the kernel serves is the one `serve.sh` starts: TP4, one request (`--max-num-seqs 1`),
-DSpark with 5 drafts, probabilistic drafts with block (or synthetic) verification, `fp8` KV cache,
-64-token blocks, Engram tables on the GPU, language model only. Anything else is refused at startup
-with a log line (`gfx1250 step: off, ...`) and vLLM's regular path serves.
-
-A request keeps the regular path when it asks for something the kernel's sampling does not hold:
-top-k, logprobs, penalties, logit bias, `min_tokens`, structured outputs, a thinking budget.
-
-In a normal run rank 0 logs a line every 256 served steps, at no cost to the step:
-
-```
-gfx1250 step: 256 steps: period 5.632 ms, target launch 5.090 ms, 3.55 tokens a step, 630 tokens/s
-```
-
-## Check it
-
-```bash
-./run_tests.sh                                              # host-only tests, no GPU
-MONO=1 SYNTHETIC=0 CHECK=1 ./serve.sh                       # then send requests; grep 'gfx1250 step check' <run>/server.log
-python3 gsm8k.py --data gsm8k_test.jsonl --n 200 --out runs/<run>/gsm8k.json
-```
-
-Check mode logs, for the first two steps, that the preparation launch wrote the step's inputs as
-their host definition, and for every step the relative error and cosine of the kernel's hidden
-states against the regular forward and whether both put the same token on top.
-
-## Benchmark (AgentX, concurrency 1)
-
-```bash
-MONO=1 ./serve.sh
-SERVER_LOG=runs/tp4_c1_mono1/server.log MONO=1 ./wait_and_bench.sh     # one hour; run it in tmux
-```
-
-The first requests after startup take seconds to their first token: vLLM compiles prefill kernels
-on first use. The AgentX client's warm-up phase covers it.
-
-## Accuracy (GSM8K, full test split, concurrency 1)
-
-Serve with **real block verification** (`SYNTHETIC=0`). The default `SYNTHETIC=1` forces the drafts'
-acceptance to 3.51 for throughput runs, so its answers are not the model's, and scoring them is
-meaningless. Nothing else is changed for the accuracy run: same patches, same kernel, no extra
-environment variables.
-
-```bash
-# 1. the GSM8K test split (1,319 questions; md5 6493e22fc90d491ae8da0b88ffcfebae)
-curl -fL -o gsm8k_test.jsonl \
-  https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
-
-# 2. the server: mono decode, real block verification
-MONO=1 SYNTHETIC=0 OUT=runs/gsm8k_c1_mono ./serve.sh
-until curl -sf localhost:8000/health >/dev/null; do sleep 15; done   # about 10 minutes the first time
-
-# 3. run and score all 1,319 questions, one request at a time (about 7 minutes; tmux recommended)
-python3 gsm8k.py --data gsm8k_test.jsonl --n 1319 --out runs/gsm8k_c1_mono/gsm8k.json
-
-# 4. check that the kernel served the steps, with no failures
-grep "gfx1250 step: [0-9]* steps" runs/gsm8k_c1_mono/server.log | tail -1
-grep -cE "launch [0-9]+ failed|StepTimeout|Traceback" runs/gsm8k_c1_mono/server.log   # expect 0
-
-# 5. stop the server
-docker rm -f mi455x_test
-```
-
-How `gsm8k.py` scores (stdlib only, no extra packages):
-
-- Each question is sent as one chat request at temperature 0 (greedy), `max_tokens` 2048, with
-  the prompt "Solve the problem. Give the final numeric answer on the last line as
-  'Answer: <number>'."
-- The reply's **last number** (commas removed) is compared with the reference after `####` in the
-  dataset; equal to within 1e-6 counts as correct. A failed request counts as wrong and is recorded.
-- It prints a running score every 20 questions and writes `--out` as JSON: `summary` (`n`,
-  `correct`, `accuracy`, completion tokens, seconds, tokens/s) and `records`, one per question
-  (`want`, `got`, `ok`, tokens, seconds).
-- `--n` takes the first N questions (200 for a quick check); `--url` and `--model` point it at
-  another server.
-
-Expected on 4x MI455X: about 95.8% (1,264/1,319). Greedy decoding on this kernel is not
-bit-repeatable between runs, so expect a few questions of run-to-run difference.
-
-## Measured (4 x MI455X, 2026-12-17)
-
-AgentX, concurrency 1, one hour, mono decode (`MONO=1`, FP8 KV cache, forced acceptance 3.51), on
-B09-2 with `no_system_mem_limit=Y`, `numa_balancing=0` and the performance governor:
+AgentX, concurrency 1, 20 minutes (`AIPERF_EXPERIMENTAL_FAST=1`), forced acceptance 3.51 (InferenceX's golden value):
 
 | Metric | p50 | p90 | p95 | mean |
 |---|---|---|---|---|
-| Interactivity (1/TPOT, tok/s) | 1,326 | 1,270 | 1,249 | 1,314 |
-| TPOT (ms) | 0.75 | 0.79 | 0.80 | 0.76 |
-| TTFT (ms) | 145 | 319 | 1,024 | 304 |
-| End-to-end latency (s) | 0.64 | 3.98 | 5.02 | 1.44 |
-| Input length (tokens) | 133,817 | 563,313 | 626,238 | 234,621 |
-| Output length (tokens) | 519 | 4,662 | 5,917 | 1,515 |
+| Interactivity (1/TPOT, tok/s; p90 and p95 are the slow side) | 1,579 | 1,520 | 1,492 | 1,573 |
+| Inter-token latency (ms) | 0.633 | 0.658 | 0.670 | 0.637 |
+| TTFT (ms) | 145 | 966 | 2,782 | 517 |
+| End-to-end latency (s) | 0.63 | 3.96 | 4.64 | 1.38 |
+| Input length (tokens) | 146,932 | 364,830 | 380,921 | 187,168 |
+| Output length (tokens) | 554 | 3,528 | 5,474 | 1,372 |
 
-521 of 521 requests succeeded (0 errors) in 3,599 s; prefix cache hit 97.7%; 8,546 tok/s a GPU in
-and out. The kernel's own figures: a step every 2.5-2.7 ms (target launch 2.2-2.4 ms), 3.5 tokens a
-step, 1,300-1,400 tok/s.
+181 of 181 requests succeeded in 1,197 s. The kernel's own figures: a step every 2.207 ms (target launch 1.994 ms),
+3.5 tokens a step. There is no one-hour run of this setup yet (`FAST=0` below runs one).
 
-Accuracy, the same host and serving with real block verification (`MONO=1 SYNTHETIC=0`): full GSM8K
-test split, 1,319 questions, greedy, one request at a time (`gsm8k.py --n 1319`): 1,264 correct,
-**95.8%**, 0 step failures; mean acceptance 3.8 tokens a step at 2.45 ms a step.
+Accuracy, the same setup with real block verification: GSM8K, the full test split, greedy, one request at a time:
+**1,251 of 1,319 correct (94.84%)**, 0 step failures. Recall over long contexts (`recall.py`: 3,000 and 1,000 records
+in the prompt, and 150 records the model wrote itself): 20 of 20 found in every check, on the kernel's path and on
+vLLM's regular path.
 
-### Patch 0007 A/B (2026-12-17)
+## What it needs
 
-`ab_queue.sh`: five 20-minute AgentX runs (`AIPERF_EXPERIMENTAL_FAST=1`, 179 requests each) back to back on
-B09-2, same host settings, mono decode, forced acceptance 3.51:
+- 4 x MI455X in one host, Docker, the image `rocm/vllm-dev:nightly_455_wip__torch__1216_b499`.
+- The model at `/data/DeepSeek-V4.1-Flash`.
+- This folder, inside a checkout of this repository (`bench.sh` uses `../../inferencex-e2e`).
+- The 23 patches below. `serve.sh` applies them to the vLLM inside the image when the server starts; nothing is
+  installed on the host.
 
-| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | TTFT p50 (ms) | Target launch (ms) |
-|---|---|---|---|---|---|---|
-| control: 0001–0006 | 0.748 | 0.813 | 0.763 | 1,337 | 141 | 2.302 |
-| p7: + 0007, `ROTATION=off` | 0.743 | 0.803 | 0.756 | 1,346 | 142 | 2.281 |
-| p7_rot: + `ROTATION=vote` | 0.739 | 0.798 | 0.753 | 1,353 | 143 | 2.268 |
-| p7_env: + `ATOM_ENV=1` | 0.747 | 0.797 | 0.758 | 1,339 | 141 | 2.284 |
-| p7_both: rotation + `ATOM_ENV=1` | 0.740 | 0.797 | 0.752 | 1,351 | 140 | 2.266 |
+### Patches and pull requests
 
-0007 with rotation is about 1.2% ITL p50 (1.8% p90) over the control, so `serve.sh` turns rotation on by
-default. ATOM's runtime environment is neutral and stays opt-in. The target launch is the same within 2%
-in every arm, and that is where the remaining gap to ATOM's C1 kernel (#4542) lies.
+`patches_tp8/` (0001–0021) is merged into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) as
+pull requests #1–#21. The folder's name is historical: the same series builds the step kernel for TP4 and for TP8.
+`patches_tp8_next/` (0022, 0023) has no pull request yet: it is here as patch files only.
 
-### Host-round patches (0008–0014) A/B (2026-12-18)
+| Patch | PR | Content |
+|---|---|---|
+| 0001 | [#1](https://github.com/karverma-amd/vllm/pull/1) | FlyDSL MXFP4 MoE on gfx1250 serves SiLU with MXFP8 activations (the layout the kernel reads in place) |
+| 0002 | [#2](https://github.com/karverma-amd/vllm/pull/2) | ATOM's TP4 C1 step kernels over vLLM's caches; the one-launch step preparation |
+| 0003 | [#3](https://github.com/karverma-amd/vllm/pull/3) | The host side: refusals, buffer catalog, weights, pointer tables, step inputs, runner |
+| 0004 | [#4](https://github.com/karverma-amd/vllm/pull/4) | `--monokernel` on gfx1250: the seam with vLLM's model runner, sampler and DSpark proposer |
+| 0005 | [#5](https://github.com/karverma-amd/vllm/pull/5) | Host-only tests |
+| 0006 | [#6](https://github.com/karverma-amd/vllm/pull/6) | Step overhead from ROCm/ATOM #4542: the draft launch held until vLLM queued its output copies, the STOP check after the host preparation, cluster rotation |
+| 0007 | [#7](https://github.com/karverma-amd/vllm/pull/7) | ROCm/ATOM #4542's C1 kernels (c7217c23f), vendored: the step kernels this setup runs |
+| 0008 | [#8](https://github.com/karverma-amd/vllm/pull/8) | Those kernels on vLLM's packed KV records (`fp8_ds_mla`), read in place |
+| 0009 | [#9](https://github.com/karverma-amd/vllm/pull/9) | The host side on the #4542 kernel contract |
+| 0010 | [#10](https://github.com/karverma-amd/vllm/pull/10) | The routed up / gate activations as a build switch (the default, MXFP4, is ATOM's) |
+| 0011 | [#11](https://github.com/karverma-amd/vllm/pull/11) | Fewer launches between two target launches; the switches `VLLM_DSV41_MONO_TABLE_REUSE` and `VLLM_DSV41_MONO_ROUND`; the measurement build |
+| 0012 | [#12](https://github.com/karverma-amd/vllm/pull/12) | Peer buffers over HIP fabric handles when the TP group spans hosts (one host keeps HIP IPC) |
+| 0013 | [#13](https://github.com/karverma-amd/vllm/pull/13) | Less host work between a target launch's end and the next launch |
+| 0014 | [#14](https://github.com/karverma-amd/vllm/pull/14) | The host tests follow the TP width the kernels are built for |
+| 0015 | [#15](https://github.com/karverma-amd/vllm/pull/15) | Decode steps left to the regular path are counted and logged |
+| 0016 | [#16](https://github.com/karverma-amd/vllm/pull/16) | Measurement build: every CTA stamps each layer's parts |
+| 0017 | [#17](https://github.com/karverma-amd/vllm/pull/17) | Model Runner V2: no draft-token gather when only its width is read |
+| 0018 | [#18](https://github.com/karverma-amd/vllm/pull/18) | Measurement build: two more stamp points inside a layer |
+| 0019 | [#19](https://github.com/karverma-amd/vllm/pull/19) | Measurement build: a request's first served steps |
+| 0020 | [#20](https://github.com/karverma-amd/vllm/pull/20) | Measurement build: the GPU work queued before a request's first served step |
+| 0021 | [#21](https://github.com/karverma-amd/vllm/pull/21) | The switch `VLLM_DSV41_MONO_HOLD_OUTPUT`: a regular step's tokens are released when the drafts it draws are done |
+| 0022 | none yet | vLLM: `--attention-config '{"indexer_kv_dtype":"mxfp4"}'` on gfx1250. The indexer K cache holds MXFP4 keys (68 bytes a key against 132 in FP8); prefill writes them, and vLLM's regular path reads them through a conversion |
+| 0023 | none yet | The step kernel scores and writes that cache |
 
-`ab_fix_queue.sh`: two 20-minute AgentX runs back to back on B09-2 (179 requests each, 0 errors), same host
-settings, mono decode, forced acceptance 3.51, rotation vote; the switches of 0012 off:
+`patches_tp8_next/` also holds 0024, a switch that is off by default and that this setup does not set. It was in the
+tree the AgentX run used, so the scripts apply it too.
 
-| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
-|---|---|---|---|---|---|---|---|
-| p7: 0001–0007 | 0.738 | 0.790 | 0.750 | 1,355 | 142 | 2.547 | 2.253 |
-| fix: 0001–0013 | 0.729 | 0.790 | 0.745 | 1,371 | 140 | 2.521 | 2.271 |
+## Run it
 
-About 1.1% ITL p50 (one pair; p90 unchanged). The launches between two target launches are 0.041 ms shorter,
-the target launch 0.018 ms longer in every run of the fix build (not explained: the host is not the late one).
+Everything below runs in this folder on the host with the GPUs. The container is named `mi455x_test`.
 
-Where the time between two target launches goes (`slices.sh`, rank 0, short slices, not result runs):
+### 1. Host settings
 
-| Build | Before the draft launch | Draft launch | After it | Sum of the two gaps |
-|---|---|---|---|---|
-| 0001–0007 | 0.056 ms | 0.188 ms | 0.053 ms | 0.109 ms |
-| + 0009 / 0011 (`patches/`, switches off) | 0.029 ms | 0.185 ms | 0.036 ms | 0.065 ms |
-| + `VLLM_DSV41_MONO_ROUND=1` | 0.024 ms | 0.182 ms | 0.038 ms | 0.062 ms |
-| + both switches | 0.024 ms | 0.186 ms | 0.019 ms | 0.043 ms |
+```bash
+# after a reboot
+sudo modprobe amdgpu gpu_recovery=0 halt_if_hws_hang=1 mtype_local=0 noretry=1
+# before a run
+echo Y | sudo tee /sys/module/amdgpu/parameters/no_system_mem_limit
+sudo sysctl -w kernel.numa_balancing=0
+sudo cpupower frequency-set -g performance
+# the GPUs must be idle: every VRAM% and GPU use% at 0, no process listed
+rocm-smi --showmemuse --showuse --showpids
+```
 
-Both switches in a 20-minute run (`ARMS="both next" ./ab_fix_queue.sh`, 2026-12-18 17:32 UTC, B09-2, 179 requests,
-0 errors; the state preparation launch matched vLLM's values on every rank, then filled the served steps' inputs):
+### 2. Performance (AgentX, concurrency 1)
 
-| Arm | ITL p50 (ms) | ITL p90 (ms) | ITL mean (ms) | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) |
-|---|---|---|---|---|---|---|---|---|
-| both: 0001–0014, `VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1` | 0.723 | 0.775 | 0.736 | 1,382 | 1,291 | 146 | 2.500 | 2.263 |
+```bash
+tmux new -d -s mi455x_test ./index_ab.sh               # 20 minutes of traffic, about 27 minutes in all
+tmux new -d -s mi455x_test "FAST=0 ./index_ab.sh"      # one hour of traffic
+tail -f runs/index_ab_*/queue.log
+```
 
-Against the earlier session's table above (not the same server start or hour): 0.8% ITL p50 under the fix build,
-2.0% under 0001–0007, and the first p90 that moved (0.790 to 0.775). There is no same-session reference arm, and the
-second arm (`next`: the same plus `patches_untested/0015`) was not run: the queue was stopped after this arm for the
-TP8 smoke test. The switches stay off by default until a GSM8K run with them on.
+`index_ab.sh` copies the two patch folders into the run folder, starts the server with MXFP4 index keys and the three
+host switches, waits for it, runs the AgentX client, stops the server and prints the result:
 
-ATOM's own C1 server on the same machine and client (its `ATOM_c1` tree: ATOM main + #4542, BF16 KV), back to
-back with 0001–0007 in 7–9 minute slices: 1,446 tok/s interactivity p50 against about 1,320 at the same request
-count; step period 2.40 against 2.58 ms; target launch 2.19 against 2.28 ms (ATOM's includes its preparation
-launch); the rest of the step 0.20 against 0.30 ms. ATOM's 1,490 tok/s was measured on B09-1.
+```
+mxfp4: index keys mxfp4; step period 2.207 ms, target launch 1.994 ms (276 lines); 0 error lines
+mxfp4: requests 181, errors 0; ITL p50 0.633 p90 0.658 mean 0.637 ms; interactivity p50 1579, P90 (p10 of the requests) 1520 tok/s; TTFT p50 145 p90 966 ms
+```
 
-The #4542 kernels ported onto vLLM's caches (branch `gfx1250-mono-c1-4542` of the patches tree) ran level with
-0001–0007 in a 20-minute pair (1,273 against 1,268 tok/s on a day one GPU clocked low): the kernel version is not
-the difference. ATOM reads a BF16 KV pool; this build stages and decodes vLLM's FP8 records.
+It starts only on idle GPUs and stops its own server if another job appears on them. The run's files are in
+`runs/index_ab_<date>/mxfp4/` (`server.log`, `patches.log`, `bench.out`, `results_*/`).
 
-## TP8 over two hosts
+### 3. Accuracy (GSM8K, full test split)
 
-[`README_TP8.md`](README_TP8.md): TP8 over two 4-GPU hosts of one UALink pod with ATOM's #4542 step kernel
-(`patches_tp8/`), how to run it, its one-hour AgentX run (1,476 tok/s median, 1,381 P90, against 1,326 / 1,270 for the
-one-hour TP4 run above), its GSM8K run (95.30%) and what its measurements showed.
+```bash
+# the GSM8K test split (1,319 questions; md5 6493e22fc90d491ae8da0b88ffcfebae)
+curl -fL -o gsm8k_test.jsonl \
+  https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
+tmux new -d -s mi455x_test "GSM8K=$PWD/gsm8k_test.jsonl ./index_ab.sh"     # about 15 minutes in all
+```
+
+With `GSM8K` set the server runs with real block verification (`SYNTHETIC=0`) and `gsm8k.py` scores all 1,319
+questions, one request at a time, at temperature 0; the result is `runs/index_ab_<date>/mxfp4/gsm8k.json` (`summary`,
+and one record a question). Expect about 94.8% (1,251 of 1,319); greedy decoding on this kernel is not bit-repeatable,
+so a run differs from another by a few questions.
+
+Forced acceptance (`SYNTHETIC=1`, the performance runs' default) replaces the model's own acceptance of its drafts,
+so its answers are not the model's: never score an accuracy run with it.
+
+### 4. By hand
+
+```bash
+mkdir -p runs/patches_tp4 && cp patches_tp8/*.patch patches_tp8_next/*.patch runs/patches_tp4/
+PATCHES_DIR=$PWD/runs/patches_tp4 MONO=1 INDEX_DTYPE=mxfp4 OUT=$PWD/runs/tp4_manual \
+  EXTRA_ENV="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1 VLLM_DSV41_MONO_HOLD_OUTPUT=1" ./serve.sh
+until curl -sf localhost:8000/health >/dev/null; do sleep 15; done      # about 6 minutes
+
+# the AgentX client (20 minutes; without AIPERF_EXPERIMENTAL_FAST=1: one hour)
+TP=4 MONO=1 OUT=$PWD/runs/tp4_manual SERVER_LOG=runs/tp4_manual/server.log AIPERF_EXPERIMENTAL_FAST=1 ./wait_and_bench.sh
+
+# recall over long contexts: the kernel's path, then vLLM's regular path (--logprobs)
+python3 recall.py --records 3000 --seed 3000 --asks 20
+python3 recall.py --mode generated --records 150 --asks 20
+python3 recall.py --records 3000 --seed 3000 --asks 20 --logprobs
+python3 recall.py --mode generated --records 150 --asks 20 --logprobs
+
+# stop: SIGTERM and wait for the container to exit (a killed engine can leave VRAM held)
+docker exec mi455x_test pkill -TERM -f "vllm serve"
+while docker ps --format '{{.Names}}' | grep -qx mi455x_test; do sleep 2; done; docker rm mi455x_test
+```
+
+For an accuracy run add `SYNTHETIC=0` to the `serve.sh` line and run
+`python3 gsm8k.py --data gsm8k_test.jsonl --n 1319 --out runs/tp4_manual/gsm8k.json`.
+
+| `serve.sh` variable | Value here | Meaning |
+|---|---|---|
+| `PATCHES_DIR` | a folder with the 0001–0024 patch files | The patches applied to the image's vLLM before `vllm serve` (log: `<OUT>/patches.log`) |
+| `MONO` | 1 | `--monokernel`, the FlyDSL MXFP4 MoE backend, `--kv-cache-dtype fp8` |
+| `INDEX_DTYPE` | mxfp4 | The indexer K cache's keys (`--attention-config '{"indexer_kv_dtype":"mxfp4"}'`) |
+| `EXTRA_ENV` | the three switches | `VLLM_DSV41_MONO_TABLE_REUSE=1` (block tables mapped when one changes), `VLLM_DSV41_MONO_ROUND=1` (the step's inputs filled by a preparation launch), `VLLM_DSV41_MONO_HOLD_OUTPUT=1` (a regular step's tokens wait for its drafts) |
+| `SYNTHETIC` | 1 | 1: forced acceptance 3.51 (performance runs). 0: real block verification (accuracy runs) |
+| `OUT`, `NAME`, `GPUS`, `PORT`, `IMAGE`, `MODEL` | | Run folder, container name (`mi455x_test`), devices (`0,1,2,3`), port (8000), image, model path |
+
+### 5. What to see in `server.log`
+
+Every rank logs the build and that it serves, and rank 0 a line every 256 served steps:
+
+```
+gfx1250 step: built in 12.9 s, 212.0 MB scratch, 26.0 MB receive, kv fp8, index keys mxfp4, ... cluster rotation vote (rank 0)
+gfx1250 step: serving decode (kv fp8)
+gfx1250 step: 256 steps: period 2.195 ms, target launch 1.987 ms, 3.50 tokens a step, 1596 tokens/s
+```
+
+There must be no `gfx1250 step: off`, `StepTimeout` or `Traceback`:
+
+```bash
+grep -cE "gfx1250 step: off|launch [0-9]+ failed|StepTimeout|Traceback" runs/tp4_manual/server.log    # expect 0
+```
+
+### 6. Host tests (no GPU)
+
+```bash
+# a vLLM checkout at the image's revision with the patches applied
+git am /path/to/patches_tp8/*.patch /path/to/patches_tp8_next/*.patch
+VLLM_TREE=/path/to/that/checkout ./run_tests.sh        # 238 passed
+```
+
+It mounts the checkout's step-kernel package and tests into the image, without a GPU device, and runs pytest.
+
+## What the kernel serves
+
+The deployment `serve.sh` starts: TP4, one request at a time (`--max-num-seqs 1`), DSpark with 5 drafts,
+probabilistic drafts with block (or forced) verification, `fp8` KV cache, MXFP4 index keys, 64-token blocks, Engram
+tables on the GPU, language model only. Anything else is refused at startup with a log line (`gfx1250 step: off, ...`)
+and vLLM's regular path serves.
+
+Prefill and any decode step the kernel does not take run on vLLM's regular path over the same caches. A request keeps
+the regular path when it asks for something the kernel's sampling does not hold: top-k, logprobs, penalties, logit
+bias, `min_tokens`, structured outputs, a thinking budget.
+
+`DESIGN.md` describes a served step (it was written for the first kernel series and FP8 index keys; the launches and
+the use of vLLM's caches are as it says). `patches_tp8_next/README.md` has the details of the MXFP4 indexer K cache
+and its checks.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `patches_tp8/`, `patches_tp8_next/` | The vLLM patches (`git format-patch`), against the vLLM inside the image |
+| `serve.sh` | Starts the server in Docker; applies the patches of `PATCHES_DIR` to the image's vLLM first |
+| `index_ab.sh` | One guarded run on one host: the server with MXFP4 index keys, then AgentX or GSM8K, then a clean stop |
+| `bench.sh`, `wait_and_bench.sh` | The InferenceX AgentX client at concurrency 1 |
+| `gsm8k.py` | GSM8K accuracy of the running server (stdlib only) |
+| `recall.py` | Recall over long contexts (stdlib only): a check of the indexer's keys |
+| `index_cache_check.sh`, `index_cache_check.py` | The MXFP4 indexer K cache on one GPU against a torch reference (no server, half a minute) |
+| `run_tests.sh` | The host-only tests of the patches (no GPU) |
+
+The other folders and scripts here belong to the TP8 work (`README_TP8.md`) or to earlier series, and this setup does
+not use them. In particular `patches/` is an earlier series: `serve.sh` applies it when `PATCHES_DIR` is not set.
 
 ## Results (zip folders)
 
-Both runs above are in [`results/`](https://github.com/karverma-amd/InferenceX-AMD/tree/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results)
-on this branch (`experimental/mi455x_dsv41flash_vllm/results/`):
+In [`results/`](https://github.com/karverma-amd/InferenceX-AMD/tree/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results)
+on this branch:
 
 | Run | Zip | Contents |
 |---|---|---|
-| Performance: AgentX, C1, 60 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_perf_20261217.zip) (5.9 MB) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts (per-request export, timeslices, server metrics), client and benchmark logs, `server.log.gz`, `patches.log`, final Prometheus metrics, the run script and its log |
-| Performance: AgentX, C1, 20 min, both host switches on (2026-12-18) | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_agentx_both_switches_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `server.log.gz`, `patches.log`, `queue.log`, the queue script |
-| Performance: TP8 over two hosts, AgentX, C1, 60 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip) | The AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp8_conc1_mono1.json`), aiperf artifacts, client and benchmark logs, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
-| Performance: TP8 over two hosts, AgentX, C1, 20 min (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_20min_20261218.zip) | The AgentX results JSON and aiperf artifacts, `bench.out`, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
-| Accuracy: TP8 over two hosts, GSM8K, 1,319 questions, C1 (2026-12-18) | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_gsm8k_accuracy_20261218.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_gsm8k_accuracy_20261218.zip) | `gsm8k.json`, the `gsm8k_test.jsonl` used, `run.log`, both nodes' `server.log.gz` and `patches.log`, the scripts |
-| Accuracy: GSM8K, 1,319 questions, C1 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip) (0.3 MB) | `gsm8k.json` (summary plus every question's extracted answer, reference and correctness), the exact `gsm8k_test.jsonl` used, `server.log.gz`, `patches.log`, the run script and its log |
+| Performance: AgentX, C1, 20 min | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) (3.4 MB) | `mxfp4/`: the AgentX results JSON (`results_.../dsv41flash_fp4_mi455x_vllm_tp4_conc1_mono1.json`), aiperf artifacts, client and benchmark logs, `server.log.gz`, `patches.log`; `queue.log` and the scripts |
+| Accuracy: GSM8K, 1,319 questions, C1, and the recall checks | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](https://github.com/karverma-amd/InferenceX-AMD/raw/karverma-dsv4-vllm/experimental/mi455x_dsv41flash_vllm/results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) (0.5 MB) | `gsm8k.json` (summary plus every question's answer, reference and correctness), the `gsm8k_test.jsonl` used, `recall_*.json`, `server.log.gz`, `patches.log`, the scripts |
 
 ```bash
-unzip dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217.zip
-python3 -c "import json; print(json.load(open('dsv41flash_mi455x_vllm_tp4_monokernel_c1_gsm8k_accuracy_20261217/gsm8k.json'))['summary'])"
-# {'n': 1319, 'correct': 1264, 'accuracy': 0.9583..., ...}
+unzip dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip
+python3 -c "import json; print(json.load(open('dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219/gsm8k.json'))['summary'])"
+# {'n': 1319, 'correct': 1251, 'accuracy': 0.9484..., ...}
 ```

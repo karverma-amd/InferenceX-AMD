@@ -10,11 +10,12 @@
 # GPUs, and the queue stops, with a SIGTERM to its own server, when a GPU process that is not its container appears
 # (two checks in a row) or its container is stopped by someone else.
 #
+#   tmux new -d -s mi455x_test ./index_ab.sh                 # the mxfp4 arm (the default)
 #   tmux new -d -s mi455x_test "ARMS='mxfp4 fp8' ./index_ab.sh"
-#   ARMS=mxfp4 GSM8K=/path/gsm8k_test.jsonl ./index_ab.sh    # the GSM8K run (real verification) instead of AgentX
+#   GSM8K=/path/gsm8k_test.jsonl ./index_ab.sh               # the GSM8K run (real verification) instead of AgentX
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-ARMS=${ARMS:-mxfp4 fp8}
+ARMS=${ARMS:-mxfp4}
 NAME=${NAME:-mi455x_test}
 SW=${EXTRA_ENV-VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1 VLLM_DSV41_MONO_HOLD_OUTPUT=1}
 AB=${AB:-$HERE/runs/index_ab_$(date -u +%m%d_%H%M)}

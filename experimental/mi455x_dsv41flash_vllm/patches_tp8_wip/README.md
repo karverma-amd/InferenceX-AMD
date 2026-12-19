@@ -20,7 +20,7 @@ same work eight times, and the index stages are about 220 µs of a step (`../pat
 
 | Run | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) | Requests / errors |
 |---|---|---|---|---|---|---|---|
-| Without the split (`../patches_tp8_next/`, same session) | 1,649 | 1,588 | 0.610 | 146 | 2.113 | 1.903 | 183 / 0 |
+| Without the split (`../patches_tp8_next/`, same session) | 1,649 | 1,588 | 0.607 | 146 | 2.113 | 1.903 | 183 / 0 |
 | `VLLM_DSV41_MONO_INDEX_SPLIT=1` | 1,604 | 1,540 | 0.623 | 147 | 2.180 | 1.962 | 183 / 0 |
 
 AgentX, concurrency 1, 20 minutes, the three host switches, synthetic acceptance 3.51. **The split is slower: 59 µs

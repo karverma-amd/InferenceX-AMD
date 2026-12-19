@@ -19,10 +19,10 @@ AgentX, concurrency 1, 20 minutes (`AIPERF_EXPERIMENTAL_FAST=1`), InferenceX's s
 
 | Run | Index keys | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) | Requests / errors |
 |---|---|---|---|---|---|---|---|---|
-| TP8, two hosts | MXFP4 | 1,649 | 1,588 | 0.610 | 146 | 2.113 | 1.903 | 183 / 0 |
+| TP8, two hosts | MXFP4 | 1,649 | 1,588 | 0.607 | 146 | 2.113 | 1.903 | 183 / 0 |
 | TP8, two hosts, `VLLM_DSV41_MONO_NOFENCE_EVENT=1` (0024) | MXFP4 | 1,639 | 1,580 | 0.610 | 146 | 2.126 | 1.911 | 183 / 0 |
 | TP8, two hosts, `GPU_MAX_HW_QUEUES=1` (HIP's streams on one hardware queue) | MXFP4 | 1,645 | 1,592 | 0.608 | 145 | 2.122 | 1.897 | 183 / 0 |
-| TP4, one host | MXFP4 | 1,579 | 1,520 | 0.630 | 145 | 2.207 | 1.994 | 181 / 0 |
+| TP4, one host | MXFP4 | 1,579 | 1,520 | 0.633 | 145 | 2.207 | 1.994 | 181 / 0 |
 | TP4, one host, same session | FP8 | 1,392 | 1,332 | 0.718 | 147 | 2.523 | 2.310 | 85 / 10 |
 | TP8, two hosts, one hour, 12-18 (`../README_TP8.md`) | FP8 | 1,476 | 1,381 | 0.678 | 147 | 2.425 | 2.211 | 524 / 0 |
 
