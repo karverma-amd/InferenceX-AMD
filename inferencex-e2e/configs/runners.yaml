@@ -62,6 +62,10 @@ labels:
     - mi355x-amds_07
     - mi355x-amds_08
     - mi355x-amds_09
+  # MI455X (gfx1250) bring-up. Node hostnames are placeholders; replace with the
+  # real MI455X runner names once the cluster is registered.
+  mi455x:
+    - mi455x-amds_00
   gb200:
     - gb200-nv_00
     - gb200-nv_01
@@ -338,6 +342,10 @@ labels:
     - mi355x-amds_07
     - mi355x-amds_08
     - mi355x-amds_09
+  # MI455X (gfx1250) bring-up. Placeholder node hostname; replace with the real
+  # MI455X runner name once the cluster is registered.
+  cluster:mi455x-amds:
+    - mi455x-amds_00
   cluster:rtx5090-exo:
     - rtx5090-exo_00
   cluster:rtx6000pro-exo:
@@ -851,6 +859,60 @@ clusters:
           env:
             IBDEVICES: '@fabric.rdma-devices'
           # Covers the hook's 60-minute wait for prior-job VRAM to drain.
+          timeout-s: 4200
+          nodes: all
+        volume-mounts:
+          shared-hf-hub-cache: /hf_hub_cache/hub
+        mounts:
+          /dev/kfd: /dev/kfd
+          /dev/dri: /dev/dri
+          /it-share/hf_home: /it-share/hf_home
+        extra:
+          visible_devices_env: ROCR_VISIBLE_DEVICES
+          default_gpu_exporter: *amd-exporter
+          nginx_raise_ulimit: false
+  # MI455X (gfx1250) bring-up cluster. Mirrors the MI355X AMD cluster; the host
+  # has 4 gfx1250 GPUs. Reuses the mi355x-amds setup hook (shared AMD setup).
+  mi455x-amds:
+    gpus-per-node: 4
+    available-cpu-dram-mib: 3_079_397
+    arch: x86_64
+    env:
+      MORI_RDMA_TC: '@fabric.rdma-tc'
+    scheduler: slurm
+    slurm:
+      partition: compute
+      exclusive: true
+      gres: "gpu:{gpus}"
+      cpus-per-task: 128
+      srun-args: [--container-remap-root, --container-writable]
+      volumes:
+        hf-hub-cache: {path: /var/lib/hf-hub-cache, visibility: node-local}
+        shared-hf-hub-cache: {path: /it-share/hf-hub-cache}
+        aiperf-cache: {path: /it-share/aiperf-cache}
+        it-share-data: {path: /it-share/data}
+      squash:
+        dir: /it-share/gharunners2/srt-slurm/containers
+        visibility: shared
+        import: compute
+        multi-node-import: false
+      srt-slurm:
+        workspace-mounts: *amd-exporter-config
+        network-interface: eno0
+        fabric:
+          rdma-devices: [rdma0, rdma1, rdma2, rdma3]
+          socket-ifname: [eno0]
+          rdma-gid-index: 1
+          rdma-tc: 104
+        single-node-time-limit: 500
+        gpus-per-node-directive: true
+        segment-directive: false
+        outputs: /it-share/gharunners2/srt-slurm/outputs
+        cpu-power-exporter: {source: rapl}
+        host-setup:
+          script: runners/srt-slurm/hooks/mi355x-amds/setup.sh
+          env:
+            IBDEVICES: '@fabric.rdma-devices'
           timeout-s: 4200
           nodes: all
         volume-mounts:

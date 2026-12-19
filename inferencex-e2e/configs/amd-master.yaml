@@ -249,6 +249,33 @@ qwen3.8next-fp4-mi355x-tokenspeed-agentic-mtp:
       - { gpus-per-worker: 1, tp: 1, ep: 1, dp-attn: false, require-power: true, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: kvstore }, conc-list: [80], srt-recipe: agg-variants.yaml:override_tp1_c80 }
       - { gpus-per-worker: 1, tp: 1, ep: 1, dp-attn: false, require-power: true, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: kvstore }, conc-list: [108], srt-recipe: agg-variants.yaml:override_tp1_c108 }
 
+# Qwen3.8-Flash-Next Quark MXFP4 on MI455X (gfx1250) via ATOM with native MTP
+# (3 speculative tokens). TP1: the ~116 GiB checkpoint fits on one MI455X.
+# c1-c16 use ATOM's gfx1250 fused single-launch decode (ATOM_MONO_ENABLE=1) and
+# serve from GPU KV; c32-c64 disable it and add lmcache_offload host-DRAM KV.
+# WIP bring-up for new hardware (gfx1250); see docs/MODELS.md new-SKU policy.
+qwen3.8next-fp4-mi455x-atom-agentic-mtp:
+  image: rocm/atom-dev@sha256:1bb1909ada9e3d178e315a3f89d041c05c7e90e7cc32de8d507ff5ab4cd4702c
+  model: amd/Qwen3.8-Flash-Next-Quark-MXFP4
+  model-prefix: qwen3.8next
+  runner: cluster:mi455x-amds
+  precision: fp4
+  # WIP framework (no customers yet)
+  framework: atom
+  multinode: false
+  srt-recipe-dir: qwen3.8next/atom/mi455x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [1], srt-recipe: agentic.yaml:override_c1 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [2], srt-recipe: agentic.yaml:override_c2 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [4], srt-recipe: agentic.yaml:override_c4 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [8], srt-recipe: agentic.yaml:override_c8 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: agentic.yaml:override_c16 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [32], srt-recipe: agentic.yaml:override_c32 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [48], srt-recipe: agentic.yaml:override_c48 }
+      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [64], srt-recipe: agentic.yaml:override_c64 }
+
 glm5.3flash-fp8-mi300x-sglang-agentic-mtp:
   image: lmsysorg/sglang:v1.0.0-rocm10-mi30x@sha256:5269b8c95150ba884e3750b8a334864649de33d44c69140edffa2b8fc1c51a44
   model: zai-org/GLM-5.3-Flash
