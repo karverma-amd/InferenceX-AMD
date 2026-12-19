@@ -12,11 +12,14 @@
 #            long prompt). The measurement build logs every request's first served steps and what the regular path
 #            left queued before them: summarized after the slice
 #   hold     trace with VLLM_DSV41_MONO_HOLD_OUTPUT=1 (a regular step's tokens wait for the drafts it draws)
-#   xcheck   (patches_tp8_next) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects every row and compares
-#            each row's picks, as a set, with its owner's (logged with the step statistics)
-#   split    (patches_tp8_next) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1 (the index chain's row split)
+#   mxfp4    (patches_tp8_next) profile with the MXFP4 indexer K cache (INDEX_DTYPE=mxfp4)
+#   nofence  (patches_tp8_next) hold with VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's
+#            system-scope fence)
+#   xcheck   (patches_tp8_wip_index_split, FP8 index keys) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects
+#            every row and compares each row's picks, as a set, with its owner's (logged with the step statistics)
+#   split    (patches_tp8_wip_index_split, FP8 index keys) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1
 #
-#   tmux new -d -s c1run "ARMS='both profile' ./tp8_slices.sh"
+#   tmux new -d -s mi455x_test "ARMS='both profile' ./tp8_slices.sh"
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARMS=${ARMS:-base both}
@@ -24,8 +27,9 @@ SLICE_S=${SLICE_S:-180}
 START_S=${START_S:-600}   # give a start this long to report healthy
 AB=${AB:-$HERE/runs/tp8/slices_$(date -u +%m%d_%H%M)}
 PEER=${PEER:-ctheliosr-1b112-b09-1}
-NAME=${NAME:-c1run}
+NAME=${NAME:-mi455x_test}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
+WIP=$HERE/patches_tp8_wip_index_split
 mkdir -p "$AB"
 exec > >(tee -a "$AB/slices.log") 2>&1
 
@@ -42,22 +46,25 @@ failed() {  # either node's server died or logged a failed engine
 "$HERE/tp8_two_node.sh" check
 BOTH="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1"
 for arm in $ARMS; do
-  mono=1; env="VLLM_DSV41_MONO_GAP=1"; kv=fp8; next=${NEXT:-0}
+  mono=1; env="VLLM_DSV41_MONO_GAP=1"; kv=fp8; next=${NEXT:-0}; next_dir=${NEXT_DIR:-}; index=${INDEX_DTYPE:-fp8}
   case $arm in
     base)    ;;
     both)    env+=" $BOTH" ;;
     trace)   env+=" $BOTH" ;;
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
-    xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1 ;;
-    split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1 ;;
+    mxfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; next=1; index=mxfp4 ;;
+    nofence) env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1 VLLM_DSV41_MONO_NOFENCE_EVENT=1"; next=1 ;;
+    xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1; next_dir=$WIP; index=fp8 ;;
+    split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1; next_dir=$WIP; index=fp8 ;;
     profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
     kvfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; kv=nvfp4_ds_mla ;;
     *) echo "unknown arm $arm"; continue ;;
   esac
   out="$AB/$arm"
-  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono, kv $kv${env:+, $env}), ${SLICE_S}s"
+  echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono, kv $kv, index keys $index${env:+, $env}), ${SLICE_S}s"
   until idle; do echo "$(date -u +%T) waiting for idle GPUs on both hosts"; sleep 30; done
-  OUT="$out" MONO=$mono KV_DTYPE=$kv NEXT=$next EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
+  OUT="$out" MONO=$mono KV_DTYPE=$kv INDEX_DTYPE=$index NEXT=$next NEXT_DIR="$next_dir" EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start \
+    || { echo "slice $arm: start failed"; continue; }
   ok=1; t0=$(date +%s)
   until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
     if failed "$out" || [ $(( $(date +%s) - t0 )) -gt "$START_S" ]; then ok=0; break; fi
@@ -72,7 +79,7 @@ for arm in $ARMS; do
         -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Write a very long, detailed story about a lighthouse keeper. Do not stop early."}],"max_tokens":6000,"temperature":1}' \
         | python3 -c 'import json,sys; u=json.load(sys.stdin)["usage"]; print("short-context request:", u)' ;;
     esac
-    if [ "$arm" = trace ] || [ "$arm" = hold ]; then
+    if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = nofence ]; then
       "$HERE/stream_probe.py" --tokens 16 64 --repeat 3 --prompt-words 20 40000 2>&1 | tee "$out/probe.txt" | cut -c1-330
     fi
     TP=8 MONO=$mono OUT="$out" AIPERF_EXPERIMENTAL_FAST=1 "$HERE/bench.sh" > "$out/bench.out" 2>&1 &
@@ -90,7 +97,7 @@ for arm in $ARMS; do
     grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|index split check|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
       | sed -E 's/^.*(gfx1250 step)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
   done
-  if [ "$arm" = trace ] || [ "$arm" = hold ]; then
+  if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = nofence ]; then
     python3 - "$out/node0/server.log" <<'PY'
 import re, statistics, sys
 rows = []
@@ -113,7 +120,7 @@ if rows:
         print("  e.g.", r[0], "steps: periods", " ".join(f"{x:.2f}" for x in r[1][:8]), "| launches", " ".join(f"{x:.2f}" for x in r[2][:8]), f"| queued {r[4]:.2f}")
 PY
   fi
-  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ] || [ "$arm" = split ]; then
+  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ] || [ "$arm" = split ] || [ "$arm" = mxfp4 ]; then
     for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
   fi
   sleep 10

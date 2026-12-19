@@ -8,13 +8,13 @@
 #   both    + both switches
 #   next    patches/ + patches_untested/ (not yet run on a GPU), both switches
 #
-#   tmux new -d -s c1run "ARMS='fix both' ./slices.sh"
+#   tmux new -d -s mi455x_test "ARMS='fix both' ./slices.sh"
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARMS=${ARMS:-fix both}
 SLICE_S=${SLICE_S:-150}
 AB=${AB:-$HERE/runs/slices_$(date +%m%d_%H%M)}
-NAME=${NAME:-c1run}   # the container's name
+NAME=${NAME:-mi455x_test}   # the container's name
 mkdir -p "$AB"
 exec > >(tee -a "$AB/slices.log") 2>&1
 

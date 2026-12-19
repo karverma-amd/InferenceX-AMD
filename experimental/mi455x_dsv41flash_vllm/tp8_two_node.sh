@@ -10,15 +10,16 @@
 #   ./tp8_two_node.sh status    # containers, the last server log lines of both nodes
 #   ./tp8_two_node.sh stop      # SIGTERM to both servers, the leader first; containers removed; VRAM and kernel log checked
 #
-# The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, SYNTHETIC, ...). PATCHES_DIR defaults to
-# patches_tp8/ (the TP8 series: the only step kernels here that build at TP8); NEXT=1 adds patches_tp8_next/.
+# The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, INDEX_DTYPE, SYNTHETIC, ...). PATCHES_DIR
+# defaults to patches_tp8/ (the TP8 series: the only step kernels here that build at TP8); NEXT=1 adds
+# patches_tp8_next/ (the MXFP4 indexer K cache, INDEX_DTYPE=mxfp4), or the set NEXT_DIR names.
 #
 # stop is not `docker rm -f`: on 2026-12-18 that, during the leader's start-up with the follower already gone, left
 # no-retry page faults in the kernel log and two dead workers holding ~100 GB of VRAM each on the leader.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PEER=${PEER:-ctheliosr-1b112-b09-1}
-NAME=${NAME:-c1run}
+NAME=${NAME:-mi455x_test}
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
 NET_IF=${NET_IF:-$(ip -o route get "$(getent hosts "$PEER" | awk '{print $1; exit}')" | sed -n 's/.* dev \([^ ]*\).*/\1/p')}
@@ -71,12 +72,13 @@ case ${1:-} in
     P=${PATCHES_DIR:-$HERE/patches_tp8}
     if [ "${NEXT:-0}" = 1 ]; then   # patches_tp8/ plus patches_tp8_next/ (work past the TP8 runs: see README_TP8.md)
       P=$HERE/runs/tp8/patches_run
+      N=${NEXT_DIR:-$HERE/patches_tp8_next}
       for h in local peer; do
-        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches_tp8/*.patch $HERE/patches_tp8_next/*.patch $P/"
+        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches_tp8/*.patch $N/*.patch $P/"
         if [ $h = local ]; then bash -c "$mk"; else $SSH "$mk"; fi
       done
     fi
-    common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} KV_DTYPE=${KV_DTYPE:-fp8} IMAGE=$IMAGE"
+    common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} KV_DTYPE=${KV_DTYPE:-fp8} INDEX_DTYPE=${INDEX_DTYPE:-fp8} IMAGE=$IMAGE"
     mkdir -p "$OUT/node0"
     env $common NODE_RANK=0 NET_IF="$NET_IF" EXTRA_ENV="${EXTRA_ENV:-}" OUT="$OUT/node0" "$HERE/serve.sh" || exit 1
     $SSH "mkdir -p $OUT/node1 && env $common NODE_RANK=1 EXTRA_ENV='${EXTRA_ENV:-}' OUT=$OUT/node1 $HERE/serve.sh" || exit 1

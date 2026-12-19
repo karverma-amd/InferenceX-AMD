@@ -158,8 +158,8 @@ mesh port open. `fabric` must print `IMPORT read PASS` and `EXPORT PASS`.
 ### 3. Performance (AgentX, concurrency 1)
 
 ```bash
-tmux new -d -s c1run "FAST=0 ./tp8_run.sh"     # one hour of traffic (about 67 minutes in all)
-tmux new -d -s c1run ./tp8_run.sh              # 20 minutes
+tmux new -d -s mi455x_test "FAST=0 ./tp8_run.sh"     # one hour of traffic (about 67 minutes in all)
+tmux new -d -s mi455x_test ./tp8_run.sh              # 20 minutes
 tail -f runs/tp8/run_*/bench.out | grep --line-buffered -E "intvty|done="   # progress
 tail -f runs/tp8/run_*/run.log                                              # the result, at the end
 ```
@@ -173,7 +173,7 @@ P90) and TTFT. The InferenceX-scored JSON is `runs/tp8/run_*/results_*/dsv41flas
 ```bash
 # the GSM8K test split (1,319 questions; md5 6493e22fc90d491ae8da0b88ffcfebae)
 curl -fL -o gsm8k_test.jsonl https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
-tmux new -d -s c1run "DATA=$PWD/gsm8k_test.jsonl ./tp8_gsm8k.sh"    # about 5 minutes to healthy, 7 for the questions
+tmux new -d -s mi455x_test "DATA=$PWD/gsm8k_test.jsonl ./tp8_gsm8k.sh"    # about 5 minutes to healthy, 7 for the questions
 tail -f runs/tp8/gsm8k_*/run.log
 ```
 
@@ -255,7 +255,7 @@ result runs). Rank 0's step log; rank 4, on the other host, reads the same withi
   (on), the same first requests: the fixed cost a request 3.61 to 0.62 ms, short answers' median 1,224 to 1,373 tok/s,
   TTFT p50 147 to 149 ms. In the one-hour run the fit is 0.69 ms a token plus 0.7 ms a request.
 
-The measurement arms, each about 8 minutes (`tmux new -d -s c1run "ARMS='both profile' ./tp8_slices.sh"`): `base`,
+The measurement arms, each about 8 minutes (`tmux new -d -s mi455x_test "ARMS='both profile' ./tp8_slices.sh"`): `base`,
 `both`, `profile` (then `layer_profile.py` prints each rank's layers), `kvfp4`, `trace` (with `stream_probe.py`), `hold`.
 
 

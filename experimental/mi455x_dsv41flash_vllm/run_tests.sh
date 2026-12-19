@@ -11,7 +11,7 @@ S=/opt/venv/lib/python3.14/site-packages/vllm
 REC=""
 R=$V/vllm/models/deepseek_v41/amd/ops/v41_records.py
 [ -f "$R" ] && REC="-v $R:$S/models/deepseek_v41/amd/ops/v41_records.py:ro"
-docker run --rm \
+docker run --rm --name "${NAME:-mi455x_test_cpu}" \
   -v "$V/vllm/models/deepseek_v41/amd/mono/gfx1250:$S/models/deepseek_v41/amd/mono/gfx1250:ro" \
   -v "$V/vllm/models/deepseek_v41/amd/mono/common:$S/models/deepseek_v41/amd/mono/common:ro" \
   -v "$V/tests:/t:ro" $REC -v /data/DeepSeek-V4.1-Flash/config.json:/data/DeepSeek-V4.1-Flash/config.json:ro \

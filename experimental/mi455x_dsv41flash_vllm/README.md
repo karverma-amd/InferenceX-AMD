@@ -13,10 +13,15 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `gsm8k.py` | GSM8K accuracy of the running server (stdlib only) |
 | `run_tests.sh` | The host-only tests of the patches (no GPU) |
 | `ab_queue.sh` | The 0007 A/B (20-minute runs of 0001–0006 against 0001–0007 and its switches) |
-| `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `c1run`) |
+| `ab_fix_queue.sh` | The host-round A/B: 0001–0007 against `patches/` (20-minute runs; container `mi455x_test`) |
 | `slices.sh` | Short measurement slices (`VLLM_DSV41_MONO_GAP=1`) of `patches/` with its switches |
 | `patches_tp8_pr4542/` | An earlier series on ATOM's TP8 kernel (pull request 4542); superseded by `patches_tp8/`, not used by any run here |
 | `README_TP8.md`, `patches_tp8/`, `tp8_*.sh`, `layer_profile.py`, `stream_probe.py`, `fabric_smoke.py` | TP8 over two hosts: see `README_TP8.md` |
+| `patches_tp8_next/` | Work past the TP8 runs, on top of `patches_tp8/`: the MXFP4 indexer K cache (`INDEX_DTYPE=mxfp4`). Its `README.md` says what ran and what did not |
+| `index_ab.sh` | The index key format on one host (TP4): AgentX runs or the GSM8K run of `fp8` and `mxfp4`, guarded against other jobs on the GPUs |
+| `recall.py` | Recall over long contexts (stdlib only): a check of the indexer's keys, on the kernel's path and on vLLM's |
+| `index_cache_check.sh`, `index_cache_check.py` | The MXFP4 indexer K cache's vLLM side on one GPU, against a torch reference (no server) |
+| `patches_tp8_wip_index_split/` | Parked: the indexer's row split (FP8 index keys; not measured) |
 
 ## Host settings
 
@@ -172,7 +177,7 @@ grep "gfx1250 step: [0-9]* steps" runs/gsm8k_c1_mono/server.log | tail -1
 grep -cE "launch [0-9]+ failed|StepTimeout|Traceback" runs/gsm8k_c1_mono/server.log   # expect 0
 
 # 5. stop the server
-docker rm -f dsv41f_mi455x_vllm_agentx_tp4_c1
+docker rm -f mi455x_test
 ```
 
 How `gsm8k.py` scores (stdlib only, no extra packages):

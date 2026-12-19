@@ -16,6 +16,7 @@
 #   MONO=1 CHECK=1 SYNTHETIC=0 ./serve.sh   # regular forward before each served step, distance logged
 #   MONO=1 TIMELINE=/out/step ./serve.sh    # each served step's target-launch GPU time, a file a rank
 #   MONO=1 ROTATION=off ATOM_ENV=1 ./serve.sh    # no cluster rotation; ATOM's runtime environment (A/B)
+#   MONO=1 INDEX_DTYPE=mxfp4 ./serve.sh          # the indexer K cache in MXFP4 (needs the patches_tp8_next set)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=${IMAGE:-rocm/vllm-dev:nightly_455_wip__torch__1216_b499}
@@ -25,7 +26,7 @@ GPUS=${GPUS:-0,1,2,3}
 PORT=${PORT:-8000}
 MONO=${MONO:-0}
 SYNTHETIC=${SYNTHETIC:-1}
-NAME=${NAME:-dsv41f_mi455x_vllm_agentx_tp${TP}_c1}
+NAME=${NAME:-mi455x_test}
 OUT=${OUT:-$HERE/runs/tp${TP}_c1_mono${MONO}}
 # The step kernel reads the FlyDSL MXFP4 experts in place; the stock path keeps the image's backend.
 if [ "$MONO" = 1 ]; then
@@ -57,6 +58,15 @@ for kv in $EXTRA_ENV; do ENVS+=" -e $kv"; done
 # refused on gfx1250; the fp8 indexer needs 64-token blocks.
 BLOCK_SIZE=${BLOCK_SIZE:-64}
 ATTN_CONFIG=${ATTN_CONFIG:-}
+# INDEX_DTYPE: the indexer K cache's keys. fp8 (default): vLLM's FP8 tiles. mxfp4: MXFP4 keys in aiter's natural
+# order, which the step kernel scores natively (its index scorer is compute-bound: half the key bytes) and vLLM's
+# regular path reads through a conversion; needs the MXFP4 indexer patches (patches_tp8_next), dense logits only.
+INDEX_DTYPE=${INDEX_DTYPE:-fp8}
+case "$INDEX_DTYPE" in
+  fp8) ;;
+  mxfp4) ATTN_CONFIG=${ATTN_CONFIG:-'{"indexer_kv_dtype":"mxfp4"}'} ;;
+  *) echo "INDEX_DTYPE=$INDEX_DTYPE: fp8 or mxfp4" >&2; exit 2 ;;
+esac
 
 # DRAFT_TSCALE: vLLM's draft_temperature_scale (the drafts' temperature over the request's). ATOM's MI455X recipe
 # sets 0.85 at concurrency 1 for real verification of sampled requests; the verify keeps the output distribution.

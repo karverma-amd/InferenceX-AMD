@@ -1,0 +1,740 @@
+From 8ce346155e86fbb040fabf52e368c58a37f126f3 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:44:40 +0000
+Subject: [PATCH 22/24] ROCm: DeepSeek-V4.1's MXFP4 indexer K cache on gfx1250
+ (indexer_kv_dtype="mxfp4")
+
+On MI455X the indexer K cache can hold MXFP4 keys in aiter's natural order: a
+block's keys' 64 packed E2M1 bytes in key order, then their four E8M0 scales
+each (aiter's k_norm_rope_mxfp4_cache without a shuffle). It is the cache the
+gfx1250 step kernel of --monokernel scores natively.
+
+aiter has no paged MXFP4 MQA-logits kernel that reads vLLM's strided pages on
+gfx1250 (its gfx950 one reads a preshuffled page; its gfx1250 OPUS one needs
+contiguous planes), so vLLM's own scoring keeps its FP8 kernels:
+
+- the queries stay FP8 (DeepseekV41RocmNaturalMxfp4Indexer.forward_q);
+- prefill: the K gather decodes each key and emits the FP8 key and fp32 scale
+  aiter's MQA-logits kernel takes (_cp_gather_indexer_mxfp4_as_fp8). Exact: an
+  E2M1 value has two significant bits, an e4m3 byte four;
+- decode: a Triton paged kernel decodes the keys in place
+  (rocm_mxfp4_paged_mqa_logits_triton), graph-safe, -inf past a row's length.
+
+Both are selected by cache_layout "MXFP4" of rocm_aiter_sparse_attn_indexer.
+rocm_mxfp4_indexer_layout names the two ROCm layouts; the gfx950 path is as it
+was. indexer_sparse_logits is refused with it on gfx1250.
+---
+ .../layers/rocm_paged_mxfp4_indexer.py        |  19 +-
+ vllm/models/deepseek_v41/amd/rocm.py          |  70 ++++
+ vllm/models/deepseek_v41/attention.py         |  11 +-
+ vllm/v1/attention/backends/mla/indexer.py     |  40 ++-
+ .../v1/attention/ops/rocm_aiter_mla_sparse.py | 336 +++++++++++++++++-
+ .../attention/ops/rocm_paged_mxfp4_indexer.py |  28 ++
+ 6 files changed, 491 insertions(+), 13 deletions(-)
+
+diff --git a/vllm/model_executor/layers/rocm_paged_mxfp4_indexer.py b/vllm/model_executor/layers/rocm_paged_mxfp4_indexer.py
+index c447132..76df42d 100644
+--- a/vllm/model_executor/layers/rocm_paged_mxfp4_indexer.py
++++ b/vllm/model_executor/layers/rocm_paged_mxfp4_indexer.py
+@@ -1,11 +1,14 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Sparse attention indexer layers on aiter's paged MXFP4 kernels, for ROCm.
++"""Sparse attention indexer layers on an MXFP4 indexer K cache, for ROCm.
+ 
+ With `indexer_kv_dtype="mxfp4"` on gfx950, the model writes the indexer K
+ cache in the order aiter's MQA-logits kernel reads (see
+ `rocm_paged_mxfp4_cache_layout`), and the kernel scores the cache in place.
+ Requires `RocmMxfp4IndexerMetadataBuilder` metadata.
++
++On gfx1250 the cache keeps aiter's natural order and
++`RocmNaturalMxfp4SparseAttnIndexer` scores it with vLLM's FP8 indexer op.
+ """
+ 
+ import torch
+@@ -13,6 +16,7 @@ from torch import nn
+ 
+ from vllm.config import get_current_vllm_config
+ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
++from vllm.v1.attention.ops.rocm_aiter_mla_sparse import INDEXER_K_LAYOUT_MXFP4
+ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+     rocm_mxfp4_sparse_attn_indexer,
+     rocm_mxfp4_sparse_mqa_indexer,
+@@ -59,6 +63,19 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
+         )
+ 
+ 
++class RocmNaturalMxfp4SparseAttnIndexer(SparseAttnIndexer):
++    """`SparseAttnIndexer` over the natural MXFP4 cache of gfx1250
++    (`rocm_mxfp4_indexer_layout`): vLLM's ROCm indexer op with its FP8 queries
++    and scorers, which read the keys through the op's MXFP4 conversions
++    (`INDEXER_K_LAYOUT_MXFP4`)."""
++
++    def __init__(self, *args, **kwargs):
++        # Only the cache is MXFP4: the layer takes an FP8 Q, as for an FP8 cache.
++        kwargs["use_fp4_cache"] = False
++        kwargs["cache_layout"] = INDEXER_K_LAYOUT_MXFP4
++        super().__init__(*args, **kwargs)
++
++
+ class RocmSparseMQAIndexer(nn.Module):
+     """DeepSeek-V4.1's candidate-consuming indexer on aiter's paged MXFP4
+     MQA-logits kernel: the consumers score only the candidate pool the source
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index 80babc9..885f2e7 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+ from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
++    RocmNaturalMxfp4SparseAttnIndexer,
+     RocmSparseAttnIndexer,
+     RocmSparseMQAIndexer,
+ )
+@@ -43,6 +44,7 @@ from vllm.models.deepseek_v41.attention import (
+ from vllm.models.deepseek_v41.common.ops import (
+     combine_topk_swa_indices,
+     dequantize_and_gather_k_cache,
++    fused_indexer_q_rope_quant,
+ )
+ from vllm.models.deepseek_v41.sparse_mla import (
+     DeepseekV4FlashMLAMetadata,
+@@ -80,6 +82,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
+     rocm_mxfp4_indexer_k_store,
+     rocm_mxfp4_indexer_q_quant,
++    rocm_natural_mxfp4_indexer_k_store,
+ )
+ from vllm.v1.kv_cache_interface import KVCacheSpec
+ from vllm.v1.worker.workspace import current_workspace_manager
+@@ -672,6 +675,71 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
+         return q, q_scale, weights
+ 
+ 
++class DeepseekV41RocmNaturalMxfp4Indexer(DeepseekV4Indexer):
++    """The indexer on MI455X's MXFP4 cache (`rocm_mxfp4_indexer_layout`):
++    aiter's cache op writes the keys in its natural order, which the gfx1250
++    step kernel of --monokernel scores as they are. aiter has no paged MXFP4
++    scorer on gfx1250, so vLLM's own scoring stays on its FP8 kernels: the
++    queries are quantized to FP8 and the layer reads the keys through an
++    exact MXFP4 -> FP8 conversion. `_produce_k` and `forward_q` mirror
++    `DeepseekV4Indexer`'s except for those two calls."""
++
++    attn_cls = RocmNaturalMxfp4SparseAttnIndexer
++
++    def __init__(self, vllm_config: VllmConfig, *args, **kwargs):
++        if vllm_config.attention_config.indexer_sparse_logits:
++            raise ValueError(
++                "attention_config.indexer_sparse_logits on gfx1250 has no MXFP4 "
++                "scorer; the MXFP4 indexer cache is scored densely there."
++            )
++        super().__init__(vllm_config, *args, **kwargs)
++
++    def _produce_k(
++        self,
++        latent: torch.Tensor | None,
++        positions: torch.Tensor,
++        rotary_emb: torch.nn.Module,
++    ) -> None:
++        attn_metadata = get_forward_context().attn_metadata
++        if not isinstance(attn_metadata, dict) or latent is None:
++            return
++        assert self.owns_k
++        indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
++        k_pre, _ = self.wk(latent)
++        rocm_natural_mxfp4_indexer_k_store(
++            k_pre,
++            positions,
++            rotary_emb.cos_sin_cache,
++            self.k_norm.weight,
++            self.k_norm.variance_epsilon,
++            self.k_cache.kv_cache,
++            indexer_metadata.slot_mapping,
++            self.compress_ratio,
++        )
++
++    def forward_q(
++        self,
++        qr: torch.Tensor | QuantizedActivation,
++        qr_scale: torch.Tensor | None,
++        indexer_weights: torch.Tensor,
++        positions: torch.Tensor,
++        rotary_emb: torch.nn.Module,
++    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
++        q = self._wq_b_proj(qr, qr_scale)
++        q = q.view(-1, self.n_head, self.head_dim)
++        q_fp8, weights = fused_indexer_q_rope_quant(
++            positions,
++            q,
++            rotary_emb.cos_sin_cache,
++            indexer_weights,
++            self.softmax_scale,
++            self.n_head**-0.5,
++            use_fp4=False,
++            weights_out_dtype=torch.float32,
++        )
++        return q_fp8, None, weights
++
++
+ class DeepseekV41Gfx942Indexer(DeepseekV4Indexer):
+     """vLLM's FP8 indexer, whose layers run the gfx942 top-512 launches of
+     ops/topk.py on decode steps (ops/sparse_indexer.py). The attention below
+@@ -754,6 +822,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+     ) -> type[DeepseekV4Indexer]:
+         if k_cache is not None and k_cache.rocm_mxfp4:
+             return DeepseekV41RocmMxfp4Indexer
++        if k_cache is not None and k_cache.rocm_natural_mxfp4:
++            return DeepseekV41RocmNaturalMxfp4Indexer
+         if _gfx942_monokernel():
+             return DeepseekV41Gfx942Indexer
+         return super()._indexer_cls(k_cache)
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index 5dc7437..9d6ade7 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -81,9 +81,12 @@ from vllm.utils.multi_stream_utils import (
+ )
+ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
+ from vllm.v1.attention.backends.mla.indexer import (
++    ROCM_MXFP4_NATURAL,
++    ROCM_MXFP4_PRESHUFFLED,
+     DeepseekV41IndexerBackend,
+     dsa_indexer_uses_fp4,
+     get_max_prefill_buffer_size,
++    rocm_mxfp4_indexer_layout,
+ )
+ from vllm.v1.attention.backends.mla.sparse_indexer import (
+     DeepseekV41SparseIndexerBackend,
+@@ -1354,10 +1357,12 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
+         vllm_config = get_current_vllm_config()
+         self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
+         self.candidate_indexer = False
++        rocm_layout = rocm_mxfp4_indexer_layout(vllm_config)
+         # aiter's paged MXFP4 kernels write this cache and read it in place.
+-        self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
+-            vllm_config
+-        )
++        self.rocm_mxfp4 = rocm_layout == ROCM_MXFP4_PRESHUFFLED
++        # MXFP4 keys in aiter's natural order (gfx1250): vLLM's FP8 scorers
++        # read them through a conversion, the step kernel as they are.
++        self.rocm_natural_mxfp4 = rocm_layout == ROCM_MXFP4_NATURAL
+         compilation_config = vllm_config.compilation_config
+         if prefix in compilation_config.static_forward_context:
+             raise ValueError(f"Duplicate layer name: {prefix}")
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 3c1a40d..080681c 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -60,8 +60,11 @@ from vllm.v1.kv_cache_interface import (
+ logger = init_logger(__name__)
+ 
+ # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
+-# and mxfp4 is the opt-in Blackwell and gfx950 path.
++# and mxfp4 is the opt-in Blackwell, gfx950 and gfx1250 path.
+ DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
++# How a ROCm MXFP4 indexer K cache orders a page (`rocm_mxfp4_indexer_layout`).
++ROCM_MXFP4_PRESHUFFLED = "preshuffled"
++ROCM_MXFP4_NATURAL = "natural"
+ 
+ 
+ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
+@@ -83,17 +86,21 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
+         # accepts physical page strides; its decode scorer reads the merged
+         # index cache in place.
+         model_config = vllm_config.model_config
+-        if model_config is None or model_config.hf_config.model_type not in (
+-            "deepseek_v4",
+-            "deepseek_v41",
+-        ):
++        model_type = (
++            None if model_config is None else model_config.hf_config.model_type
++        )
++        if model_type not in ("deepseek_v4", "deepseek_v41"):
+             raise ValueError(
+                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
+                 "DeepSeek-V4 and DeepSeek-V4.1."
+             )
+-        if get_cdna_version() != 4:
++        cdna = get_cdna_version()
++        # MI455X keeps DeepSeek-V4.1's keys in aiter's natural order
++        # (`rocm_mxfp4_indexer_layout`); its V4 layers have no reader for it.
++        if cdna != 4 and not (cdna == 5 and model_type == "deepseek_v41"):
+             raise ValueError(
+-                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)."
++                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X), "
++                "or MI455X with DeepSeek-V4.1."
+             )
+         if not rocm_aiter_ops.is_enabled():
+             raise ValueError(
+@@ -110,6 +117,25 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
+     return use_fp4
+ 
+ 
++def rocm_mxfp4_indexer_layout(vllm_config: VllmConfig) -> str | None:
++    """The page order of a ROCm MXFP4 indexer K cache, or None without one.
++
++    `ROCM_MXFP4_PRESHUFFLED` (gfx950): aiter's paged MXFP4 kernels write the
++    cache in the order their MQA-logits kernel reads and score it in place.
++
++    `ROCM_MXFP4_NATURAL` (gfx1250): a page holds its keys' 64 value bytes in
++    key order, then their four E8M0 scales each. aiter has no paged MXFP4
++    scorer for it there, so vLLM's FP8 scorers read the keys through an exact
++    conversion (`rocm_aiter_mla_sparse`), and the gfx1250 step kernel of
++    `--monokernel` scores them as they are.
++    """
++    if not current_platform.is_rocm() or not dsa_indexer_uses_fp4(vllm_config):
++        return None
++    from vllm.platforms.rocm import get_cdna_version
++
++    return ROCM_MXFP4_NATURAL if get_cdna_version() == 5 else ROCM_MXFP4_PRESHUFFLED
++
++
+ class PrepareUniformDecodeKernel(
+     VllmTritonJitKernel["PrepareUniformDecodeKernel.CompileKey"]
+ ):
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 6aacfee..1725b7f 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -18,6 +18,9 @@ from vllm.distributed import get_tp_group
+ from vllm.distributed.parallel_state import get_pcp_group
+ from vllm.forward_context import get_forward_context
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    _e4m3_inline,
++)
+ from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+@@ -31,7 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
+     DeepseekV32IndexerPrefillMetadata,
+ )
+ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+-from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
++from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows, unpack_mxfp4_tile
+ from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+ from vllm.v1.worker.workspace import current_workspace_manager
+ 
+@@ -115,6 +118,21 @@ def _indexer_k_is_c4a_block_flat(compress_ratio: int) -> bool:
+     return compress_ratio == 4
+ 
+ 
++# `cache_layout` of an indexer K cache that holds MXFP4 keys in aiter's natural
++# order (gfx1250, `rocm_natural_mxfp4_indexer_k_store`): a block's keys' packed
++# E2M1 values (head_dim // 2 bytes each, the lower dim in the low nibble) in
++# key order, then their E8M0 scales (one per 32 dims). The FP8 scorers below
++# read it through `_cp_gather_indexer_mxfp4_as_fp8` (prefill) and
++# `rocm_mxfp4_paged_mqa_logits_triton` (decode).
++INDEXER_K_LAYOUT_MXFP4 = "MXFP4"
++_MXFP4_GROUP = 32
++
++
++def _mxfp4_key_bytes(head_dim: int) -> int:
++    """Bytes of one MXFP4 key: its packed values, then its scales."""
++    return head_dim // 2 + head_dim // _MXFP4_GROUP
++
++
+ def indexer_k_cache_is_shuffled(block_size: int) -> bool:
+     """Value layout of the ROCm FP8 indexer-K cache (ratio 1 / 2): 16x16 SHUFFLE
+     tiles when a block holds more than one token, flat rows otherwise.
+@@ -463,6 +481,11 @@ def cp_gather_indexer_k_quant_cache_triton(
+     head_tile_size: int = 16,
+     cache_layout: str | None = None,
+ ):
++    if cache_layout == INDEXER_K_LAYOUT_MXFP4:
++        _cp_gather_indexer_mxfp4_as_fp8(
++            k_cache, k_fp8, k_fp8_scale, block_table, cu_seqlen, token_to_seq
++        )
++        return
+     num_tokens = k_fp8.size(0)
+     block_size = k_cache.size(1)
+     block_table_stride = block_table.stride(0)
+@@ -512,6 +535,136 @@ def cp_gather_indexer_k_quant_cache_triton(
+         )
+ 
+ 
++# Token and batch counts change with every prefill chunk; specializing them
++# recompiles mid-serving.
++@triton.jit(do_not_specialize=["num_tokens", "num_batches"])
++def _cp_gather_indexer_mxfp4_as_fp8_kernel(
++    kv_cache_ptr,  # uint8 [n_blks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
++    k_fp8_ptr,  # uint8 view of [num_tokens, HEAD_DIM] fp8
++    k_scale_ptr,  # fp32 [num_tokens]
++    block_table_ptr,  # [batch_size, block_table_stride]
++    cu_seqlen_ptr,  # [batch_size + 1]
++    token_to_seq_ptr,  # [num_tokens]
++    block_size,
++    block_table_stride,
++    kv_cache_stride,
++    HEAD_DIM: tl.constexpr,
++    GROUP: tl.constexpr,
++    FP8_MAX: tl.constexpr,
++    num_tokens,
++    num_batches,
++    block_table_width,
++    num_blocks,
++):
++    PACKED: tl.constexpr = HEAD_DIM // 2
++    SCALES: tl.constexpr = HEAD_DIM // GROUP
++    tid = tl.program_id(0)
++    valid_tid = tid < num_tokens
++    batch_id = tl.load(token_to_seq_ptr + tid, mask=valid_tid, other=-1)
++    valid_batch = (batch_id >= 0) & (batch_id < num_batches)
++    safe_batch_id = tl.where(valid_batch, batch_id, 0)
++    batch_start = tl.load(cu_seqlen_ptr + safe_batch_id, mask=valid_batch, other=0)
++    batch_end = tl.load(cu_seqlen_ptr + safe_batch_id + 1, mask=valid_batch, other=0)
++    batch_offset = tid - batch_start
++    valid_token = valid_tid & valid_batch & (tid >= batch_start) & (tid < batch_end)
++    if not valid_token:
++        return
++    block_table_id = batch_offset // block_size
++    block_offset = batch_offset % block_size
++    valid_block_table = (
++        valid_token
++        & (block_table_id >= 0)
++        & (block_table_id < block_table_width)
++        & (block_offset >= 0)
++        & (block_offset < block_size)
++    )
++    safe_block_table_id = tl.where(valid_block_table, block_table_id, 0)
++    block_table_offset = safe_batch_id * block_table_stride + safe_block_table_id
++    block_id = tl.load(
++        block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
++    )
++    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
++    # The packed KV layout makes per-block strides large
++    # enough that block_id * stride can exceed 32-bit range.
++    safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
++    safe_block_offset = tl.where(valid_block, block_offset, 0)
++    block_ptr = kv_cache_ptr + safe_block_id * kv_cache_stride
++    packed = tl.load(
++        block_ptr + safe_block_offset * PACKED + tl.arange(0, PACKED)[None, :]
++    )  # [1, PACKED]
++    codes = tl.load(
++        block_ptr
++        + block_size * PACKED
++        + safe_block_offset * SCALES
++        + tl.arange(0, SCALES)[None, :]
++    )  # [1, SCALES]
++    # Every value is an E2M1 code times a power of two: bf16 holds it exactly.
++    key = unpack_mxfp4_tile(packed, codes, 1, HEAD_DIM, GROUP).to(tl.float32)
++    key = tl.reshape(key, (HEAD_DIM,))
++    # The FP8 writer's quantization (indexer_k_norm_rope_store): one
++    # power-of-two scale a key, its largest value within e4m3's range.
++    absmax = tl.maximum(tl.max(tl.abs(key), axis=0), 1e-4)
++    exponent = tl.ceil(tl.log2(absmax * (1.0 / FP8_MAX)))
++    scaled = tl.clamp(key * tl.exp2(-exponent), -FP8_MAX, FP8_MAX)
++    tl.store(
++        k_fp8_ptr + tid * HEAD_DIM + tl.arange(0, HEAD_DIM),
++        scaled.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
++        mask=valid_block,
++    )
++    tl.store(k_scale_ptr + tid, tl.where(valid_block, tl.exp2(exponent), 0.0))
++
++
++def _cp_gather_indexer_mxfp4_as_fp8(
++    k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim // 2 + head_dim // 32]
++    k_fp8: torch.Tensor,
++    k_fp8_scale: torch.Tensor,
++    block_table: torch.Tensor,
++    cu_seqlen: torch.Tensor,
++    token_to_seq: torch.Tensor,
++) -> None:
++    """`cp_gather_indexer_k_quant_cache_triton` for an `INDEXER_K_LAYOUT_MXFP4`
++    cache: each gathered key leaves as the FP8 key and fp32 scale the FP8
++    MQA-logits kernels take.
++
++    The conversion is exact. An E2M1 value has two significant bits and an
++    e4m3 byte holds four, so under the key's one power-of-two scale every
++    value keeps its bits; only a key whose 32-dim groups' scales lie more than
++    2^12 apart loses its smallest values to e4m3's range.
++    """
++    num_tokens = k_fp8.size(0)
++    head_dim = k_fp8.shape[-1]
++    num_blocks, block_size = k_cache.shape[:2]
++    # view() so a cache that is not contiguous within a block raises instead
++    # of being copied on every call.
++    blocks = k_cache.view(num_blocks, -1)
++    if blocks.dtype != torch.uint8 or blocks.shape[1] != block_size * _mxfp4_key_bytes(
++        head_dim
++    ):
++        raise ValueError(
++            f"an MXFP4 indexer K cache of {head_dim}-dim keys holds "
++            f"{_mxfp4_key_bytes(head_dim)} uint8 a key, got {tuple(k_cache.shape)} "
++            f"{k_cache.dtype}"
++        )
++    _cp_gather_indexer_mxfp4_as_fp8_kernel[(num_tokens,)](
++        blocks,
++        k_fp8.view(torch.uint8),
++        k_fp8_scale.view(torch.float32),
++        block_table,
++        cu_seqlen,
++        token_to_seq,
++        block_size,
++        block_table.stride(0),
++        blocks.stride(0),
++        head_dim,
++        _MXFP4_GROUP,
++        448.0,
++        num_tokens,
++        cu_seqlen.shape[0] - 1,
++        block_table.shape[1],
++        num_blocks,
++    )
++
++
+ def _unshuffle_indexer_k_values(
+     values: torch.Tensor, block_size: int, dim: int
+ ) -> torch.Tensor:
+@@ -783,6 +936,173 @@ def rocm_fp8_paged_mqa_logits_triton(
+     return out_logits
+ 
+ 
++@triton.jit
++def _mxfp4_paged_mqa_logits_decode_kernel(
++    q_ptr,  # uint8 view of e4m3 [B, NEXT_N, H, D]
++    kv_ptr,  # uint8 [num_blocks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
++    weights_ptr,  # fp32 [B*NEXT_N, H]
++    ctx_lens_ptr,  # int32 [B*NEXT_N] if CTX_PER_ROW else [B]
++    block_tables_ptr,  # int32 [B, max_blocks]
++    logits_ptr,  # fp32 [B*NEXT_N, max_model_len]
++    stride_q_b,
++    stride_q_n,
++    stride_q_h,
++    stride_w_row,
++    stride_kvblk,
++    stride_bt_b,
++    stride_logits_row,
++    max_blocks,  # block_tables width; guards the block-table gather
++    max_model_len,
++    NUM_HEADS: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    GROUP: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,  # paged-cache page size
++    BLOCK_KV: tl.constexpr,  # positions per tile; must divide BLOCK_SIZE
++    N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
++    NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
++    CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
++):
++    PACKED: tl.constexpr = HEAD_SIZE // 2
++    SCALES: tl.constexpr = HEAD_SIZE // GROUP
++    # Grid (B*NEXT_N, N_SPLITS): disjoint KV tiles per program, no host sync.
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    b = row // NEXT_N
++    n = row % NEXT_N
++    if CTX_PER_ROW:
++        seq_len = tl.load(ctx_lens_ptr + row)
++    else:
++        seq_len = tl.load(ctx_lens_ptr + b) - NEXT_N + n + 1
++    seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
++
++    h = tl.arange(0, NUM_HEADS)
++    d = tl.arange(0, HEAD_SIZE)
++    # e4m3 bytes decoded here (no typed FP8 load); bf16 holds them exactly.
++    q = _e4m3_inline(
++        tl.load(
++            q_ptr
++            + b * stride_q_b
++            + n * stride_q_n
++            + h[:, None] * stride_q_h
++            + d[None, :]
++        )
++    ).to(tl.bfloat16)  # [H, D]
++    w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
++
++    kv_col = tl.arange(0, BLOCK_KV)
++    for kv_start in tl.range(split * BLOCK_KV, seq_len, N_SPLITS * BLOCK_KV):
++        pos = kv_start + kv_col
++        # Tiles are page-aligned (BLOCK_KV | BLOCK_SIZE), so a tile is one page.
++        logical_blk = kv_start // BLOCK_SIZE
++        blk_ok = logical_blk < max_blocks  # guard against a wild page -> fault
++        mask_pos = (pos < seq_len) & blk_ok
++        page = tl.load(
++            block_tables_ptr + b * stride_bt_b + logical_blk, mask=blk_ok, other=0
++        ).to(tl.int64)
++        pos_in_blk = pos - logical_blk * BLOCK_SIZE  # [BLOCK_KV] == pos % BLOCK_SIZE
++
++        # A block's packed values in key order, then its keys' scales.
++        block_ptr = kv_ptr + page * stride_kvblk
++        packed = tl.load(
++            block_ptr + pos_in_blk[:, None] * PACKED + tl.arange(0, PACKED)[None, :],
++            mask=mask_pos[:, None],
++            other=0,
++        )  # [BLOCK_KV, PACKED]
++        codes = tl.load(
++            block_ptr
++            + BLOCK_SIZE * PACKED
++            + pos_in_blk[:, None] * SCALES
++            + tl.arange(0, SCALES)[None, :],
++            mask=mask_pos[:, None],
++            other=127,
++        )  # [BLOCK_KV, SCALES]
++        kv = unpack_mxfp4_tile(packed, codes, BLOCK_KV, HEAD_SIZE, GROUP)  # bf16
++
++        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H], fp32 accumulate
++        s = tl.maximum(s, 0.0)
++        s = s * w[None, :]
++        s = tl.sum(s, axis=1)  # [BLOCK_KV]
++        tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
++
++
++def rocm_mxfp4_paged_mqa_logits_triton(
++    q_fp8: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    context_lens: torch.Tensor,
++    block_tables: torch.Tensor,
++    max_model_len: int,
++) -> torch.Tensor:
++    """`rocm_fp8_paged_mqa_logits` over an `INDEXER_K_LAYOUT_MXFP4` cache
++    (`kv_cache` uint8 [num_blocks, block_size, ..., D // 2 + D // 32]), with
++    the FP8 queries of the other layouts: the keys are decoded in the kernel,
++    so a logit equals the one the prefill path computes over the same key
++    (`_cp_gather_indexer_mxfp4_as_fp8`). No host sync; columns past a row's
++    length are -inf."""
++    batch_size, next_n, num_heads, head_size = q_fp8.shape
++    num_blocks, block_size = kv_cache.shape[:2]
++    if q_fp8.dtype != torch.float8_e4m3fn:
++        raise NotImplementedError(
++            f"the MXFP4 indexer K cache is scored with e4m3fn queries, got {q_fp8.dtype}"
++        )
++    block_kv = min(block_size, 64)
++    if block_kv < 16 or block_size % block_kv:
++        raise ValueError(
++            f"MXFP4 indexer K cache blocks of {block_size} keys: a multiple of 64, "
++            "or 16 or 32"
++        )
++    blocks = kv_cache.view(num_blocks, -1)
++    if blocks.dtype != torch.uint8 or blocks.shape[1] != block_size * _mxfp4_key_bytes(
++        head_size
++    ):
++        raise ValueError(
++            f"an MXFP4 indexer K cache of {head_size}-dim keys holds "
++            f"{_mxfp4_key_bytes(head_size)} uint8 a key, got {tuple(kv_cache.shape)} "
++            f"{kv_cache.dtype}"
++        )
++
++    cl = context_lens.reshape(-1)
++    ctx_per_row = not (next_n > 1 and cl.numel() == batch_size)
++
++    rows = batch_size * next_n
++    out_logits = _decode_logits_workspace(rows, max_model_len)
++    # The top-k of a row reads up to its own length; the candidate kernels and
++    # a DCP merge may look a column past it.
++    out_logits.fill_(float("-inf"))
++
++    # As rocm_fp8_paged_mqa_logits_triton: static at launch, so graph-safe.
++    tiles_cap = (max_model_len + block_kv - 1) // block_kv
++    n_splits = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
++    _mxfp4_paged_mqa_logits_decode_kernel[(rows, n_splits)](
++        q_fp8.view(torch.uint8),
++        blocks,
++        weights,
++        cl,
++        block_tables,
++        out_logits,
++        q_fp8.stride(0),
++        q_fp8.stride(1),
++        q_fp8.stride(2),
++        weights.stride(0),
++        blocks.stride(0),
++        block_tables.stride(0),
++        out_logits.stride(0),
++        block_tables.shape[1],
++        max_model_len,
++        NUM_HEADS=num_heads,
++        HEAD_SIZE=head_size,
++        GROUP=_MXFP4_GROUP,
++        BLOCK_SIZE=block_size,
++        BLOCK_KV=block_kv,
++        N_SPLITS=n_splits,
++        NEXT_N=next_n,
++        CTX_PER_ROW=ctx_per_row,
++        num_warps=4,
++        num_stages=2,
++    )
++    return out_logits
++
++
+ @functools.lru_cache
+ def paged_mqa_logits_module():
+     paged_mqa_logits_module_path = None
+@@ -867,7 +1187,9 @@ def rocm_fp8_paged_mqa_logits(
+         max_model_len: Maximum sequence length used to size the logits output.
+         compress_ratio: C4A (4) takes block-flat Triton; 1 and 2 stay on AITER.
+         cache_layout: Explicit cache layout override; "NORMAL" (block-flat)
+-            also takes the Triton path.
++            also takes the Triton path. `INDEXER_K_LAYOUT_MXFP4`: the cache
++            holds MXFP4 keys ([num_blocks, block_size, 1, D/2 + D/32]), which
++            `rocm_mxfp4_paged_mqa_logits_triton` scores.
+         dcp_world_size: DCP ranks; with next_n > 1 and DCP the per-row lengths
+             are localized per rank, so the call stays on Gluon (see below).
+ 
+@@ -881,6 +1203,11 @@ def rocm_fp8_paged_mqa_logits(
+     batch_size, next_n = q_fp8.shape[:2]
+     block_size = kv_cache_fp8.shape[1]
+ 
++    if cache_layout == INDEXER_K_LAYOUT_MXFP4:
++        return rocm_mxfp4_paged_mqa_logits_triton(
++            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
++        )
++
+     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
+     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
+     if (
+@@ -1691,6 +2018,11 @@ def rocm_aiter_sparse_attn_indexer(
+     elif not skip_k_cache_insert:
+         raise ValueError("k must be provided when skip_k_cache_insert is False")
+ 
++    if cache_layout == INDEXER_K_LAYOUT_MXFP4 and not skip_k_cache_insert:
++        raise NotImplementedError(
++            "an MXFP4 indexer K cache is written by the model "
++            "(rocm_natural_mxfp4_indexer_k_store), not by this op"
++        )
+     if not skip_k_cache_insert:
+         k, slot_mapping = maybe_gather_indexer_k(
+             k,
+diff --git a/vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py b/vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py
+index d38e711..48f8651 100644
+--- a/vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py
++++ b/vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py
+@@ -174,6 +174,34 @@ def rocm_mxfp4_indexer_k_store(
+     )
+ 
+ 
++def rocm_natural_mxfp4_indexer_k_store(
++    k_pre: torch.Tensor,
++    positions: torch.Tensor,
++    cos_sin_cache: torch.Tensor,
++    rms_norm_weight: torch.Tensor,
++    rms_norm_eps: float,
++    k_cache: torch.Tensor,
++    kv_slot_mapping: torch.Tensor,
++    compress_ratio: int,
++) -> None:
++    """`indexer_k_norm_rope_store` for the natural MXFP4 cache (gfx1250):
++    aiter's cache op without a shuffle, so a page holds its keys' 64 value
++    bytes in key order, then their four E8M0 scales each. The readers are
++    `rocm_aiter_mla_sparse`'s MXFP4 conversions and the gfx1250 step kernel."""
++    k_norm_rope_mxfp4_cache, _ = _aiter_indexer_cache_ops()
++    k_norm_rope_mxfp4_cache(
++        k_pre,
++        positions,
++        cos_sin_cache,
++        rms_norm_weight,
++        rms_norm_eps,
++        k_cache,
++        kv_slot_mapping,
++        compress_ratio,
++        shuffle=None,
++    )
++
++
+ def rocm_mxfp4_indexer_q_quant(
+     positions: torch.Tensor,
+     index_q: torch.Tensor,
+-- 
+2.43.0
+

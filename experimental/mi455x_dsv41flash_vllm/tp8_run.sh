@@ -2,8 +2,8 @@
 # One AgentX C1 result run of the two-node TP8 server (tp8_two_node.sh): the default build (no measurement stamps)
 # with the three host switches (table reuse, the state preparation launch, hold output), 20 minutes of traffic
 # (AIPERF_EXPERIMENTAL_FAST=1; FAST=0: one hour), then a SIGTERM stop.
-#   tmux new -d -s c1run "FAST=0 ./tp8_run.sh"     # the one-hour run
-#   tmux new -d -s c1run ./tp8_run.sh              # 20 minutes
+#   tmux new -d -s mi455x_test "FAST=0 ./tp8_run.sh"     # the one-hour run
+#   tmux new -d -s mi455x_test ./tp8_run.sh              # 20 minutes
 #   EXTRA_ENV="" ./tp8_run.sh                      # the switches off
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

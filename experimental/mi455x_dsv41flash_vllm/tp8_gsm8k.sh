@@ -2,8 +2,9 @@
 # GSM8K accuracy (the full test split, 1,319 questions, greedy, one request at a time: gsm8k.py) of the two-node TP8
 # server with real block verification (SYNTHETIC=0) and otherwise the result run's settings: the default build, FP8
 # KV, both host switches and the hold-output switch. Then a SIGTERM stop.
-#   tmux new -d -s c1run ./tp8_gsm8k.sh
+#   tmux new -d -s mi455x_test ./tp8_gsm8k.sh
 #   EXTRA_ENV="" ./tp8_gsm8k.sh          # the switches off
+#   RECALL=1 ./tp8_gsm8k.sh              # recall.py first (long contexts: the indexer's keys, both paths)
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUT:-$HERE/runs/tp8/gsm8k_$(date -u +%m%d_%H%M)}
@@ -25,6 +26,12 @@ until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
   sleep 10
 done
 echo "$(date -u +%T) healthy"
+if [ "${RECALL:-0}" = 1 ]; then   # about 2 minutes: keys prefill wrote and keys decode wrote, the kernel's path and vLLM's
+  for args in "--records 3000 --seed 3000" "--mode generated --records 150" "--records 3000 --seed 3000 --logprobs" "--mode generated --records 150 --logprobs"; do
+    # shellcheck disable=SC2086
+    python3 "$HERE/recall.py" $args --asks 20 | grep -E "^RECALL|WRONG|did not"
+  done
+fi
 python3 "$HERE/gsm8k.py" --data "$DATA" --n "$N" --out "$OUT/gsm8k.json"
 echo "=== $(date -u '+%F %T') GSM8K finished (rc=$?)"
 "$HERE/tp8_two_node.sh" stop

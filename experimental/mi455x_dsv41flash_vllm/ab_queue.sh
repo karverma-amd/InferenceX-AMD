@@ -68,7 +68,7 @@ for arm in $ARMS; do
   SERVER_LOG="$out/server.log" MONO=1 OUT="$out" AIPERF_EXPERIMENTAL_FAST=$fast "$HERE/wait_and_bench.sh" \
     || echo "arm $arm: benchmark failed"
   grep -E "gfx1250 step: (off|built|captured|cluster)|StepTimeout" "$out/server.log" | sort | uniq -c | head -20
-  docker rm -f dsv41f_mi455x_vllm_agentx_tp4_c1 >/dev/null 2>&1
+  docker rm -f mi455x_test >/dev/null 2>&1
   sleep 30
 done
 

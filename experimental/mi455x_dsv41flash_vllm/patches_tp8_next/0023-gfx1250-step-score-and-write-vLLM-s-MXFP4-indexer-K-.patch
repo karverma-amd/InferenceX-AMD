@@ -1,0 +1,552 @@
+From 0582bff26acc1663e0fe32487dccdf57ce5f7ed4 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:57:09 +0000
+Subject: [PATCH 23/24] gfx1250 step: score and write vLLM's MXFP4 indexer K
+ cache (index_fp4 on kv_rec builds)
+
+With indexer_kv_dtype="mxfp4" on gfx1250 the indexer K cache holds MXFP4 keys
+in aiter's natural order: a block's keys' 64 E2M1 bytes in key order, then
+their four E8M0 codes each. The step kernel's FP4 index path (ROCm/ATOM's
+native one: the FP4 query, wmma_f4f4 scoring, the compressor's MXFP4 key) now
+addresses that cache in kv_rec builds:
+
+- index_score.fp4_row: a key's row and codes from iplane, istr and msh (the
+  block at iplane + block * istr, the row at 64 p, the codes at 64 rpp + 4 p),
+  for the scorer's three key loaders;
+- compressor: the key a decode step writes goes to the same places;
+- runner: index_fp4 follows the model's caches (tables.index_keys_fp4), the
+  tables bind the 68-byte record; a build and a cache of two formats are
+  refused. The log line of the build names the index key format.
+
+The default (FP8 tiles) build is byte-identical: TP4 target e07f9c9e2993,
+draft bf0806d6666e; TP8 target 474a67e21e40, draft dc583e49d30e. The MXFP4
+build: TP4 target 283,360 B, TP8 281,184 B; the draft launch is the same code.
+
+records.py: the MXFP4 index key's codec and addresses (encode_index_fp4,
+decode_index_fp4, index_fp4_offsets): the compressor's steps on the host, held
+to the format's definition by the tests. On a GPU, aiter's prefill writer
+(k_norm_rope_mxfp4_cache) wrote the same bytes at those addresses for 766 of
+766 keys. 236 host tests pass with the kernels sized for TP4 and for TP8.
+
+config: indexer_kv_dtype "mxfp4" is no longer refused with --monokernel (the
+binding checks the cache's rows); indexer_sparse_logits still is.
+
+On four MI455X (TP4, real verification, patches_tp8 with these two): the
+kernel's path and vLLM's regular path each found 20 of 20 records of
+recall.py's contexts up to 26K tokens and of a list the decode steps wrote;
+GSM8K 1,251 of 1,319. With GSM8K's short contexts the target launch took
+2.088 ms against 2.266 ms for the FP8 keys in the same session.
+---
+ .../amd/test_gfx1250_step_build.py            | 23 ++++++++
+ .../amd/test_gfx1250_step_config.py           | 10 +++-
+ .../amd/test_gfx1250_step_records.py          | 54 +++++++++++++++++
+ .../amd/test_gfx1250_step_tables.py           | 33 +++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/config.py   | 10 ++--
+ .../amd/mono/gfx1250/kernels/compressor.py    | 15 ++++-
+ .../amd/mono/gfx1250/kernels/index_score.py   | 22 +++++--
+ .../deepseek_v41/amd/mono/gfx1250/records.py  | 58 +++++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 16 +++--
+ .../deepseek_v41/amd/mono/gfx1250/tables.py   | 32 ++++++++--
+ 10 files changed, 247 insertions(+), 26 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index c273010..0b64e30 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -90,6 +90,29 @@ def test_the_two_packed_formats_are_two_builds():
+         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
+ 
+ 
++@pytest.mark.parametrize("rank", [0, D.TP - 1])
++def test_the_mxfp4_index_keys_are_a_build_of_the_target_launch(rank):
++    """`index_fp4` over vLLM's caches: the scorer and the compressor address
++    aiter's natural-order MXFP4 keys (`index_score.fp4_row`). The draft launch
++    scores no index keys; the default build is unchanged."""
++    fp8 = launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=rank)[0])[0]
++    launch, _ = step.build(
++        C.ROWS_PER_REQ, rank, part="target", sources="test", NL=C.NL, ndr=C.NDR,
++        trd=C.SPEC_TOKENS, kv_rec="fp8", index_fp4=True,
++    )
++    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++    (fp4,) = launcher_code_objects(launch)
++    assert fp4 != fp8 and Q.code_object_target(fp4) == (C.ARCH, 32)
++    assert Q.scratch_bytes(fp4) <= SCRATCH_BOUND["target"]
++    draft, _ = step.build(
++        C.ROWS_PER_REQ, rank, part="draft", sources="test", NL=C.NL, ndr=C.NDR,
++        trd=C.SPEC_TOKENS, kv_rec="fp8", index_fp4=True,
++    )
++    draft(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++    assert launcher_code_objects(draft) == launcher_code_objects(build(C.ROWS_PER_REQ, "draft", rank=rank)[0])
++    assert launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=rank)[0])[0] == fp8
++
++
+ def test_the_routed_up_gate_activations_are_a_build_switch():
+     """`ug_fp4=False` keeps MXFP8 activations in the target's routed up / gate
+     GEMM (ROCm/ATOM #4542 reads MXFP4 there); the draft launch has no such path."""
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+index e85e4ea..d610cd5 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_config.py
+@@ -104,6 +104,14 @@ def test_real_verification_forces_nothing():
+     assert C.forced_acceptance(None) is None
+ 
+ 
++@pytest.mark.parametrize("dtype", [None, "auto", "fp8", "mxfp4"])
++def test_both_indexer_key_formats_are_served(dtype):
++    """FP8 rows, or with "mxfp4" the MXFP4 keys the `index_fp4` build scores."""
++    cfg = vllm_config()
++    cfg.attention_config.indexer_kv_dtype = dtype
++    assert C.config_refusal(cfg, text_config()) is None
++
++
+ @pytest.mark.parametrize(
+     "path, value, why",
+     [
+@@ -115,7 +123,7 @@ def test_real_verification_forces_nothing():
+         ("parallel_config.enable_batch_sharded_sampling", True, "batch-sharded"),
+         ("cache_config.cache_dtype", "fp8_e4m3", "KV cache dtype fp8_e4m3"),
+         ("cache_config.cache_dtype", "bfloat16", "KV cache dtype bfloat16"),
+-        ("attention_config.indexer_kv_dtype", "mxfp4", "indexer cache dtype mxfp4"),
++        ("attention_config.indexer_kv_dtype", "bf16", "indexer cache dtype bf16"),
+         ("attention_config.indexer_sparse_logits", True, "indexer_sparse_logits"),
+         ("kernel_config.moe_backend", "aiter_triton_mxfp4_mxfp4", "MoE backend"),
+         ("speculative_config", None, "speculative method None"),
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+index 709b2e9..a05acc0 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_records.py
+@@ -138,6 +138,60 @@ def test_record_and_index_addresses_are_vllms():
+         assert seen == set(range(keys * 128))  # a block's keys tile its value bytes
+ 
+ 
++def mxfp4_reference(key):
++    """An MXFP4 key by the format's definition (log2 and the E2M1 grid), not by
++    the kernel's bit steps: a 32-dim group's scale 2^ceil(log2(amax / 6)), then
++    each value to the nearest E2M1 magnitude."""
++    grid = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
++    groups = np.asarray(key, dtype=np.float64).reshape(4, 32)
++    amax = np.maximum(np.abs(groups).max(axis=1), 6.0 * 2.0**-126)
++    codes = np.ceil(np.log2(amax / 6.0)).astype(np.int64) + 127
++    scaled = groups / np.exp2(codes - 127.0)[:, None]
++    nib = np.abs(np.abs(scaled)[..., None] - grid).argmin(-1) | ((scaled < 0) << 3)
++    nib = nib.reshape(64, 2)
++    return (nib[:, 0] | (nib[:, 1] << 4)).astype(np.uint8), codes.astype(np.uint8)
++
++
++def test_an_mxfp4_index_key_is_the_formats():
++    """`encode_index_fp4` (the kernel's `mxfp4_code` / `mxfp4_mul` / `fp4_lane4`
++    steps; aiter's `k_norm_rope_mxfp4_cache` writes the same bytes, checked on a
++    GPU) against the format's definition."""
++    rng = np.random.default_rng(3)
++    for _ in range(300):
++        key = (rng.normal(0, 1, 128) * np.repeat(np.exp2(rng.integers(-20, 20, 4)), 32)).astype(np.float32)
++        key[rng.random(128) < 0.05] = 0.0
++        values, codes = R.encode_index_fp4(key)
++        want_values, want_codes = mxfp4_reference(key)
++        np.testing.assert_array_equal(codes, want_codes)
++        np.testing.assert_array_equal(values, want_values)
++        decoded = R.decode_index_fp4(values, codes)
++        step = np.repeat(np.exp2(codes.astype(np.float64) - 127), 32)
++        # the E2M1 grid's widest gap is 4 .. 6: half of it, in the group's scale
++        assert (np.abs(decoded - key) <= step).all()
++        # no value saturates: the scale is the smallest power of two >= amax / 6
++        assert (np.abs(decoded) <= 6 * step).all()
++        # what the scorer reads is exact in bf16 and in e4m3 under one power-of-two scale (vLLM's FP8 scorers read
++        # the key through that conversion)
++        np.testing.assert_array_equal(bf16(decoded), decoded)
++    zero = R.encode_index_fp4(np.zeros(128, np.float32))
++    assert not zero[0].any() and (R.decode_index_fp4(*zero) == 0).all()
++
++
++def test_an_mxfp4_index_key_is_addressed_as_aiter_writes_it():
++    for keys in (32, 64, 128):
++        seen = set()
++        for slot in range(2 * keys):
++            block, values, codes = R.index_fp4_offsets(slot, keys)
++            p = slot % keys
++            # aiter's natural order: a block's keys' 64-byte rows, then their 4 codes each
++            assert (block, values, codes) == (slot // keys, p * 64, keys * 64 + p * 4)
++            if block == 0:
++                seen.update(range(values, values + 64))
++                seen.update(range(codes, codes + 4))
++        assert seen == set(range(keys * R.INDEX_FP4_ROW_BYTES))  # a block's keys tile its bytes
++    assert R.INDEX_FP4_ROW_BYTES == 68
++
++
+ def test_windows_are_vllms():
+     for pos in (0, 1, 126, 127, 128, 129, 5000):
+         first, length = R.window(pos)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+index 62aab09..2b4a5b6 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_tables.py
+@@ -37,8 +37,11 @@ def cache(records, record):
+     return NS(kv_cache=torch.zeros(BLOCKS, records, record, dtype=torch.uint8))
+ 
+ 
+-def model(kv_rec="fp4", main_records=64):
+-    index = {s: NS(k_cache=cache(main_records, TB.INDEX_RECORD)) for s in KV_SOURCES}
++def model(kv_rec="fp4", main_records=64, index_fp4=False):
++    record = TB.INDEX_RECORD_FP4 if index_fp4 else TB.INDEX_RECORD
++    index = {s: NS(k_cache=cache(main_records, record)) for s in KV_SOURCES}
++    for source in index.values():
++        source.k_cache.rocm_natural_mxfp4 = index_fp4
+     layers = []
+     for i in range(NL + NDR):
+         target = i < NL
+@@ -103,9 +106,9 @@ def scratch():
+     return {k: small(ES.NSLOT * ES.LW * 8 if k == "englook" else 64) for k in names}
+ 
+ 
+-def tables(target, draft, kv_rec="fp4"):
++def tables(target, draft, kv_rec="fp4", index_fp4=False):
+     return TB.StepTables(K, target, NS(), draft, CONFIG, scratch(), [0x1000 * (r + 1) for r in range(D.TP)],
+-                         0, None, kv_rec, "flydsl", 0)
++                         0, None, kv_rec, "flydsl", 0, index_fp4=index_fp4)
+ 
+ 
+ def block_tables(words=8):
+@@ -169,6 +172,28 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
+         assert row(t, entry)["lflags"] == 0
+ 
+ 
++def test_an_mxfp4_indexer_cache_is_bound_for_an_index_fp4_build(stub_weights):
++    """`indexer_kv_dtype="mxfp4"` on gfx1250: 68-byte keys in aiter's natural
++    order. The rows carry the same block geometry as for the FP8 tiles (the
++    kernel's `fp4_row` addresses a key from `iplane`, `istr` and `msh`)."""
++    target, draft = model("fp8", index_fp4=True)
++    assert TB.index_keys_fp4(target) and not TB.index_keys_fp4(model("fp8")[0])
++    t = tables(target, draft, "fp8", index_fp4=True)
++    r2, a2 = row(t, 2), target.layers[2].attn
++    assert r2["iplane"] == r2["cplane"] == a2.indexer.k_cache.kv_cache.data_ptr()
++    assert (r2["istr"], r2["irpp"], r2["cprow"], r2["crpp"]) == (64 * TB.INDEX_RECORD_FP4, 64, 64, 64)
++    assert r2["iscale"] == 0 and r2["msh"] == 6  # no separate scale plane: the codes follow a block's rows
++    assert TB.INDEX_RECORD_FP4 == 68
++    # a build and a cache of two formats are refused, either way round
++    with pytest.raises(TB.MonoUnsupported, match="132-byte records"):
++        tables(target, draft, "fp8")
++    with pytest.raises(TB.MonoUnsupported, match="68-byte records"):
++        tables(*model("fp8"), "fp8", index_fp4=True)
++    target.layers[8].attn.indexer.k_cache.rocm_natural_mxfp4 = False
++    with pytest.raises(TB.MonoUnsupported, match="two formats"):
++        TB.index_keys_fp4(target)
++
++
+ def test_a_step_binds_its_block_tables_once(stub_weights):
+     target, draft = model()
+     t = tables(target, draft)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+index f93c458..f82bdab 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/config.py
+@@ -40,9 +40,11 @@ ARCH = "gfx1250"
+ KV_CACHE_DTYPES = ("auto", "fp8", "fp8_ds_mla", "nvfp4_ds_mla")
+ """`--kv-cache-dtype` values the step is built for: those that resolve to the
+ `fp8_ds_mla` record on ROCm, and the `nvfp4_ds_mla` family."""
+-INDEXER_KV_DTYPES = (None, "auto", "fp8")
+-"""Indexer cache dtypes that are FP8 rows on gfx1250 ("auto" resolves to them;
+-the binding checks the cache's 132-byte rows)."""
++INDEXER_KV_DTYPES = (None, "auto", "fp8", "mxfp4")
++"""Indexer cache dtypes the step is built for: FP8 rows ("auto" resolves to
++them; 132-byte rows) and, with "mxfp4", MXFP4 keys in aiter's natural order
++(68-byte rows), which the `index_fp4` build scores. The binding checks the
++cache's rows (`tables.index_keys_fp4`)."""
+ MOE_BACKEND = "aiter_flydsl_mxfp4_bf16"
+ """AITER's FlyDSL MXFP4 experts: gate/up-interleaved, shuffled w13, the layout
+ the step reads in place."""
+@@ -202,7 +204,7 @@ def config_refusal(vllm_config: Any, text_config: Any) -> str | None:
+         (
+             attention.indexer_kv_dtype in INDEXER_KV_DTYPES,
+             f"indexer cache dtype {attention.indexer_kv_dtype} (the step reads FP8 "
+-            "index rows)",
++            "or MXFP4 index rows)",
+         ),
+         (
+             not attention.indexer_sparse_logits,
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
+index 8e0acfb..559e1a4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/compressor.py
+@@ -438,10 +438,21 @@ def stage_crow(c, r1):
+                 word4 = h16 | (I32(h16.shuffle_xor(1, 32)) << 16)   # (even lanes: their pair's 4 bytes)
+                 sw = (hx.lane_gather(code4, I32(0)) | (hx.lane_gather(code4, I32(8)) << 8)
+                       | (hx.lane_gather(code4, I32(16)) << 16) | (hx.lane_gather(code4, I32(24)) << 24))
++                if fx.const_expr(kv_rec_of(c)):
++                    # vLLM's MXFP4 indexer K cache (aiter's natural order, rocm_natural_mxfp4_indexer_k_store): the
++                    # key's block at cplane + block * istr, its keys' 64-byte rows first (at 64 p), then their 4 codes
++                    # each (at 64 crpp + 4 p); index_score.fp4_row reads it
++                    koff = row % c["crpp"]
++                    kblk = c["cplane"] + i64(phys2) * c["istr"]
++                    krow = kblk + i64(koff * 64)
++                    kcodes = kblk + i64(c["crpp"] * 64 + koff * 4)
++                else:
++                    krow = c["cplane"] + flat * 64
++                    kcodes = c["cscale"] + flat * 4
+                 if l % 2 == 0:
+-                    c["stx"](c["cplane"] + flat * 64 + i64((l // 2) * 4), word4)
++                    c["stx"](krow + i64((l // 2) * 4), word4)
+                 if l == 0:
+-                    c["stx"](c["cscale"] + flat * 4, sw)
++                    c["stx"](kcodes, sw)
+             elif fx.const_expr(kv_rec_of(c)):
+                 # vLLM's indexer K cache (indexer_k_norm_rope_store, ROCm tiles): the key's block at cplane + block *
+                 # istr, 16-key x 16-dim value tiles (dims 16 j .. of key p at (p // 16) 2048 + 256 j + 16 (p % 16)),
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
+index 798ebd4..b76ceda 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
+@@ -100,15 +100,29 @@ def fp8_key(c, flat, l):
+     return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), ks
+ 
+ 
++def fp4_row(c, flat):
++    """(plain python) FP4 key row flat: the address of its 64 value bytes and of its 4 E8M0 codes. The product's
++    natural plane: the rows at iplane + 64 flat, the codes at iscale + 4 flat. vLLM's MXFP4 indexer K cache (kv_rec
++    builds; aiter's natural order, rocm_natural_mxfp4_indexer_k_store): flat = block * rpp + p, a block of
++    rpp = 1 << msh keys at iplane + block * istr, its keys' rows first (at 64 p), then their codes (at 64 rpp + 4 p)."""
++    if kv_rec_of(c):
++        f = I32(flat)
++        sh = c["msh"]
++        off = f & ((I32(1) << sh) - 1)
++        kbase = c["iplane"] + i64(f >> sh) * c["istr"]
++        return kbase + i64(off * 64), kbase + i64((I32(64) << sh) + off * 4)
++    return c["iplane"] + flat * 64, c["iscale"] + flat * 4
++
++
+ def fp4_key(c, flat, l):
+     """FP4 natural plane: key row flat's B operand (lane l: K blocks l // 16 and l // 16 + 2, 16 B each) and its
+     4 E8M0 codes (one dword)."""
+-    row = c["iplane"] + flat * 64
++    row, codes = fp4_row(c, flat)
+     k0 = hx.gload(row + i64((l // 16) * 16), I32, 4)
+     k1 = hx.gload(row + i64(32 + (l // 16) * 16), I32, 4)
+     z = I32(0)
+     kv = fx.Vector.from_elements([k0[e] for e in range(4)] + [k1[e] for e in range(4)] + [z] * 8, I32)
+-    return kv, hx.gload(c["iscale"] + flat * 4, I32)
++    return kv, hx.gload(codes, I32)
+ 
+ 
+ def fp4_score(sm, k, l, kv, ksc, rel_q=None, qb=None):
+@@ -248,9 +262,9 @@ def rx_prefill(c):
+ def _tqa_key(c, flat, l):
+     """(tqany) fp4_key's loads, unpacked: key row flat's two 16-B halves (lane l: K blocks l // 16, l // 16 + 2) and its
+     E8M0 code dword (the loop carries these 9 VGPRs, not the 16-lane operand with its 8 zeros)."""
+-    row = c["iplane"] + flat * 64
++    row, codes = fp4_row(c, flat)
+     return (hx.gload(row + i64((l // 16) * 16), I32, 4), hx.gload(row + i64(32 + (l // 16) * 16), I32, 4),
+-            hx.gload(c["iscale"] + flat * 4, I32))
++            hx.gload(codes, I32))
+ 
+ 
+ def _tqa_score_pipe(sm, k, l, kh, nxt):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+index 4f2c3ad..7796b9a 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/records.py
+@@ -19,6 +19,8 @@ decodes what a step wrote.
+   dims, the even dim in a byte's low nibble, then an e4m3 scale a 16 dims).
+ - The FP8 indexer K cache (`[blocks, keys, 132]` uint8): a block's keys as
+   16-key x 16-dim value tiles, then an fp32 power-of-two scale a key.
++- The MXFP4 indexer K cache (`[blocks, keys, 68]` uint8, `index_fp4` builds):
++  a block's keys' 64 E2M1 bytes in key order, then 4 UE8M0 codes a key.
+ - The compressor state cache (`[blocks, RING, 1024]` fp32): a request's ring,
+   row `position % RING` holding that position's raw kv and score.
+ """
+@@ -224,3 +226,59 @@ def decode_main_fp4(record: np.ndarray) -> np.ndarray:
+     values = np.stack([e2m1_decode(packed & 0xF), e2m1_decode(packed >> 4)], axis=1)
+     scale = e4m3_decode(record[256:MAIN_FP4], np.full(32, 127))
+     return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
++
++
++# ---- the MXFP4 indexer K cache (index_fp4 builds) ----------------------------
++# vLLM's MXFP4 indexer K cache on gfx1250 (`[blocks, keys, 68]` uint8, aiter's
++# natural order, `rocm_natural_mxfp4_indexer_k_store`): a block's keys' 64
++# value bytes in key order, then their 4 UE8M0 codes each. A key's 128 dims are
++# E2M1 (dims 2 b and 2 b + 1 in value byte b, the even dim the low nibble),
++# scaled a 32-dim group by a UE8M0 code (code j: dims 32 j .. 32 j + 31). The
++# step reads and writes it in place (`kernels/index_score.fp4_row`,
++# `kernels/compressor`).
++INDEX_FP4_PAYLOAD = INDEX_DIM // 2  # 64 bytes: 128 E2M1 nibbles, two a byte
++INDEX_FP4_SCALE = INDEX_DIM // 32  # 4 UE8M0 codes, one a 32-dim group
++INDEX_FP4_ROW_BYTES = INDEX_FP4_PAYLOAD + INDEX_FP4_SCALE
++FP4_MIN_AMAX = _f32(6.0) * _f32(2.0) ** _f32(-126)  # `device.FP4_MIN_AMAX`
++
++
++def index_fp4_offsets(slot: int, keys: int) -> tuple[int, int, int]:
++    """`(block, value offset, codes offset)` of key `slot` of an MXFP4 indexer
++    K cache whose blocks hold `keys` keys: byte offsets from the block's start
++    of the key's 64 value bytes and of its 4 codes."""
++    off = slot % keys
++    return slot // keys, off * INDEX_FP4_PAYLOAD, keys * INDEX_FP4_PAYLOAD + off * INDEX_FP4_SCALE
++
++
++def mxfp4_code(amax: np.ndarray) -> np.ndarray:
++    """The UE8M0 code of a 32-wide group of largest magnitude `amax`: the biased
++    exponent of the smallest power of two >= max(amax, 6 * 2^-126) / 6, by the
++    kernel's integer steps (`device.mxfp4_code`)."""
++    r = (np.maximum(np.asarray(amax, _f32), FP4_MIN_AMAX) * _f32(1.0 / 6.0)).astype(_f32)
++    bits = r.view(np.int32)
++    return ((bits + np.int32(0x7FFFFF)) >> 23).astype(np.int32)
++
++
++def encode_index_fp4(key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    """`(values [64] uint8, codes [4] uint8)` of an index key `[128]` fp32: a
++    32-dim group's UE8M0 code, then E2M1 of its dims times `2^(127 - code)`
++    (`device.mxfp4_code` / `mxfp4_mul`, `fp4_lane4`; aiter's
++    `k_norm_rope_mxfp4_cache` writes the same bytes)."""
++    blocks = np.asarray(key, dtype=_f32).reshape(INDEX_FP4_SCALE, 32)
++    codes = mxfp4_code(np.abs(blocks).max(axis=1))
++    mul = ((np.int32(254) - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
++    nib = e2m1_encode((blocks * mul[:, None]).astype(_f32).reshape(INDEX_DIM))
++    nib = nib.reshape(INDEX_FP4_PAYLOAD, 2)
++    return (nib[:, 0] | (nib[:, 1] << 4)).astype(np.uint8), codes.astype(np.uint8)
++
++
++def decode_index_fp4(payload: np.ndarray, scale: np.ndarray) -> np.ndarray:
++    """The 128 dims of an index key as fp32: each E2M1 nibble times `2^(code - 127)`
++    of its 32-dim group."""
++    payload = np.asarray(payload, dtype=np.uint8)
++    nib = np.empty(INDEX_DIM, dtype=np.uint8)
++    nib[0::2] = payload & 0xF
++    nib[1::2] = payload >> 4
++    values = e2m1_decode(nib).reshape(INDEX_FP4_SCALE, 32)
++    mul = (np.asarray(scale, np.uint8).astype(np.uint32) << np.uint32(23)).view(_f32)
++    return (values * mul[:, None]).reshape(INDEX_DIM).astype(_f32)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 8f0749c..1ded834 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -54,7 +54,7 @@ from .config import ROWS_PER_REQ, TP, admission_refusal
+ from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
+ from .kernels import dims as D
+ from .numa_opt_out import opt_out_of_numa_balancing
+-from .tables import StepTables, group_agree
++from .tables import StepTables, group_agree, index_keys_fp4
+ from .weights import MonoUnsupported
+ 
+ logger = init_logger(__name__)
+@@ -386,6 +386,8 @@ class StepRunner:
+         if M.ES.NGR != NGRAM:
+             raise MonoUnsupported(f"Engram n-grams of {M.ES.NGR} tokens")
+         self.kv_rec = kv_rec
++        # the index keys the build scores and writes: MXFP4 (the caches of indexer_kv_dtype="mxfp4") or vLLM's FP8 tiles
++        self.index_fp4 = index_keys_fp4(target)
+         self.softmax_scale = float(target.layers[0].attn.scale)
+         self.draft_rope = draft.layers[0].attn.rotary_emb.cos_sin_cache
+         self.scratch = {
+@@ -463,7 +465,7 @@ class StepRunner:
+         self.tables = StepTables(
+             self.K, target, lm_head, draft, text_config, self.scratch, self.recv, self.rank,
+             group.device_group, kv_rec, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16, noise_token_id,
+-            cpu_group=self.cpu_group,
++            cpu_group=self.cpu_group, index_fp4=self.index_fp4,
+         )
+         self.sampling = SamplingRows(forced)
+         # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
+@@ -487,9 +489,11 @@ class StepRunner:
+         self.launchers = self._build()
+         self._fast: list = [None, None, None, None]
+         logger.info(
+-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, routed up/gate activations %s%s%s (rank %d)",
++            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, index keys %s, "
++            "routed up/gate activations %s%s%s (rank %d)",
+             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
+-            nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
++            nbytes / 2**20, kv_rec, "mxfp4" if self.index_fp4 else "fp8", ug_act,
++            "" if forced is None else f", forced acceptance {forced}",
+             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
+             + (", draft launch stamps (a measurement build)" if self._gap else "")
+             + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
+@@ -507,8 +511,8 @@ class StepRunner:
+         M = self.K["step"]
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+-                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap,
+-                    layer_stamps=self._layer_stamps)
++                    sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
++                    draft_stamps=self._gap, layer_stamps=self._layer_stamps)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+index 593c66c..19e2af6 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/tables.py
+@@ -18,9 +18,10 @@ bound by `bind_step`, which refills the device tables only when an address or
+ a stride changed.
+ 
+ The kernel is built with `kv_rec` (`step.build`): "fp8" for vLLM's fp8_ds_mla
+-caches, "fp4" for its nvfp4_ds_mla family. A cache of another record, an
+-unaligned base or stride, or a block size that is not a power of two raises
+-`MonoUnsupported`.
++caches, "fp4" for its nvfp4_ds_mla family; and with `index_fp4` for an MXFP4
++indexer K cache (`index_keys_fp4`), else for vLLM's FP8 one. A cache of another
++record, an unaligned base or stride, or a block size that is not a power of
++two raises `MonoUnsupported`.
+ """
+ 
+ from dataclasses import dataclass
+@@ -48,6 +49,7 @@ ENGRAM_ROW = 256  # an Engram table row's FP8 bytes (a UE8M0 scale a 32 of them
+ WINDOW_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_WIN_V41}
+ MAIN_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_MAIN_FP4}
+ INDEX_RECORD = D.INDEX_DIM + 4  # an FP8 index key and its fp32 scale
++INDEX_RECORD_FP4 = D.INDEX_DIM // 2 + D.INDEX_DIM // 32  # an MXFP4 index key: its E2M1 bytes and 4 UE8M0 codes
+ ALIGN = 16  # the kernel's widest store into a cache
+ # row entries that are 0 when a layer has none: the values, and the pointers
+ # the kernel tests (a non-zero `ibat` runs the scorer) or never reads there
+@@ -162,6 +164,21 @@ def cache_view(cache: torch.Tensor, record: int, what: str) -> tuple[int, int, i
+     return ptr, stride, cache.shape[1]
+ 
+ 
++def index_keys_fp4(target) -> bool:
++    """Whether the target's indexer K caches hold MXFP4 keys in aiter's natural
++    order (`indexer_kv_dtype="mxfp4"` on gfx1250: the cache layers'
++    `rocm_natural_mxfp4`), which `step.build(index_fp4=True)` scores and
++    writes; False for vLLM's FP8 tiles. Caches of both kinds are refused."""
++    kinds = {
++        bool(getattr(b.attn.indexer.k_cache, "rocm_natural_mxfp4", False))
++        for b in target.layers
++        if getattr(b.attn, "indexer", None) is not None and b.attn.indexer.k_cache is not None
++    }
++    if len(kinds) > 1:
++        raise MonoUnsupported("indexer K caches of two formats")
++    return kinds == {True}
++
++
+ def table_view(table: torch.Tensor, what: str) -> tuple[int, int]:
+     """`(address, words a request)` of an int32 block table `[requests, blocks]`."""
+     if table.dtype != torch.int32 or table.ndim != 2 or table.stride(1) != 1:
+@@ -208,15 +225,17 @@ class StepTables:
+             what differs between ranks (cache addresses and strides) are
+             agreed over it before the first collective gather, so every rank
+             raises or none does.
++        index_fp4: the build's index key format (`index_keys_fp4`).
+     """
+ 
+     def __init__(
+         self, K, target, lm_head, draft, text_config, scratch, recv, rank, tp_group,
+-        kv_rec, flydsl_backend, noise_token_id, cpu_group=None,
++        kv_rec, flydsl_backend, noise_token_id, cpu_group=None, index_fp4=False,
+     ) -> None:
+         M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
+         self.M, self.ST, self.CX = M, ST, CX
+         self.kv_rec, self.recv, self.rank = kv_rec, list(recv), rank
++        self.index_fp4 = bool(index_fp4)
+         dev = next(iter(scratch.values())).device
+         self.dev = dev
+         why = None
+@@ -470,7 +489,10 @@ class StepTables:
+             a = self.layers[i].attn
+             ptr, stride, n = cache_view(a.kv_cache, MAIN_RECORD[kv_rec], f"layer {i} compressed cache")
+             caches["main"][i] = (ptr, stride, _log2(n, f"layer {i} compressed records a block"))
+-            iptr, istride, keys = cache_view(a.indexer.k_cache.kv_cache, INDEX_RECORD, f"layer {i} indexer cache")
++            iptr, istride, keys = cache_view(
++                a.indexer.k_cache.kv_cache, INDEX_RECORD_FP4 if self.index_fp4 else INDEX_RECORD,
++                f"layer {i} indexer cache",
++            )
+             if keys != n or keys % 16:
+                 raise MonoUnsupported(f"layer {i} indexer cache blocks of {keys} keys ({n} records)")
+             caches["index"][i] = (iptr, istride, keys)
+-- 
+2.43.0
+

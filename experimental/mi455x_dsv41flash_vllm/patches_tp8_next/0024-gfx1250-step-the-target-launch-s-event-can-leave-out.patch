@@ -1,0 +1,189 @@
+From bf9ddb0a99f41cfed13481996eb029d1e028a3fe Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:28:29 +0000
+Subject: [PATCH 24/24] gfx1250 step: the target launch's event can leave out
+ HIP's system-scope fence (VLLM_DSV41_MONO_NOFENCE_EVENT=1)
+
+The event recorded behind each target launch orders GPU work only: the output
+stream's read of the kernel's output slot waits on it. As a torch event it is a
+default HIP event, whose completion performs a system-scope memory fence: the
+GPU's caches are written back and invalidated, and the draft launch issued
+right behind the target launch starts on that.
+
+With the switch the event is created with hipEventDisableTiming |
+hipEventDisableSystemFence (runner.NoFenceEvent, through the HIP runtime torch
+itself loaded: the image holds more than one libamdhip64). What the host reads
+of a step it still reads behind vLLM's copies and the runner's other events,
+which keep their fences. SGLang's gfx1250 step (sgl-amd-mono dsv41-gfx1250-mono)
+runs with the same event.
+
+Off by default: not measured here yet. A HIP runtime that cannot create the
+event leaves torch's, with a warning.
+---
+ .../amd/test_gfx1250_step_runner.py           | 50 +++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 70 ++++++++++++++++++-
+ 2 files changed, 119 insertions(+), 1 deletion(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index fb5977a..62d2c2a 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -299,3 +299,53 @@ def test_a_refused_numa_opt_out_only_warns(tmp_path, monkeypatch):
+     switch.write_text("1\n")
+     monkeypatch.setattr(N, "NUMA_BALANCING", str(switch))
+     assert not N.opt_out_of_numa_balancing(lambda number, *args: -1, "x86_64")  # EPERM without CAP_SYS_NICE
++
++
++class FakeHip:
++    """A HIP runtime that records its calls; `fail` names the call that returns an error."""
++
++    def __init__(self, fail=None):
++        self.calls, self.fail = [], fail
++
++    def __getattr__(self, name):
++        def call(*args):
++            self.calls.append((name, args))
++            return 1 if name == self.fail else 0
++
++        return call
++
++
++def test_the_no_fence_event_is_a_hip_event_without_the_system_fence():
++    hip, stream = FakeHip(), NS(cuda_stream=0x1234)
++    event = R.NoFenceEvent(hip)
++    name, (_, flags) = hip.calls[0]
++    # hipEventDisableTiming | hipEventDisableSystemFence
++    assert name == "hipEventCreateWithFlags" and flags.value == 0x20000002
++    event.record(stream)
++    event.wait(stream)  # what torch's `Stream.wait_event(event)` calls
++    event.synchronize()
++    assert [n for n, _ in hip.calls[1:]] == ["hipEventRecord", "hipStreamWaitEvent", "hipEventSynchronize"]
++    # hipEventRecord(event, stream); hipStreamWaitEvent(stream, event, 0)
++    assert hip.calls[1][1][1].value == 0x1234
++    assert hip.calls[2][1][0].value == 0x1234 and hip.calls[2][1][2].value == 0
++    del event
++    assert hip.calls[-1][0] == "hipEventDestroy"
++    with pytest.raises(RuntimeError, match="hipEventRecord failed"):
++        R.NoFenceEvent(FakeHip(fail="hipEventRecord")).record(stream)
++
++
++def test_the_target_event_is_torchs_unless_the_switch_is_on(monkeypatch):
++    monkeypatch.setattr(R.torch.cuda, "Event", lambda: "torch event")
++    assert R.target_event({}, 0) == "torch event"
++    assert R.target_event({R.NOFENCE_ENV: "0"}, 0) == "torch event"
++    monkeypatch.setattr(R, "hip_runtime", FakeHip)
++    assert isinstance(R.target_event({R.NOFENCE_ENV: "1"}, 0), R.NoFenceEvent)
++    # a HIP runtime that cannot create one: torch's event, and a warning
++
++    def no_runtime():
++        raise OSError("none mapped")
++
++    monkeypatch.setattr(R, "hip_runtime", no_runtime)
++    assert R.target_event({R.NOFENCE_ENV: "1"}, 0) == "torch event"
++    monkeypatch.setattr(R, "hip_runtime", lambda: FakeHip(fail="hipEventCreateWithFlags"))
++    assert R.target_event({R.NOFENCE_ENV: "1"}, 0) == "torch event"
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 1ded834..7d795fa 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -40,6 +40,7 @@ diagnostic mode: the step's outputs no longer overlap the draft launch.
+ """
+ 
+ import contextlib
++import ctypes
+ import importlib
+ import os
+ import time
+@@ -83,6 +84,12 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
+ # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
+ # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
+ GAP_ENV = "VLLM_DSV41_MONO_GAP"
++# "1": the event recorded behind the target launch is a HIP event without the system-scope memory fence
++# (`NoFenceEvent`): when it completes, the GPU's caches are not written back and invalidated, which the draft launch
++# issued right behind it would otherwise start on. Only GPU work waits on that event (the output stream's read of the
++# kernel's output slot); what the host reads of a step it reads behind vLLM's copies and this runner's other events.
++# Off unless "1" (SGLang's gfx1250 step runs with it; not yet measured here).
++NOFENCE_ENV = "VLLM_DSV41_MONO_NOFENCE_EVENT"
+ # A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -315,6 +322,67 @@ class StepStats:
+         return line
+ 
+ 
++def hip_runtime():
++    """The HIP runtime torch runs on in this process, by the path it is mapped from. An image can hold several
++    copies of libamdhip64, and one loaded by name would be another runtime: its events would mean nothing to
++    torch's streams."""
++    with open("/proc/self/maps") as maps:
++        paths = sorted({line.split()[-1] for line in maps if "libamdhip64" in line})
++    if len(paths) != 1:
++        raise OSError(f"the HIP runtime of this process: {paths or 'none mapped'}")
++    return ctypes.CDLL(paths[0])
++
++
++class NoFenceEvent:
++    """A HIP event that orders GPU work only, with `torch.cuda.Event`'s methods (`Stream.wait_event` takes it):
++    created with hipEventDisableTiming | hipEventDisableSystemFence, so that its completion performs no system-scope
++    memory fence. Nothing the host reads may depend on it alone."""
++
++    FLAGS = 0x2 | 0x20000000  # hipEventDisableTiming | hipEventDisableSystemFence (hip_runtime_api.h)
++
++    def __init__(self, hip=None) -> None:
++        self._hip = hip_runtime() if hip is None else hip
++        self._event = ctypes.c_void_p()
++        self._live = False
++        self._call("hipEventCreateWithFlags", ctypes.byref(self._event), ctypes.c_uint(self.FLAGS))
++        self._live = True
++
++    def _call(self, name: str, *args) -> None:
++        code = getattr(self._hip, name)(*args)
++        if code != 0:
++            raise RuntimeError(f"{name} failed: hipError_t {code}")
++
++    def record(self, stream=None) -> None:
++        stream = torch.cuda.current_stream() if stream is None else stream
++        self._call("hipEventRecord", self._event, ctypes.c_void_p(stream.cuda_stream))
++
++    def wait(self, stream=None) -> None:
++        stream = torch.cuda.current_stream() if stream is None else stream
++        self._call("hipStreamWaitEvent", ctypes.c_void_p(stream.cuda_stream), self._event, ctypes.c_uint(0))
++
++    def synchronize(self) -> None:
++        self._call("hipEventSynchronize", self._event)
++
++    def __del__(self) -> None:
++        if getattr(self, "_live", False):
++            self._live = False
++            self._hip.hipEventDestroy(self._event)
++
++
++def target_event(environ, rank: int):
++    """The event recorded behind each target launch: `NoFenceEvent` with `NOFENCE_ENV`=1 where this HIP runtime
++    creates one, else torch's (said in the log: the switch then changes nothing)."""
++    if environ.get(NOFENCE_ENV, "0") != "1":
++        return torch.cuda.Event()
++    try:
++        event = NoFenceEvent()
++    except (OSError, AttributeError, RuntimeError) as err:
++        logger.warning("gfx1250 step: %s=1, but no such event here (%s): torch's event (rank %d)", NOFENCE_ENV, err, rank)
++        return torch.cuda.Event()
++    logger.info("gfx1250 step: the target launch's event has no system-scope fence (rank %d)", rank)
++    return event
++
++
+ def open_timeline(prefix: str | None, rank: int):
+     """The rank's timeline file (line-buffered, with its header), or None
+     when `prefix` is unset or empty."""
+@@ -479,7 +547,7 @@ class StepRunner:
+         self._graph: tuple | None = None  # (key, {rotation: the step's CUDA graph})
+         self._seen = None
+         self._draft_pending: tuple | None = None  # the last step's draft launch arguments (`launch_draft`)
+-        self._ev_target = torch.cuda.Event()
++        self._ev_target = target_event(os.environ, self.rank)
+         self.verify_ready = torch.cuda.Event()
+         self.output_stream = torch.cuda.Stream()
+         self._timeline = open_timeline(os.environ.get(TIMELINE_ENV), self.rank)
+-- 
+2.43.0
+

@@ -9,14 +9,14 @@
 # Before each arm: waits for GPUs 0-3 at 0% use / 0% VRAM and sets the host settings (amdgpu no_system_mem_limit=Y,
 # numa_balancing=0, performance governor). Ends with a table of the arms.
 #
-#   tmux new -d -s c1run ./ab_fix_queue.sh                       # p7, then fix (~55 minutes)
+#   tmux new -d -s mi455x_test ./ab_fix_queue.sh                       # p7, then fix (~55 minutes)
 #   ARMS="p7 fix fix p7" ./ab_fix_queue.sh                       # both twice: the target launch varies ~0.03 ms a server start
 #   ARMS="fix both" ./ab_fix_queue.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARMS=${ARMS:-p7 fix}
 AB=${AB:-$HERE/runs/ab_fix_$(date +%m%d_%H%M)}
-NAME=${NAME:-c1run}   # the container's name
+NAME=${NAME:-mi455x_test}   # the container's name
 mkdir -p "$AB"
 exec > >(tee -a "$AB/queue.log") 2>&1
 
