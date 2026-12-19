@@ -91,6 +91,7 @@ case ${1:-} in
     ;;
   stop)
     since=$(date '+%F %T')
+    date +%s > "$HERE/runs/tp8/last_stop_begin"   # (tp8_next_queue.sh: a docker kill of the container before this is not ours)
     stop_one='docker exec '"$NAME"' pkill -TERM -f "vllm serve" 2>/dev/null; for _ in $(seq 60); do [ -z "$(docker ps -q -f name=^'"$NAME"'$)" ] && break; sleep 1; done; docker rm -f '"$NAME"' >/dev/null 2>&1; true'
     bash -c "$stop_one"
     $SSH "$stop_one"
