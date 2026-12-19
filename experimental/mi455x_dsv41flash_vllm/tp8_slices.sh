@@ -15,9 +15,10 @@
 #   mxfp4    (patches_tp8_next) profile with the MXFP4 indexer K cache (INDEX_DTYPE=mxfp4)
 #   nofence  (patches_tp8_next) hold with VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's
 #            system-scope fence)
-#   xcheck   (patches_tp8_wip_index_split, FP8 index keys) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects
-#            every row and compares each row's picks, as a set, with its owner's (logged with the step statistics)
-#   split    (patches_tp8_wip_index_split, FP8 index keys) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1
+#   xcheck   (patches_tp8_next + patches_tp8_wip) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects every
+#            row and compares each row's picks, as a set, with its owner's (logged with the step statistics)
+#   split    (patches_tp8_next + patches_tp8_wip) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1
+#            (both with INDEX_DTYPE's index keys: fp8 unless set)
 #
 #   tmux new -d -s mi455x_test "ARMS='both profile' ./tp8_slices.sh"
 set -uo pipefail
@@ -29,7 +30,7 @@ AB=${AB:-$HERE/runs/tp8/slices_$(date -u +%m%d_%H%M)}
 PEER=${PEER:-ctheliosr-1b112-b09-1}
 NAME=${NAME:-mi455x_test}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
-WIP=$HERE/patches_tp8_wip_index_split
+WIP="$HERE/patches_tp8_next $HERE/patches_tp8_wip"
 mkdir -p "$AB"
 exec > >(tee -a "$AB/slices.log") 2>&1
 
@@ -54,8 +55,8 @@ for arm in $ARMS; do
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
     mxfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; next=1; index=mxfp4 ;;
     nofence) env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1 VLLM_DSV41_MONO_NOFENCE_EVENT=1"; next=1 ;;
-    xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1; next_dir=$WIP; index=fp8 ;;
-    split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1; next_dir=$WIP; index=fp8 ;;
+    xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1; next_dir=$WIP ;;
+    split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1; next_dir=$WIP ;;
     profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
     kvfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; kv=nvfp4_ds_mla ;;
     *) echo "unknown arm $arm"; continue ;;

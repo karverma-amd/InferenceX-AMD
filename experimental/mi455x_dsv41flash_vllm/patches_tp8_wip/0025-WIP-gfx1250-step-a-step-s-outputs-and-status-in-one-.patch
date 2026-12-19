@@ -1,0 +1,293 @@
+From a170e45c3f3ae13dbd4bef02bab82d50f572f695 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:09:20 +0000
+Subject: [PATCH 25/29] WIP gfx1250 step: a step's outputs and status in one
+ launch on its own stream (VLLM_DSV41_MONO_ONE_STREAM=1); not run on a GPU yet
+
+---
+ .../amd/test_gfx1250_step_runner.py           | 27 ++++++
+ .../deepseek_v41/amd/mono/gfx1250/epilogue.py | 95 +++++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 88 ++++++++++++++++-
+ 3 files changed, 207 insertions(+), 3 deletions(-)
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/epilogue.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 62d2c2a..5b32140 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -349,3 +349,30 @@ def test_the_target_event_is_torchs_unless_the_switch_is_on(monkeypatch):
+     assert R.target_event({R.NOFENCE_ENV: "1"}, 0) == "torch event"
+     monkeypatch.setattr(R, "hip_runtime", lambda: FakeHip(fail="hipEventCreateWithFlags"))
+     assert R.target_event({R.NOFENCE_ENV: "1"}, 0) == "torch event"
++
++
++def test_the_epilogue_takes_only_the_buffers_the_launch_reads():
++    """`epilogue.Epilogue` (`ONE_STREAM_ENV`): the output slot and what is
++    added to it, the STOP area and the stamps with page-locked copies of their
++    own lengths. The launch itself needs a device."""
++    from vllm.models.deepseek_v41.amd.mono.gfx1250.epilogue import Epilogue
++
++    def buffers(**change):
++        b = dict(
++            out_words=torch.zeros(120, dtype=torch.int32), out_plus=torch.zeros(120, dtype=torch.int64),
++            stop=torch.zeros(R.STOP_WORDS, dtype=torch.int32), stamps=torch.zeros(259, dtype=torch.int64),
++            stop_host=torch.zeros(R.STOP_WORDS, dtype=torch.int32), stamps_host=torch.zeros(259, dtype=torch.int64),
++        )
++        b.update(change)
++        return b
++
++    for change in (
++        dict(out_plus=torch.zeros(119, dtype=torch.int64)),  # not the slot's length
++        dict(out_words=torch.zeros(120, dtype=torch.int64)),  # the slot is int32
++        dict(stop=torch.zeros(12, dtype=torch.int32), stop_host=torch.zeros(12, dtype=torch.int32)),  # not a power of two
++        dict(stamps_host=torch.zeros(258, dtype=torch.int64)),
++        dict(),  # host copies that are not page-locked
++    ):
++        with pytest.raises(ValueError, match="epilogue"):
++            Epilogue(**buffers(**change))
++    assert R.STOP_WORDS & (R.STOP_WORDS - 1) == 0
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/epilogue.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/epilogue.py
+new file mode 100644
+index 0000000..f6a3754
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/epilogue.py
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The launch right behind a served step's target launch, on the step's own
++stream (`runner.ONE_STREAM_ENV`).
++
++It does in one launch what the side-stream path does in three (an add and two
++device-to-host copies, behind an event of the step's stream, with a second
++event the step's stream then waits on):
++
++- the kernel's output slot (int32: the tokens, then the verdict) widened into
++  the int64 tensor vLLM's `SamplerOutput` holds, with one added to the
++  accepted counts;
++- the launch's STOP area and stamps stored into page-locked host memory, which
++  the host reads at the next step behind the one event recorded after this
++  launch (`StepRunner._check_previous`).
++
++SGLang's gfx1250 step (sgl-amd-mono, `dspark_runtime._round_epilogue`) hands
++its round's results over the same way.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _epilogue_kernel(
++    out_ptr,  # int32 [WORDS]: the kernel's output slot
++    plus_ptr,  # int64 [WORDS]: one at the accepted counts, zero elsewhere
++    wide_ptr,  # int64 [WORDS]: the step's outputs for vLLM
++    stop_ptr,  # int32 [NSTOP]: the receive buffer's STOP area
++    stamps_ptr,  # int64 [NSTAMP]: the launch's stamps
++    stop_host_ptr,  # int32 [NSTOP], page-locked
++    stamps_host_ptr,  # int64 [NSTAMP], page-locked
++    WORDS: tl.constexpr,
++    WORDS_P2: tl.constexpr,
++    NSTOP: tl.constexpr,
++    NSTAMP: tl.constexpr,
++    NSTAMP_P2: tl.constexpr,
++):
++    w = tl.arange(0, WORDS_P2)
++    in_w = w < WORDS
++    out = tl.load(out_ptr + w, mask=in_w, other=0).to(tl.int64)
++    tl.store(wide_ptr + w, out + tl.load(plus_ptr + w, mask=in_w, other=0), mask=in_w)
++    s = tl.arange(0, NSTOP)
++    tl.store(stop_host_ptr + s, tl.load(stop_ptr + s))
++    t = tl.arange(0, NSTAMP_P2)
++    in_t = t < NSTAMP
++    tl.store(stamps_host_ptr + t, tl.load(stamps_ptr + t, mask=in_t, other=0), mask=in_t)
++
++
++class Epilogue:
++    """The epilogue launch over one runner's buffers.
++
++    Args:
++        out_words: the kernel's output slot, int32, on the device.
++        out_plus: int64 of the same length: what is added while widening.
++        stop: the receive buffer's STOP area, int32, a power of two of words.
++        stamps: the launch's stamps, int64, on the device.
++        stop_host, stamps_host: their page-locked host copies, the same
++            lengths and dtypes.
++    """
++
++    def __init__(self, out_words, out_plus, stop, stamps, stop_host, stamps_host) -> None:
++        if (
++            out_words.dtype != torch.int32
++            or out_plus.dtype != torch.int64
++            or out_words.numel() != out_plus.numel()
++            or stop.dtype != torch.int32
++            or stop_host.dtype != torch.int32
++            or stop.numel() != stop_host.numel()
++            or stop.numel() & (stop.numel() - 1)
++            or stamps.dtype != torch.int64
++            or stamps_host.dtype != torch.int64
++            or stamps.numel() != stamps_host.numel()
++            or not (stop_host.is_pinned() and stamps_host.is_pinned())
++        ):
++            raise ValueError("epilogue: the output slot, the STOP area or the stamps are not as the launch reads them")
++        self._fixed = (out_words, out_plus)
++        self._status = (stop, stamps, stop_host, stamps_host)
++        self._sizes = dict(
++            WORDS=out_words.numel(),
++            WORDS_P2=triton.next_power_of_2(out_words.numel()),
++            NSTOP=stop.numel(),
++            NSTAMP=stamps.numel(),
++            NSTAMP_P2=triton.next_power_of_2(stamps.numel()),
++        )
++
++    def launch(self) -> torch.Tensor:
++        """Issues the launch on the current stream; returns the widened
++        outputs, a new int64 tensor the launch fills."""
++        out_words, out_plus = self._fixed
++        wide = torch.empty_like(out_plus)
++        _epilogue_kernel[(1,)](out_words, out_plus, wide, *self._status, **self._sizes, num_warps=1)
++        return wide
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 7d795fa..7f649f4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -90,6 +90,13 @@ GAP_ENV = "VLLM_DSV41_MONO_GAP"
+ # kernel's output slot); what the host reads of a step it reads behind vLLM's copies and this runner's other events.
+ # Off unless "1" (SGLang's gfx1250 step runs with it; not yet measured here).
+ NOFENCE_ENV = "VLLM_DSV41_MONO_NOFENCE_EVENT"
++# "1": a served step's outputs, STOP area and stamps leave the device in one launch on the step's own stream
++# (`epilogue.py`), right behind the target launch. The side-stream path takes three launches on a second stream for
++# them (an add and two copies), behind an event of the step's stream, and the step's stream then waits on an event of
++# that second stream; on ROCm each wait between two streams idles the GPU for some microseconds, and a small kernel of
++# another stream can be dispatched while the draft launch is. With it, the step's stream waits on nothing and one event
++# is recorded a step. Off unless "1" (not yet measured here).
++ONE_STREAM_ENV = "VLLM_DSV41_MONO_ONE_STREAM"
+ # A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -550,6 +557,10 @@ class StepRunner:
+         self._ev_target = target_event(os.environ, self.rank)
+         self.verify_ready = torch.cuda.Event()
+         self.output_stream = torch.cuda.Stream()
++        # (ONE_STREAM_ENV) the launch behind each target launch on the step's stream, and the event recorded after it:
++        # the host reads that launch's page-locked STOP area and stamps behind it (a torch event: with its fence)
++        self._epilogue = self._build_epilogue() if os.environ.get(ONE_STREAM_ENV, "0") == "1" else None
++        self._status_ready = torch.cuda.Event()
+         self._timeline = open_timeline(os.environ.get(TIMELINE_ENV), self.rank)
+         self._t_done: float | None = None  # when the last timed step's draft launch completed
+         self._steps = 0
+@@ -567,6 +578,43 @@ class StepRunner:
+             + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
+         )
+ 
++    def _build_epilogue(self):
++        """The epilogue launch over this runner's buffers, compiled and run
++        once on a probe (before any step: the stamps hold a pattern for it,
++        the STOP area is zero); None, with a warning, where it cannot be
++        built, or its page-locked stores or its widening do not arrive: the
++        side-stream path then serves as without the switch."""
++        try:
++            from .epilogue import Epilogue
++
++            t0, _, e1 = self._stamps
++            stamps = self.scratch["tcom"].view(torch.int64)[t0:e1]
++            epilogue = Epilogue(
++                self._out_words, self._out_plus, self._stop, stamps, self._stop_host, self._stamps_host,
++            )
++            probe = torch.arange(1, stamps.numel() + 1, dtype=torch.int64, device=self.device)
++            stamps.copy_(probe)
++            wide = epilogue.launch()
++            torch.cuda.synchronize()
++            arrived = (
++                torch.equal(self._stamps_host, probe.cpu())
++                and not bool(self._stop_host.any())
++                and torch.equal(wide, self._out_words.to(torch.int64) + self._out_plus)
++            )
++            stamps.zero_()
++            self._stamps_host.zero_()
++            torch.cuda.synchronize()
++            if not arrived:
++                raise RuntimeError("its probe launch's stores did not arrive")
++        except Exception as err:  # noqa: BLE001 - no Triton, or a launcher that refuses page-locked pointers
++            logger.warning(
++                "gfx1250 step: %s=1, but the epilogue launch is not available here (%s: %s): the side-stream path "
++                "(rank %d)", ONE_STREAM_ENV, type(err).__name__, err, self.rank,
++            )
++            return None
++        logger.info("gfx1250 step: a step's outputs and status leave in one launch on its own stream (rank %d)", self.rank)
++        return epilogue
++
+     # ------------------------------------------------------------ builds
+     def _build(self) -> tuple:
+         """The target and draft launchers, compiled (JIT or disk cache) before
+@@ -923,7 +971,10 @@ class StepRunner:
+         # the sampling words: computed while the previous target launch still runs, published after it
+         self.sampling.stage(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+         t_arrive = time.perf_counter() if self._gap else 0.0
+-        self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
++        # the pinned sampling rows the previous launch read are free (whichever path took its outputs: an event not
++        # recorded since returns at once)
++        self.verify_ready.synchronize()
++        self._status_ready.synchronize()
+         t_wake = time.perf_counter() if self._gap else 0.0
+         self._last_step = (positions, req_ids)
+         timed = self._timeline is not None
+@@ -990,7 +1041,8 @@ class StepRunner:
+         else:
+             self._seen = key
+             first()
+-        self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
++        if self._epilogue is None or self._out_slot_ok is not True or timed:
++            self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
+         if self._gap:  # (measurement) the host's wait for the previous target launch, then its time to issue this one
+             self._t_issued = time.perf_counter()
+             self._host_times.append((
+@@ -1032,7 +1084,14 @@ class StepRunner:
+         added to the accepted counts; the three results are views of it. On a
+         side stream right behind the target launch, so the caller's wait for
+         them overlaps the draft launch. (Each small launch between two target
+-        launches costs the step ~3-5 us: these were five.)"""
++        launches costs the step ~3-5 us: these were five.)
++
++        `ONE_STREAM_ENV`: the epilogue launch on the current stream instead
++        (`_outputs_one_stream`)."""
++        if self._epilogue is not None and self._out_slot_ok is not False:
++            got = self._outputs_one_stream(requests)
++            if got is not None:
++                return got
+         cur = torch.cuda.current_stream()
+         with torch.cuda.stream(self.output_stream):
+             self.output_stream.wait_event(self._ev_target)
+@@ -1066,6 +1125,29 @@ class StepRunner:
+         out = wide[: D.MAX_REQ * ROWS_PER_REQ].view(D.MAX_REQ, ROWS_PER_REQ)[:requests]
+         return out, wide[v0 : v0 + requests], wide[v0 + D.MAX_REQ : v0 + D.MAX_REQ + requests]
+ 
++    def _outputs_one_stream(self, requests: int):
++        """`verify_outputs` as one launch on the current stream, right behind
++        the target launch in stream order: the epilogue widens the output slot
++        and stores the launch's STOP area and stamps into their page-locked
++        copies, which `_check_previous` reads at the next step behind
++        `_status_ready`. None when the first served step finds the output slot
++        is not the launch's outputs (the side-stream path then copies them,
++        now and from then on)."""
++        wide = self._epilogue.launch()
++        if self._out_slot_ok is None and not self._check_out_slot(wide):
++            return None
++        if self._rotation == "vote" and self._vote.left > 0:  # only while the request votes
++            self._lite_host.copy_(self._lite, non_blocking=True)
++            self._lite_owed = True
++        if self._layer_stamps and self._steps % LSTAMP_EVERY == 0:  # a sampled step's layer stamps
++            self._lstamp_host.copy_(self._lstamp, non_blocking=True)
++            self._lstamp_owed = True
++        self._status_ready.record()
++        self._owed = True
++        v0 = self._out_verdict
++        out = wide[: D.MAX_REQ * ROWS_PER_REQ].view(D.MAX_REQ, ROWS_PER_REQ)[:requests]
++        return out, wide[v0 : v0 + requests], wide[v0 + D.MAX_REQ : v0 + D.MAX_REQ + requests]
++
+     def _check_out_slot(self, wide: torch.Tensor) -> bool:
+         """Once, at the first served step: whether the output slot
+         `verify_outputs` reads holds what the launch wrote to its `outtok` /
+-- 
+2.43.0
+

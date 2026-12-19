@@ -1,7 +1,7 @@
-From 37c4de34cb98fba1754c3ce965234273f0e3cb4f Mon Sep 17 00:00:00 2001
+From 46e937890d53714f5049d0238df1d5cecc86ddd0 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 23:54:45 +0000
-Subject: [PATCH 22/24] gfx1250 step layer stamps: the indexer's stages (the
+Subject: [PATCH 26/29] gfx1250 step layer stamps: the indexer's stages (the
  scorer's start and end, before D)
 
 The first profiles put an indexer layer's extra time (345 us a step over
@@ -19,10 +19,10 @@ the scratch bounds.
  4 files changed, 18 insertions(+), 7 deletions(-)
 
 diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
-index c273010..5ba3bca 100644
+index 0b64e30..2e17235 100644
 --- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
 +++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
-@@ -125,7 +125,7 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
+@@ -148,7 +148,7 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
  
  
  def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
@@ -32,7 +32,7 @@ index c273010..5ba3bca 100644
      lie past the start stamps, inside the receive buffer's 2 MB of slack."""
      for part in ("target", "draft"):
 diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
-index fb5977a..1fbf502 100644
+index 5b32140..b435780 100644
 --- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
 +++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
 @@ -207,11 +207,11 @@ def test_the_receive_buffer_holds_the_start_stamps():
@@ -105,13 +105,13 @@ index 3df9238..319cadd 100644
      # (design 8 A/B, 11-12: TileRT's separate A2 merge CTAs +2.1 us; the merge stays in the hardware cluster)
      if fx.const_expr(not DRS):   # (anchor D) the code past here on a 256-byte boundary
 diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
-index 8f0749c..e618c58 100644
+index 7f649f4..c5f87fd 100644
 --- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
 +++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
-@@ -83,7 +83,7 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
- # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
- # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
- GAP_ENV = "VLLM_DSV41_MONO_GAP"
+@@ -97,7 +97,7 @@ NOFENCE_ENV = "VLLM_DSV41_MONO_NOFENCE_EVENT"
+ # another stream can be dispatched while the draft launch is. With it, the step's stream waits on nothing and one event
+ # is recorded a step. Off unless "1" (not yet measured here).
+ ONE_STREAM_ENV = "VLLM_DSV41_MONO_ONE_STREAM"
 -# A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
 +# A file prefix: every CTA stamps up to eight points of each layer (`step.build(layer_stamps=True)`), and one step
  # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by

@@ -1,0 +1,26 @@
+From 7bed9586aa9a03274bd4b8cc6910f12153568ad0 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:12:45 +0000
+Subject: [PATCH 29/29] WIP gfx1250 step index split: MXFP4 index keys too (the
+ split is in the bounds, not in the key format); compiles, not run
+
+---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 9c1e917..3994762 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -314,7 +314,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     # (TR = 6 rows), vLLM's FP8 index cache. Off (None) by default: the default build's code and key are unchanged.
+     if index_own is not None:
+         index_own = tuple(index_own)
+-        assert TR == XR.PICK_ROWS and not index_fp4, "the index row split: one request, the FP8 index cache"
++        assert TR == XR.PICK_ROWS, "the index row split: one request"
+         assert len(index_own) in (2, 3) and 0 <= index_own[0] and index_own[0] + index_own[1] <= TR and index_own[1] >= 0
+         assert XR.PICK_PAD >= LSTAMP_PAD + LSTAMP_BYTES, "recv: the picks' records past the layer stamps"
+         keyed = keyed + (("index_own", index_own),)
+-- 
+2.43.0
+

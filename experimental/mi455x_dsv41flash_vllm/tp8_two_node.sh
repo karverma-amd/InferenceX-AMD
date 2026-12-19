@@ -12,7 +12,7 @@
 #
 # The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, INDEX_DTYPE, SYNTHETIC, ...). PATCHES_DIR
 # defaults to patches_tp8/ (the TP8 series: the only step kernels here that build at TP8); NEXT=1 adds
-# patches_tp8_next/ (the MXFP4 indexer K cache, INDEX_DTYPE=mxfp4), or the set NEXT_DIR names.
+# patches_tp8_next/ (the MXFP4 indexer K cache, INDEX_DTYPE=mxfp4), or the folders NEXT_DIR names instead.
 #
 # stop is not `docker rm -f`: on 2026-12-18 that, during the leader's start-up with the follower already gone, left
 # no-retry page faults in the kernel log and two dead workers holding ~100 GB of VRAM each on the leader.
@@ -72,9 +72,9 @@ case ${1:-} in
     P=${PATCHES_DIR:-$HERE/patches_tp8}
     if [ "${NEXT:-0}" = 1 ]; then   # patches_tp8/ plus patches_tp8_next/ (work past the TP8 runs: see README_TP8.md)
       P=$HERE/runs/tp8/patches_run
-      N=${NEXT_DIR:-$HERE/patches_tp8_next}
+      N=${NEXT_DIR:-$HERE/patches_tp8_next}   # one folder, or several (applied in the patches' number order)
       for h in local peer; do
-        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches_tp8/*.patch $N/*.patch $P/"
+        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches_tp8/*.patch $(printf '%s/*.patch ' $N) $P/"
         if [ $h = local ]; then bash -c "$mk"; else $SSH "$mk"; fi
       done
     fi

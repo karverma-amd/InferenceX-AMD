@@ -21,7 +21,7 @@ kernels, plus the scripts to serve, check and benchmark it. `DESIGN.md` says how
 | `index_ab.sh` | The index key format on one host (TP4): AgentX runs or the GSM8K run of `fp8` and `mxfp4`, guarded against other jobs on the GPUs |
 | `recall.py` | Recall over long contexts (stdlib only): a check of the indexer's keys, on the kernel's path and on vLLM's |
 | `index_cache_check.sh`, `index_cache_check.py` | The MXFP4 indexer K cache's vLLM side on one GPU, against a torch reference (no server) |
-| `patches_tp8_wip_index_split/` | Parked: the indexer's row split (FP8 index keys; not measured) |
+| `patches_tp8_wip/` | Not in use, on top of `patches_tp8_next/`: the indexer's row split (measured at TP8: slower) and the one-launch output path (not run in a server). Its `README.md` has the numbers |
 
 ## Host settings
 

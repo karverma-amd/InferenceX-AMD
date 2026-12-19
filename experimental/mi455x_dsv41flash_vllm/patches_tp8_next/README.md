@@ -7,7 +7,7 @@ Three patches on top of `../patches_tp8/`. None of the results in `../README_TP8
 |---|---|
 | 0022 | vLLM: `--attention-config '{"indexer_kv_dtype":"mxfp4"}'` on gfx1250 for DeepSeek-V4.1. The indexer K cache holds MXFP4 keys in aiter's natural order (a block's keys' 64 E2M1 bytes in key order, then four E8M0 codes a key: 68 bytes a key against the FP8 cache's 132). aiter's `k_norm_rope_mxfp4_cache` writes it. vLLM's own scoring stays on its FP8 kernels: the prefill gather decodes each key into the FP8 key and scale aiter's MQA-logits kernel takes (exact), and a Triton paged kernel scores decode rows in place |
 | 0023 | The step kernel scores and writes that cache (`index_fp4` in `kv_rec` builds): ATOM's native FP4 index path, addressed through vLLM's block layout. The build follows the model's caches; the FP8 build is byte-identical to `patches_tp8/`'s |
-| 0024 | `VLLM_DSV41_MONO_NOFENCE_EVENT=1`: the event behind the target launch is a HIP event without the system-scope memory fence (SGLang's gfx1250 step runs with the same). Off by default, and off in every run below |
+| 0024 | `VLLM_DSV41_MONO_NOFENCE_EVENT=1`: the event behind the target launch is a HIP event without the system-scope memory fence (SGLang's gfx1250 step runs with the same). Off by default; on only in the run below that names it |
 
 `serve.sh` takes `INDEX_DTYPE=mxfp4` (default `fp8`); `tp8_two_node.sh` passes it on and adds this folder with
 `NEXT=1`.
@@ -20,9 +20,14 @@ AgentX, concurrency 1, 20 minutes (`AIPERF_EXPERIMENTAL_FAST=1`), InferenceX's s
 | Run | Index keys | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | TTFT p50 (ms) | Step period (ms) | Target launch (ms) | Requests / errors |
 |---|---|---|---|---|---|---|---|---|
 | TP8, two hosts | MXFP4 | 1,649 | 1,588 | 0.610 | 146 | 2.113 | 1.903 | 183 / 0 |
+| TP8, two hosts, `VLLM_DSV41_MONO_NOFENCE_EVENT=1` (0024) | MXFP4 | 1,639 | 1,580 | 0.610 | 146 | 2.126 | 1.911 | 183 / 0 |
+| TP8, two hosts, `GPU_MAX_HW_QUEUES=1` (HIP's streams on one hardware queue) | MXFP4 | 1,645 | 1,592 | 0.608 | 145 | 2.122 | 1.897 | 183 / 0 |
 | TP4, one host | MXFP4 | 1,579 | 1,520 | 0.630 | 145 | 2.207 | 1.994 | 181 / 0 |
 | TP4, one host, same session | FP8 | 1,392 | 1,332 | 0.718 | 147 | 2.523 | 2.310 | 85 / 10 |
 | TP8, two hosts, one hour, 12-18 (`../README_TP8.md`) | FP8 | 1,476 | 1,381 | 0.678 | 147 | 2.425 | 2.211 | 524 / 0 |
+
+Neither host-side switch moves the result past what two runs of one build differ by (the three TP8 rows: P90 1,580
+to 1,592, step period 2.113 to 2.126 ms): the no-fence event and one hardware queue are not gains here.
 
 The FP8 run of this session is the reference that the gain is the index format and not the session (both hosts were
 rebooted, and the driver reloaded with the settings of `../README_TP8.md`, before it). It did not finish: after
@@ -62,6 +67,27 @@ logits against a torch reference):
 | aiter's FP8 MQA logits over the gathered keys | max relative error 3.0e-05 |
 | The paged decode logits (6 rows a request, per-request and per-row lengths) | max relative error 1.6e-07; -inf past each row's length |
 
+## Where the step's time is (TP8, MXFP4 index keys)
+
+A 3-minute slice of the measurement build (`tp8_slices.sh`, arm `mxfp4`: layer stamps and `VLLM_DSV41_MONO_GAP=1`;
+its build is slower than the default one: period 2.175 ms against 2.113):
+
+- The host is not on the step's path. Every rank waits 1.49 ms for the previous target launch on every step and
+  issues the next one 0.086 ms after it (tables and checks 0.053, the launch 0.030). The period is the target launch
+  (1.960 ms) + the draft launch (0.177) + 0.037 between them.
+- The target launch is 30 µs of entry, the layers and 85 µs of tail (the last layer, head, sampling, verification).
+  A plain layer is 41 µs. The indexer layers, rank 0:
+
+| Layers | Period (µs) | Its attention part, with the index stages (µs) | Over a plain layer (µs) |
+|---|---|---|---|
+| plain (30 layers) | 41.0 | 12 | |
+| 2, 8, 14 (every key of the context) | 74 to 76 | 41 to 44 | about 34 each |
+| 20 (every key, and the candidate blocks) | 88 | 57 | 47 |
+| 24, 28, 32, 36 (the candidate blocks' keys) | 59 to 60 | 28 to 29 | about 18 each |
+
+  That is about 220 µs of a step in the index stages. At this run's 0.6054 ms a token, 17.5 µs a step is the
+  distance between P90 1,588 and 1,600.
+
 ## Why
 
 The index scorer is the compute-bound part of an indexer layer (`../README_TP8.md`, the layer profile), and SGLang's
@@ -78,7 +104,8 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 ## Not done
 
 - No one-hour run with MXFP4 index keys, and no repeat of any run above.
-- 0024's switch has not been on in a result run.
+- The row split of the index stages and the one-launch output path: `../patches_tp8_wip/` (the split ran and is
+  slower; the output path has not run in a server).
 - vLLM's regular path scores decode rows of an MXFP4 cache with a Triton kernel, not a tuned one: fine for the steps
   the kernel does not serve at concurrency 1, slower than the FP8 cache's scorer for a server that decodes many
   requests on the regular path.
@@ -93,5 +120,6 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 |---|---|
 | TP8 AgentX, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
 | TP8 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |
+| TP8 AgentX, MXFP4: the no-fence event, one hardware queue, the profile slice | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip) |
 | TP4 AgentX, MXFP4 and the FP8 reference | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
 | TP4 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |

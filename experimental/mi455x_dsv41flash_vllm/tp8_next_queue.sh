@@ -10,6 +10,12 @@
 #   nofence_hwq1  both
 #   profile    a 3-minute slice of the measurement build (tp8_slices.sh arm mxfp4): the layer profile, and the
 #              host's side of each step (how long every rank waits for the previous target launch)
+# and from patches_tp8_wip (on top of patches_tp8_next; MXFP4 index keys):
+#   splitcheck the index row split's check build, a 3-minute slice (tp8_slices.sh arm xcheck): every rank's own
+#              picks against the owners', as sets; any differing set stops the queue
+#   split      a 20-minute run with VLLM_DSV41_MONO_INDEX_SPLIT=1
+#   split_gsm8k  the recall checks and GSM8K with it
+#   onestream  a 20-minute run with VLLM_DSV41_MONO_ONE_STREAM=1 (a step's outputs and status in one launch)
 # It starts at START (UTC, HH:MM; default: now), and only on idle GPUs on both hosts (it waits WAIT_MIN minutes for
 # them, then gives up). It stops, and runs nothing more, when
 #   - a stage's container was killed by someone else (a docker kill event before this queue's own stop), or
@@ -26,6 +32,7 @@ STAGES=${STAGES:-gsm8k run fp8}
 WAIT_MIN=${WAIT_MIN:-30}
 Q=${Q:-$HERE/runs/tp8/next_$(date -u +%m%d_%H%M)}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
+WIP="$HERE/patches_tp8_next $HERE/patches_tp8_wip"
 SW=${EXTRA_ENV-VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1 VLLM_DSV41_MONO_HOLD_OUTPUT=1}
 export NAME
 mkdir -p "$Q"
@@ -81,6 +88,10 @@ for stage in $STAGES; do
     nofence) OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     hwq1)  OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW GPU_MAX_HW_QUEUES=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     nofence_hwq1) OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1 GPU_MAX_HW_QUEUES=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    splitcheck) AB="$out" ARMS=xcheck INDEX_DTYPE=mxfp4 SLICE_S=180 "$HERE/tp8_slices.sh" > "$Q/$stage.log" 2>&1 ;;
+    split) OUT="$out" NEXT=1 NEXT_DIR="$WIP" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_INDEX_SPLIT=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    split_gsm8k) OUT="$out" NEXT=1 NEXT_DIR="$WIP" INDEX_DTYPE=mxfp4 RECALL=1 EXTRA_ENV="$SW VLLM_DSV41_MONO_INDEX_SPLIT=1" "$HERE/tp8_gsm8k.sh" > "$Q/$stage.log" 2>&1 ;;
+    onestream) OUT="$out" NEXT=1 NEXT_DIR="$WIP" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_ONE_STREAM=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     profile) AB="$out" ARMS=mxfp4 SLICE_S=180 "$HERE/tp8_slices.sh" > "$Q/$stage.log" 2>&1 ;;
     *) echo "unknown stage $stage" ;;
   esac
@@ -96,13 +107,25 @@ for stage in $STAGES; do
     nbad=$(cat $logs "$out"/node1/server.log "$out"/*/node1/server.log 2>/dev/null | grep -cE "StepTimeout|launch [0-9]+ failed|gfx1250 step: off|Traceback")
     case $stage in nofence*) grep -q "the target launch's event has no system-scope fence" $logs || why=${why:-"the no-fence event was not in use"} ;; esac
     [ "$nbad" = 0 ] || why=${why:-"$nbad step failures / tracebacks in the server logs"}
-    if [ "$stage" = gsm8k ]; then   # every record found on both paths, but one a check (the model's own misses)
+    all=$(cat $logs "$out"/node1/server.log "$out"/*/node1/server.log 2>/dev/null)
+    case $stage in
+      split*) [ "$(echo "$all" | grep -c "of the group's split")" = 8 ] || why=${why:-"the index row split was not built on 8 ranks"} ;;
+      onestream) [ "$(echo "$all" | grep -c "outputs and status leave in one launch")" = 8 ] || why=${why:-"the one-launch output path was not in use on 8 ranks"} ;;
+    esac
+    if [ "$stage" = splitcheck ]; then   # every rank compared, and no pick set differed from its owner's
+      echo "$all" | grep -oE "index split check: [0-9]+ of [0-9]+ .* so far" | sort | uniq -c | sort -rn | head -4
+      ncmp=$(echo "$all" | grep -c "index split check: "); ndiff=$(echo "$all" | grep "index split check: " | grep -cvE "index split check: 0 of [1-9]")
+      nrank=$(echo "$all" | grep -oE "index split check: .*\(rank [0-9]+\)" | grep -oE "rank [0-9]+" | sort -u | wc -l)
+      [ "$nrank" = 8 ] || why=${why:-"the check build compared on $nrank ranks, not 8 ($ncmp lines)"}
+      [ "$ndiff" = 0 ] || why=${why:-"pick sets differed from their owners' ($ndiff of $ncmp lines)"}
+    fi
+    if [ "$stage" = gsm8k ] || [ "$stage" = split_gsm8k ]; then   # every record found on both paths, but one a check (the model's own misses)
       grep -E "^RECALL" "$Q/$stage.log"
       [ "$(grep -cE "^RECALL" "$Q/$stage.log")" = 4 ] || why=${why:-"recall.py did not finish its four checks"}
       grep -E "^RECALL" "$Q/$stage.log" | grep -qvE "record found (19|20)/20" && why=${why:-"recall.py did not find its records"}
     fi
   fi
-  grep -E "healthy|summary:|interactivity p50|step period|correct [0-9]+ \(|^mxfp4 +[0-9]" "$Q/$stage.log" | tail -6 | cut -c1-230
+  grep -E "healthy|summary:|interactivity p50|step period|correct [0-9]+ \(|^(mxfp4|xcheck) +[0-9]" "$Q/$stage.log" | tail -6 | cut -c1-230
   if [ -n "$why" ]; then echo "=== $(date -u '+%F %T') stage $stage: STOPPING THE QUEUE: $why"; "$HERE/tp8_two_node.sh" stop >/dev/null 2>&1; exit 1; fi
   echo "=== $(date -u '+%F %T') stage $stage done"
   n=0
