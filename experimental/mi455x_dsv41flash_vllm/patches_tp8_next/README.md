@@ -88,6 +88,21 @@ its build is slower than the default one: period 2.175 ms against 2.113):
   That is about 220 µs of a step in the index stages. At this run's 0.6054 ms a token, 17.5 µs a step is the
   distance between P90 1,588 and 1,600.
 
+The same slice with the indexer's stage stamps (`../patches_tp8_wip/`'s 0026, that set's switches off; period
+2.169 ms), rank 0, µs. A plain layer's attention front (A, kv, C) is 5.6 and its D 1.9:
+
+| Layers | Front, with the index query | Scores | Selection | D | The layer |
+|---|---|---|---|---|---|
+| 2, 8, 14 | 11.2 to 11.7 | 15.0 to 15.7 | 8.3 to 8.5 | 2.4 | 74 to 76 |
+| 20 | 10.7 | 24.3 | 14.3 | 2.4 | 88 |
+| 24, 28, 32, 36 | 10.2 to 10.4 | 7.6 to 7.9 | 4.1 to 4.7 | 2.4 | 59 to 61 |
+
+Over the eight layers: the scores 101 µs, the selection 57, the index query 41 (what the front has over a plain
+layer's), and about 28 in the later parts. The scores of a candidate layer (at most 16K keys) take 7.7 µs, so about
+60 of the 101 µs do not depend on the context; what the scan of these contexts (the trace's first three minutes)
+adds is about 40 µs: 7.5 on each of layers 2, 8 and 14 and 17 on layer 20. With FP8 keys the same stamps read 36.5
+(layers 2, 8, 14), 72 (layer 20) and 8.8 (24 to 36) for the scores, and the same selection times.
+
 ## Why
 
 The index scorer is the compute-bound part of an indexer layer (`../README_TP8.md`, the layer profile), and SGLang's
@@ -121,5 +136,6 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 | TP8 AgentX, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
 | TP8 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |
 | TP8 AgentX, MXFP4: the no-fence event, one hardware queue, the profile slice | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip) |
+| TP8, MXFP4: the profile slice with the indexer's stage stamps | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip) |
 | TP4 AgentX, MXFP4 and the FP8 reference | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
 | TP4 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |

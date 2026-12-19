@@ -3,7 +3,7 @@
 Five patches on top of `../patches_tp8/` and `../patches_tp8_next/` (`NEXT=1 NEXT_DIR="$PWD/../patches_tp8_next $PWD"
 ../tp8_two_node.sh start`; stages `splitcheck`, `split`, `split_gsm8k`, `onestream` of `../tp8_next_queue.sh`). Both
 switches are off by default, and with them off the step builds are byte-identical to `../patches_tp8_next/`'s. No
-result in `../README_TP8.md` or `../patches_tp8_next/README.md` used them.
+result in `../README_TP8.md` or `../patches_tp8_next/README.md` used them; one profile slice there used 0026's stamps.
 
 | Patch | Content |
 |---|---|
