@@ -1,0 +1,228 @@
+From 2bfdcce615dfb58d244cef7f24a38ef2d471a4bd Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:36:39 +0000
+Subject: [PATCH 24/24] gfx1250 step index split: the check compares pick sets
+ on the host; a record area a selecting layer
+
+The first check build counted pick words that differed from the owner's in
+the kernel: nearly all did, because a row's 512 picks take their slots by
+atomics (the set is defined, the order is not). The check build now only
+receives the owners' records, each selecting layer's in its own area
+(they stand until the next step), and once a statistics window the host
+compares every other rank's rows as sets with this rank's own selection,
+tags included.
+---
+ .../amd/test_gfx1250_step_build.py            |  4 +-
+ .../amd/test_gfx1250_step_runner.py           | 14 ++++++
+ .../amd/mono/gfx1250/kernels/index_xrank.py   | 38 ++++++++-------
+ .../amd/mono/gfx1250/kernels/step.py          |  2 +-
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 48 ++++++++++++++++---
+ 5 files changed, 80 insertions(+), 26 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 593f619..7e32f53 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -169,7 +169,9 @@ def test_the_index_row_split_builds_for_every_rank():
+             seen.add(code)
+     assert elf("draft", 0, R.index_rows(0, C.TP)) == elf("draft", 0, None)
+     assert X.PICK_PAD >= step.LSTAMP_PAD + step.LSTAMP_BYTES and X.PICK_ROWS == C.ROWS_PER_REQ
+-    assert step.STOP_OFF + X.CHECK_OFF + 8 <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
++    end = step.STOP_OFF + X.PICK_PAD + X.PICK_LAYERS * X.PICK_BYTES
++    assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
++    assert [X.slot_of(layer) for layer in (2, 8, 14, 20, 24, 28, 32, 36)] == list(range(8))
+ 
+ 
+ def test_the_start_stamps_are_past_the_stop_area():
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index cbb0114..980990a 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -236,6 +236,20 @@ def test_the_index_row_split_deals_every_row_to_one_rank():
+     assert [R.index_rows(rank, 4) for rank in range(4)] == [(0, 2), (2, 2), (4, 1), (5, 1)]
+ 
+ 
++def test_the_check_build_compares_a_rows_picks_as_a_set():
++    rng = np.random.default_rng(3)
++    local = np.zeros((6, 512, 4), dtype=np.int32)
++    local[:, :, 2] = rng.permuted(np.tile(np.arange(1000, 1512), (6, 1)), axis=1)
++    local[:, :, 3] = -77  # the layer's tag
++    records = np.zeros((6, 256, 4), dtype=np.int32)
++    records[:, :, :2] = rng.permuted(np.tile(np.arange(1000, 1512), (6, 1)), axis=1).reshape(6, 256, 2)
++    records[:, :, 3] = -77
++    assert R.pick_sets_differing(local, records, range(6)) == []  # another order: the same set
++    records[2, 5, 1] += 1  # one pick differs
++    records[4, :, 3] = -78  # another layer's (or step's) records
++    assert R.pick_sets_differing(local, records, [0, 2, 3, 4]) == [2, 4]
++
++
+ def test_compile_only_is_scoped(monkeypatch):
+     monkeypatch.delenv("COMPILE_ONLY", raising=False)
+     with pytest.raises(RuntimeError), R.compile_only():
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
+index 33095bf..cb9e787 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
+@@ -18,8 +18,10 @@ score nor select it, and an empty row's -1 padding goes to the sink row (topk._e
+ 
+ The readers (attention's D, every layer that reads these picks) are unchanged: they poll or read irow. A rank's picks
+ are what every rank computes today (the queries, head weights and keys are the same bits on every rank), so the
+-selection is the same; the check build (index_own=(first, count, True)) keeps every rank's own selection and counts
+-the words where the owner's differ (CHECK_OFF in the receive buffer).
++selected set is the same; their order in the 512 slots is not (the winners take their slots by atomics), and no reader
++depends on it. A layer's records have their own area (`slot_of`), so they stand until the next step: the check build
++(index_own=(first, count, True)) keeps every rank's own selection and only receives the owners' records, and the host
++compares each row's set with this rank's own after the step (runner: `pick_sets_differing`).
+ """
+ from __future__ import annotations
+ 
+@@ -36,9 +38,17 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import SEL_SLOT
+ I32 = fx.Int32
+ PICK_PAD = 1 << 20              # bytes from a receive buffer's STOP word to the picks' records (past the stamps' slack)
+ PICK_ROWS = 6                   # verify rows of one request (the split is a one-request build's)
+-PICK_BYTES = PICK_ROWS * 256 * 16   # [row][thread] 16 B: {pool row of slot 2 t, of slot 2 t + 1, 0, tag}
+-CHECK_OFF = PICK_PAD + PICK_BYTES   # (the check build) an i32 count of pick words that differed from the owner's
+-assert CHECK_OFF + 8 <= (2 << 20)
++PICK_BYTES = PICK_ROWS * 256 * 16   # a layer's records: [row][thread] 16 B {pool row of slot 2 t, of slot 2 t + 1, 0, tag}
++PICK_LAYERS = 8                 # the selecting layers' areas (slot_of): 2, 8, 14, 20, 24, 28, 32, 36
++assert PICK_PAD + PICK_LAYERS * PICK_BYTES <= (2 << 20)
++
++
++def slot_of(layer):
++    """The record area of selecting layer `layer` (traced or int): the FULL layers 2 / 8 / 14 and layer 20 -> 0..3,
++    the REINDEX layers 24 .. 36 -> 4..7."""
++    if isinstance(layer, int):
++        return layer // 6 if layer < 24 else (layer >> 2) - 2
++    return (layer < I32(24)).select(layer // 6, (layer >> 2) - 2)
+ 
+ 
+ def i64(x):
+@@ -52,10 +62,10 @@ def _is_owner(row):
+ 
+ 
+ @ASTRewriter.transform
+-def stage_picks(c, x0, G, tag):
+-    """The export and the import of a selecting layer's picks (module comment). x0, G: the layer's selection groups
+-    (row j's CTAs x0 + j G .. x0 + (j + 1) G - 1, mod the grid); c: the selection's context (t, b, TR, rank, irow) with
+-    xrecv, the ranks' receive buffers at their picks' records (thunks); tag: the layer's pick tag."""
++def stage_picks(c, x0, G, tag, layer):
++    """The export and the import of selecting layer `layer`'s picks (module comment). x0, G: the layer's selection
++    groups (row j's CTAs x0 + j G .. x0 + (j + 1) G - 1, mod the grid); c: the selection's context (t, b, TR, rank,
++    irow) with xrecv, the ranks' receive buffers at their picks' records (thunks); tag: the layer's pick tag."""
+     t, b, TR, rank = c["t"], c["b"], c["TR"], c["rank"]
+     check = len(TK.IOWN[0]) > 2 and bool(TK.IOWN[0][2])
+     bb = (b - x0 + I32(D.CTAS)) % I32(D.CTAS)
+@@ -64,7 +74,7 @@ def stage_picks(c, x0, G, tag):
+     inrow = jj < I32(TR)
+     mine = _is_owner(jj)
+     loc = c["irow"] + i64(jj * TK.KSEL + t * 2) * SEL_SLOT + i64(8)   # this thread's two picks' {pool row, tag} words
+-    rec = i64(jj * 256 + t) * 16                                        # their record in a rank's receive buffer
++    rec = i64(slot_of(layer) * (PICK_ROWS * 256) + jj * 256 + t) * 16   # their record in a rank's receive buffer
+     if inrow & mine & (g == G - 1):
+         p0 = hx.get(loc, tag, 3)
+         p1 = hx.get(loc + i64(SEL_SLOT), tag, 3)
+@@ -75,12 +85,6 @@ def stage_picks(c, x0, G, tag):
+     if inrow & (g == 0):
+         if mine == (I32(0) != I32(0)):
+             w = SPC.poll_unit(c["xrecv"][rank]() + rec, tag)
+-            if fx.const_expr(check):   # every rank selected every row: the owner's words against this rank's own
+-                l0 = hx.get(loc, tag, 3)
+-                l1 = hx.get(loc + i64(SEL_SLOT), tag, 3)
+-                nd = (w[0] != l0).select(I32(1), I32(0)) + (w[1] != l1).select(I32(1), I32(0))
+-                if nd != I32(0):
+-                    hx.atomic_add(c["xrecv"][rank]() + i64(PICK_BYTES), nd)
+-            else:
++            if fx.const_expr(not check):   # (the check build: this rank's own selection stands; the host compares)
+                 hx.stx_dev(loc, fx.Vector.from_elements([w[0], tag], I32))
+                 hx.stx_dev(loc + i64(SEL_SLOT), fx.Vector.from_elements([w[1], tag], I32))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 900fe40..9c1e917 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -1164,7 +1164,7 @@ def layer_part(E, Ly, part):
+                     # by the selection groups of this layer's path (select_ma's from CTA MA_X0; layer 20's GS0 a row)
+                     XR.stage_picks(cwith(cs_, xrecv=[atab(fp, f"recv{o_}", i64(STOP_OFF + XR.PICK_PAD)) for o_ in range(D.TP)]),
+                                    isrx.select(fx.Int32(TK.MA_X0), fx.Int32(0)),
+-                                   cs_["iprod"].select(fx.Int32(GS0), gsel), cs_["seltag"])
++                                   cs_["iprod"].select(fx.Int32(GS0), gsel), cs_["seltag"], Ly)
+ 
+     if fx.const_expr(LSTF):   # (vLLM, measurement) this CTA's A, kv, C and index stages are behind: D follows
+         hx.lite_put(lsa + i64(7 * D.CTAS * 4))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 080a81e..375ef54 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -197,6 +197,23 @@ def first_steps_line(first: list, steps: int, queued_ms: float = 0.0) -> str:
+     )
+ 
+ 
++def pick_sets_differing(local: np.ndarray, records: np.ndarray, rows) -> list[int]:
++    """The rows among `rows` whose picks differ as a set between this rank's
++    own selection and the owner's records (the index split's check build).
++    local: a selecting layer's irow `[rows][512][4]` int32 ({real, tag, pool
++    row, tag}); records: its record area `[rows][256][4]` ({pool row, pool
++    row, 0, tag}). The order of a row's picks is the selection's atomics': a
++    set is compared. A record of another step or layer (its tag) differs."""
++    out = []
++    for r in rows:
++        mine, tag = local[r, :, 2], local[r, :, 3]
++        theirs = records[r, :, :2].reshape(-1)
++        same_tag = bool((records[r, :, 3] == tag[0]).all() and (tag == tag[0]).all())
++        if not same_tag or not np.array_equal(np.sort(mine), np.sort(theirs)):
++            out.append(int(r))
++    return out
++
++
+ def recv_bytes(stop_off: int, lite_off: int) -> int:
+     """Bytes of a rank's receive buffer: the two parity halves (the step epoch
+     flips between them), the STOP area at `stop_off`, then the target launch's
+@@ -439,9 +456,11 @@ class StepRunner:
+         if split not in ("0", "1", "check"):
+             raise MonoUnsupported(f"{INDEX_SPLIT_ENV}={split!r}: 0, 1 or check")
+         self._index_own = None if split == "0" else (*index_rows(self.rank, TP), split == "check")
+-        # (its check build) the count of pick words that differed from their owners', in the receive buffer
+-        xr = importlib.import_module(f"{KERNELS}.index_xrank")
+-        self._index_diff = self.peer.bytes[M.STOP_OFF + xr.CHECK_OFF : M.STOP_OFF + xr.CHECK_OFF + 4].view(torch.int32)
++        # (its check build) the owners' records of every selecting layer, in the receive buffer; compared row sets so far
++        self._xr = importlib.import_module(f"{KERNELS}.index_xrank")
++        lo = M.STOP_OFF + self._xr.PICK_PAD
++        self._index_records = self.peer.bytes[lo : lo + self._xr.PICK_LAYERS * self._xr.PICK_BYTES].view(torch.int32)
++        self._index_checked = [0, 0]  # (layer, row) sets compared, differing
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -697,12 +716,27 @@ class StepRunner:
+         elif line is not None and self.rank == 0:
+             logger.info("gfx1250 step: %s", line)
+         if line is not None and self._index_own is not None and self._index_own[2]:
+-            logger.info(
+-                "gfx1250 step: index split check: %d pick words differed from their owners' so far (rank %d)",
+-                int(self._index_diff[0]), self.rank,
+-            )
++            self._index_check()
+         return ms
+ 
++    def _index_check(self) -> None:
++        """(the index split's check build, once a statistics window) The last
++        target launch's picks: every selecting layer's rows another rank owns,
++        this rank's own selection against the owner's records, as sets."""
++        xr, (first, count, _) = self._xr, self._index_own
++        rows = [r for r in range(ROWS_PER_REQ) if not first <= r < first + count]
++        records = self._index_records.cpu().numpy().reshape(xr.PICK_LAYERS, ROWS_PER_REQ, 256, 4)
++        bad = []
++        for layer, irow in self.tables.irow.items():
++            local = irow.cpu().numpy().reshape(-1, 512, 4)[:ROWS_PER_REQ]
++            bad += [(layer, r) for r in pick_sets_differing(local, records[xr.slot_of(layer)], rows)]
++            self._index_checked[0] += len(rows)
++        self._index_checked[1] += len(bad)
++        logger.info(
++            "gfx1250 step: index split check: %d of %d (layer, row) pick sets differed from their owners' so far%s (rank %d)",
++            self._index_checked[1], self._index_checked[0], f"; now {bad[:6]}" if bad else "", self.rank,
++        )
++
+     def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback, state=None) -> tuple:
+         """Points the preparation launch at this step's tensors; returns their
+         addresses and strides (the key of the step's CUDA graph: a replay
+-- 
+2.43.0
+

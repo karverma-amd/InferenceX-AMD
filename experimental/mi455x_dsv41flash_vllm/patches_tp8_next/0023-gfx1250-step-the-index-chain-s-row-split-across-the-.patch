@@ -1,0 +1,565 @@
+From fbae2109d93769e7cdd647fa3e66b80a04134d2b Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:22:40 +0000
+Subject: [PATCH 23/24] gfx1250 step: the index chain's row split across the TP
+ group (VLLM_DSV41_MONO_INDEX_SPLIT)
+
+The layer stamps at TP8 put an indexer layer's context-dependent time in
+its scorer: 25 us a FULL layer and 60 us on layer 20 at a 340K-token
+context (170K and 340K keys), about 135 us a step, and growing with the
+context; the selection adds 6 and 13. Every rank scores every verify row
+against the whole index: 2 x 4096 MACs a key and row, the same work eight
+times.
+
+With the split each verify row has one owner (runner.index_rows: TP8 a row
+each for ranks 0..5; TP4 2, 2, 1, 1):
+- the other ranks read its index bound as 0 (topk.bound_at): no score task,
+  no selection; an empty row's padding goes to the sink row (topk._emit_any);
+  the grouped scorer's row loop traces the owned rows only;
+- its picks cross in kernels/index_xrank.py: the owner's selection group's
+  last CTA pushes the row's 512 {pool row} words, tagged, to every rank's
+  receive buffer; the row's (idle) group's first CTA on the other ranks
+  stores them in irow with the layer's tag. D and every later reader are
+  unchanged.
+'check' keeps every rank's own selection and counts the pick words that
+differ from the owner's.
+
+Off by default: the default builds are byte-identical at TP4 and TP8. The
+split builds compile at both (a rank with rows, a rank without, the check
+build; scratch 48-52 B a lane against 712). CPU only so far.
+---
+ .../amd/test_gfx1250_step_build.py            | 29 +++++++
+ .../amd/test_gfx1250_step_runner.py           |  9 ++
+ .../amd/mono/gfx1250/kernels/index_score.py   | 59 ++++++-------
+ .../amd/mono/gfx1250/kernels/index_xrank.py   | 86 +++++++++++++++++++
+ .../amd/mono/gfx1250/kernels/step.py          | 30 +++++--
+ .../amd/mono/gfx1250/kernels/topk.py          | 50 +++++++++--
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 33 ++++++-
+ 7 files changed, 253 insertions(+), 43 deletions(-)
+ create mode 100644 vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 5ba3bca..593f619 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -143,6 +143,35 @@ def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
+     assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
+ 
+ 
++def test_the_index_row_split_builds_for_every_rank():
++    """`index_own` limits a rank's index chain to its rows: other target code
++    (a rank with rows, a rank without, the check build), the draft launch's
++    unchanged; its records sit past the layer stamps in the receive buffer's
++    slack."""
++    from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_xrank as X
++
++    def elf(part, rank, own):
++        launch, _ = step.build(
++            C.ROWS_PER_REQ, rank, part=part, sources="test", NL=C.NL, ndr=C.NDR,
++            trd=C.SPEC_TOKENS, kv_rec="fp8", index_own=own,
++        )
++        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++        (code,) = launcher_code_objects(launch)
++        return code
++
++    plain = elf("target", 0, None)
++    seen = {plain}
++    for rank in sorted({0, C.TP - 1}):
++        first, count = R.index_rows(rank, C.TP)
++        for own in ((first, count), (first, count, True)):
++            code = elf("target", rank, own)
++            assert code not in seen and Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
++            seen.add(code)
++    assert elf("draft", 0, R.index_rows(0, C.TP)) == elf("draft", 0, None)
++    assert X.PICK_PAD >= step.LSTAMP_PAD + step.LSTAMP_BYTES and X.PICK_ROWS == C.ROWS_PER_REQ
++    assert step.STOP_OFF + X.CHECK_OFF + 8 <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
++
++
+ def test_the_start_stamps_are_past_the_stop_area():
+     assert step.LITE_PAD >= R.STOP_WORDS * 4
+ 
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 1fbf502..cbb0114 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -227,6 +227,15 @@ def test_a_requests_first_steps_are_one_line():
+     assert "to the next one's start 0.300 1.800 ms" in line
+ 
+ 
++def test_the_index_row_split_deals_every_row_to_one_rank():
++    for tp in (2, 4, 8):
++        rows = [R.index_rows(rank, tp) for rank in range(tp)]
++        served = [r for first, count in rows for r in range(first, first + count)]
++        assert served == list(range(R.ROWS_PER_REQ))  # in order, each once
++    assert [R.index_rows(rank, 8) for rank in range(8)] == [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 0), (6, 0)]
++    assert [R.index_rows(rank, 4) for rank in range(4)] == [(0, 2), (2, 2), (4, 1), (5, 1)]
++
++
+ def test_compile_only_is_scoped(monkeypatch):
+     monkeypatch.delenv("COMPILE_ONLY", raising=False)
+     with pytest.raises(RuntimeError), R.compile_only():
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
+index 798ebd4..c9e5751 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_score.py
+@@ -208,7 +208,7 @@ def rx_prefill(c):
+     RB = SCORE_RB
+     ln = l
+     tc = fx.min(ln, I32(TR - 1))
+-    bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
++    bdt = TK.bound_at(c["ibound"], tc)
+     cxt = TK.rx_context(c, tc, bdt)
+     qt = fx.max(hx.gload(c["ibat"] + i64(tc) * 4, I32), I32(0))
+     cnt = (ln < TR).select(IP.score_tasks(cxt, TCOLS_), I32(0))
+@@ -294,7 +294,7 @@ def stage_score_any(c, isrx):
+     TCOLS_ = SUB_ * CHUNK
+     ocnt = sm + O_SCNT
+     tc = fx.min(t, I32(TR - 1))
+-    bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
++    bdt = TK.bound_at(c["ibound"], tc)
+     cxt = fx.max(bdt, I32(0))
+     if isrx:
+         cxt = TK.rx_context(c, tc, bdt)
+@@ -497,7 +497,7 @@ def stage_score_grouped(c):
+     TR = c["TR"]
+     osr = sm + O_SRB
+     tc = fx.min(t, I32(TR - 1))
+-    bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
++    bdt = TK.bound_at(c["ibound"], tc)
+     if t < TR:
+         hx.lstore(osr + t * 4, fx.max(bdt, I32(0)))
+         hx.lstore(osr + (64 + t) * 4, bdt)
+@@ -567,32 +567,33 @@ def stage_score_grouped(c):
+                 rbo = rbo + ilw8v
+             cx = cxv[r]
+             bd = bdv[r]
+-            if fx.const_expr(c["ifp4"]):   # (S5 tqreg) row r + 1's query loaded past row r's WMMAs, before its chains
+-                sc, qn = fp4_score_pipe(sm, r, l, kb, ks, qn, (lambda rr=r + 1: fp4_ldq(rr, qb, sm, l)) if r + 1 < TR else None)
+-            else:
+-                tot = F32(0.0)
+-                for mi in range_constexpr(2):
+-                    qrow = sm + O_Q + r * (HEADS * DIM) + (mi * 16 + l % 16) * DIM
+-                    qp = [hx.lload(qrow + (l // 16) * 16 + cc * 32, I32, 4) for cc in range(4)]
+-                    qv = fx.Vector.from_elements([qp[cc][e] for cc in range(4) for e in range(4)], I32)
+-                    hw = hx.lload(sm + O_W + r * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8)
+-                    acc = hx.wmma_mx(qv, ONE4, kb, ONE4, fx.Vector.filled(8, 0.0, F32))
+-                    for i_ in range_constexpr(8):
+-                        tot = tot + fx.max(acc[i_] * ks, F32(0.0)) * hw[i_]
+-                sc = tot + tot.shuffle_xor(16, 32)
+-            v = (col < cx).select(sc, F32(float("-inf")))
+-            if (cx > I32(TOPK)) & (l < 16) & (col < ((cx + (CHUNK - 1)) // CHUNK) * CHUNK):
+-                c["stx"](c["ilog"] + i64(rlo) * 4, v)
+-            if iprv != I32(0):
+-                m = (v != v).select(F32(float("-inf")), v)
+-                for o_ in range_constexpr(3):
+-                    m = fx.max(m, m.shuffle_xor(1 << o_, 32))
+-                m = fx.min(m, F32(FLT_MAX))
+-                bk = col // 8
+-                nblk = (bd + 7) // 8
+-                m = (bk == nblk - 1).select(F32(float("inf")), m)
+-                if (cx > I32(TOPK)) & (l < 16) & (l % 8 == 0) & (bk < nblk):
+-                    c["stx"](c["ibmax"] + i64(rbo) * 4, m)
++            if fx.const_expr(TK.owned_py(r)):   # (vLLM, a row split: another rank scores the other rows -- no WMMA, no store)
++                if fx.const_expr(c["ifp4"]):   # (S5 tqreg) row r + 1's query loaded past row r's WMMAs, before its chains
++                    sc, qn = fp4_score_pipe(sm, r, l, kb, ks, qn, (lambda rr=r + 1: fp4_ldq(rr, qb, sm, l)) if r + 1 < TR else None)
++                else:
++                    tot = F32(0.0)
++                    for mi in range_constexpr(2):
++                        qrow = sm + O_Q + r * (HEADS * DIM) + (mi * 16 + l % 16) * DIM
++                        qp = [hx.lload(qrow + (l // 16) * 16 + cc * 32, I32, 4) for cc in range(4)]
++                        qv = fx.Vector.from_elements([qp[cc][e] for cc in range(4) for e in range(4)], I32)
++                        hw = hx.lload(sm + O_W + r * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8)
++                        acc = hx.wmma_mx(qv, ONE4, kb, ONE4, fx.Vector.filled(8, 0.0, F32))
++                        for i_ in range_constexpr(8):
++                            tot = tot + fx.max(acc[i_] * ks, F32(0.0)) * hw[i_]
++                    sc = tot + tot.shuffle_xor(16, 32)
++                v = (col < cx).select(sc, F32(float("-inf")))
++                if (cx > I32(TOPK)) & (l < 16) & (col < ((cx + (CHUNK - 1)) // CHUNK) * CHUNK):
++                    c["stx"](c["ilog"] + i64(rlo) * 4, v)
++                if iprv != I32(0):
++                    m = (v != v).select(F32(float("-inf")), v)
++                    for o_ in range_constexpr(3):
++                        m = fx.max(m, m.shuffle_xor(1 << o_, 32))
++                    m = fx.min(m, F32(FLT_MAX))
++                    bk = col // 8
++                    nblk = (bd + 7) // 8
++                    m = (bk == nblk - 1).select(F32(float("inf")), m)
++                    if (cx > I32(TOPK)) & (l < 16) & (l % 8 == 0) & (bk < nblk):
++                        c["stx"](c["ibmax"] + i64(rbo) * 4, m)
+ 
+     pf = c.get("score_pf", SCORE_PREFETCH)
+     last = fx.max(vb + (nme - 1) * ncta, vb)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
+new file mode 100644
+index 0000000..33095bf
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/index_xrank.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# ruff: noqa
++# fmt: off
++"""The index chain's row split across the TP group (step.build(index_own=...)): a verify row's picks travel from the
++rank that scores and selects it to the others.
++
++Every rank of ROCm/ATOM's kernel scores every verify row against the whole index and selects its top-512: the same
++work on every rank, and the part of an indexer layer that grows with the context. With a split each row has one owner
++(topk.IOWN: a contiguous range of rows a rank); the other ranks read its bound as 0 (topk.bound_at), so they neither
++score nor select it, and an empty row's -1 padding goes to the sink row (topk._emit_any). The picks then cross here:
++
++    export   the last CTA of the owned row's selection group waits for the row's 512 tagged {pool row, tag} words in
++             irow (the selection's stores, any of its paths) and pushes them, two a thread, as one 16 B record
++             {pool row, pool row, 0, tag} to every other rank's receive buffer (PICK_PAD past its STOP word);
++    import   the first CTA of another rank's row's group (idle: the row reads as empty) polls its own receive buffer
++             for the record and stores the two picks in irow with this layer's tag, as the selection would have.
++
++The readers (attention's D, every layer that reads these picks) are unchanged: they poll or read irow. A rank's picks
++are what every rank computes today (the queries, head weights and keys are the same bits on every rank), so the
++selection is the same; the check build (index_own=(first, count, True)) keeps every rank's own selection and counts
++the words where the owner's differ (CHECK_OFF in the receive buffer).
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import range_constexpr
++
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import sample_common as SPC
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import topk as TK
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import SEL_SLOT
++
++I32 = fx.Int32
++PICK_PAD = 1 << 20              # bytes from a receive buffer's STOP word to the picks' records (past the stamps' slack)
++PICK_ROWS = 6                   # verify rows of one request (the split is a one-request build's)
++PICK_BYTES = PICK_ROWS * 256 * 16   # [row][thread] 16 B: {pool row of slot 2 t, of slot 2 t + 1, 0, tag}
++CHECK_OFF = PICK_PAD + PICK_BYTES   # (the check build) an i32 count of pick words that differed from the owner's
++assert CHECK_OFF + 8 <= (2 << 20)
++
++
++def i64(x):
++    return fx.Int64(x)
++
++
++def _is_owner(row):
++    """(traced) whether this build's rank owns verify row `row`: the split's rows, also in its check build."""
++    first, count = TK.IOWN[0][0], TK.IOWN[0][1]
++    return (row >= I32(first)) & (row < I32(first + count))
++
++
++@ASTRewriter.transform
++def stage_picks(c, x0, G, tag):
++    """The export and the import of a selecting layer's picks (module comment). x0, G: the layer's selection groups
++    (row j's CTAs x0 + j G .. x0 + (j + 1) G - 1, mod the grid); c: the selection's context (t, b, TR, rank, irow) with
++    xrecv, the ranks' receive buffers at their picks' records (thunks); tag: the layer's pick tag."""
++    t, b, TR, rank = c["t"], c["b"], c["TR"], c["rank"]
++    check = len(TK.IOWN[0]) > 2 and bool(TK.IOWN[0][2])
++    bb = (b - x0 + I32(D.CTAS)) % I32(D.CTAS)
++    jj = bb // G
++    g = bb % G
++    inrow = jj < I32(TR)
++    mine = _is_owner(jj)
++    loc = c["irow"] + i64(jj * TK.KSEL + t * 2) * SEL_SLOT + i64(8)   # this thread's two picks' {pool row, tag} words
++    rec = i64(jj * 256 + t) * 16                                        # their record in a rank's receive buffer
++    if inrow & mine & (g == G - 1):
++        p0 = hx.get(loc, tag, 3)
++        p1 = hx.get(loc + i64(SEL_SLOT), tag, 3)
++        v = fx.Vector.from_elements([p0, p1, I32(0), tag], I32)
++        for o in range_constexpr(D.TP):
++            if fx.const_expr(o != rank):
++                hx.gstore_b128_sys(c["xrecv"][o]() + rec, v)
++    if inrow & (g == 0):
++        if mine == (I32(0) != I32(0)):
++            w = SPC.poll_unit(c["xrecv"][rank]() + rec, tag)
++            if fx.const_expr(check):   # every rank selected every row: the owner's words against this rank's own
++                l0 = hx.get(loc, tag, 3)
++                l1 = hx.get(loc + i64(SEL_SLOT), tag, 3)
++                nd = (w[0] != l0).select(I32(1), I32(0)) + (w[1] != l1).select(I32(1), I32(0))
++                if nd != I32(0):
++                    hx.atomic_add(c["xrecv"][rank]() + i64(PICK_BYTES), nd)
++            else:
++                hx.stx_dev(loc, fx.Vector.from_elements([w[0], tag], I32))
++                hx.stx_dev(loc + i64(SEL_SLOT), fx.Vector.from_elements([w[1], tag], I32))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 319cadd..900fe40 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -47,6 +47,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import compressor as CS
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import draft_ctx as CX
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_score as SC
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import topk as TK
++from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_xrank as XR
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import engram as ES
+ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import (CL, CTAS, KWOA, NWOA, QL, THREADS, handoff, i64, pf_rows, smem_layout, stage_A,
+                          stage_C, stage_D, stage_E, stage_F_cluster, stage_kv, tp_allreduce)
+@@ -275,7 +276,8 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
+ 
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False):
++          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
++          index_own=None):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -306,6 +308,16 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     layer_stamps = bool(layer_stamps)
+     if layer_stamps:
+         keyed = keyed + (("layer_stamps", True),)
++    # (vLLM) the index chain's row split across the TP group (index_xrank): index_own = (first, count) -- the verify rows
++    # this rank scores and selects; the others' picks come from the ranks that serve them -- or (first, count, True), the
++    # check build (every rank still selects every row and counts the picks that differ from the owner's). One request
++    # (TR = 6 rows), vLLM's FP8 index cache. Off (None) by default: the default build's code and key are unchanged.
++    if index_own is not None:
++        index_own = tuple(index_own)
++        assert TR == XR.PICK_ROWS and not index_fp4, "the index row split: one request, the FP8 index cache"
++        assert len(index_own) in (2, 3) and 0 <= index_own[0] and index_own[0] + index_own[1] <= TR and index_own[1] >= 0
++        assert XR.PICK_PAD >= LSTAMP_PAD + LSTAMP_BYTES, "recv: the picks' records past the layer stamps"
++        keyed = keyed + (("index_own", index_own),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -321,6 +333,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+              tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32):
+         hx.ROT[0] = fx.Int32(rot)
+         MS.UG_FP4[0] = ug_fp4   # (trace-time: the body is traced at its first launch, after any other build's)
++        TK.IOWN[0] = index_own if part != "draft" else None   # (the draft rows run no index chain)
+         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
+         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
+         hx.NB16 = True
+@@ -949,7 +962,7 @@ def layer_part(E, Ly, part):
+             early = fx.Int32(0) != fx.Int32(0)
+             if fx.const_expr(TR <= 6):
+                 lge = hx.opaque_v(fx.thread_idx.x) % 32
+-                bme = TK.wave_max((lge < TR).select(hx.gload(ltab(fp, Ly, "ibound")() + i64(fx.min(lge, fx.Int32(TR - 1))) * 4, fx.Int32), fx.Int32(0)))
++                bme = TK.wave_max((lge < TR).select(TK.bound_at(ltab(fp, Ly, "ibound")(), fx.min(lge, fx.Int32(TR - 1))), fx.Int32(0)))
+                 early = (((lfl2 & fx.Int64(2)) != fx.Int64(0)) & ((lfl2 & fx.Int64(64)) == fx.Int64(0))
+                          & (ltab(fp, Ly, "ibat")() != fx.Int64(0)) & (bme > fx.Int32(SC.GROUPED_MIN_BOUND)))
+             crf = plog(CRF_OFF) + i64(par) * 512
+@@ -1001,7 +1014,7 @@ def layer_part(E, Ly, part):
+                     if isrx:                    # CTAs' wait) -> LDS
+                         lnp = hx.opaque_v(fx.thread_idx.x) % 32
+                         rnp = fx.min(lnp, fx.Int32(TR - 1))
+-                        nmp = TK.wave_max((lnp < TR).select(TK.rx_context(cs_, rnp, hx.gload(cs_["ibound"] + i64(rnp) * 4, fx.Int32)), fx.Int32(0)))
++                        nmp = TK.wave_max((lnp < TR).select(TK.rx_context(cs_, rnp, TK.bound_at(cs_["ibound"], rnp)), fx.Int32(0)))
+                         TK.select_ma_prep(cs_, (nmp > fx.Int32(TK.MC_G_MIN_N)).select(fx.Int32(TK.MC_G), fx.Int32(TK.MC_G_SHORT)),
+                                           fptr(fp, "mchist") + i64(MA_KB) + i64((Ly >> 2) & 3) * TK.MA_KEEP)
+                 # (segsel) the candidate layer on the grouped scorer: every score task counts its 8192-column segment (the
+@@ -1014,7 +1027,7 @@ def layer_part(E, Ly, part):
+                     cs_ = cwith(cs_, segcnt=fptr(fp, "mchist") + i64(Ly) * TK.MC_LAYER)
+                 if fx.const_expr(TR <= 6):   # (c1: one request) long FULL contexts score each key tile once for every row
+                     lg = hx.opaque_v(fx.thread_idx.x) % 32   # (short contexts keep the per-row tasks: more CTAs in parallel)
+-                    bmx = TK.wave_max((lg < TR).select(hx.gload(cs_["ibound"] + i64(fx.min(lg, fx.Int32(TR - 1))) * 4, fx.Int32), fx.Int32(0)))
++                    bmx = TK.wave_max((lg < TR).select(TK.bound_at(cs_["ibound"], fx.min(lg, fx.Int32(TR - 1))), fx.Int32(0)))
+                     grp = (isrx == (fx.Int32(0) != fx.Int32(0))) & (bmx > fx.Int32(SC.GROUPED_MIN_BOUND))
+                     nchk = SC.IP.score_tasks(fx.max(bmx, fx.Int32(0)), fx.Int32(SC.CHUNK))
+                     if isrx | (bmx <= fx.Int32(SC.GROUPED_MIN_BOUND)):
+@@ -1046,7 +1059,7 @@ def layer_part(E, Ly, part):
+                 # (the selection tree's levels past the first only when a row has more than one level-0 list: every row's
+                 # input count n <= SEG -> level 0 already writes the final picks; its empty level-1 pass + handoff skipped)
+                 lnr = hx.opaque_v(fx.thread_idx.x) % 32
+-                bdr = hx.gload(cs_["ibound"] + i64(fx.min(lnr, fx.Int32(TR - 1))) * 4, fx.Int32)
++                bdr = TK.bound_at(cs_["ibound"], fx.min(lnr, fx.Int32(TR - 1)))
+                 nrow = fx.max(bdr, fx.Int32(0))
+                 if isrx:
+                     nrow = TK.rx_context(cs_, fx.min(lnr, fx.Int32(TR - 1)), bdr)
+@@ -1086,7 +1099,7 @@ def layer_part(E, Ly, part):
+                             gg = sl.select(fx.Int32(GS), fx.Int32(GB))
+                             r2 = fx.min(bb2 // gg, fx.Int32(TR - 1))
+                             g2 = bb2 % gg
+-                            bd2 = fx.max(hx.gload(cs_["ibound"] + i64(r2) * 4, fx.Int32), fx.Int32(0))
++                            bd2 = fx.max(TK.bound_at(cs_["ibound"], r2), fx.Int32(0))
+                             q2 = fx.max(hx.gload(cs_["ibat"] + i64(r2) * 4, fx.Int32), fx.Int32(0))
+                             if sl:
+                                 if mfdone == fx.Int32(0):   # (c1: select_mf's fallback, the anchor written)
+@@ -1147,6 +1160,11 @@ def layer_part(E, Ly, part):
+                                      mh + i64(Ly) * TK.MC_LAYER + i64(TK.MC_HIST), isrx, gsel,
+                                      oc=mh + i64(MC_OC_SLOT) * TK.MC_LAYER)
+                     # (no SELECT0 handoff: the picks are tagged data in irow, D polls its keys' words; selown)
++                if fx.const_expr(TK.IOWN[0] is not None):   # (vLLM) the row split: this layer's picks between the ranks,
++                    # by the selection groups of this layer's path (select_ma's from CTA MA_X0; layer 20's GS0 a row)
++                    XR.stage_picks(cwith(cs_, xrecv=[atab(fp, f"recv{o_}", i64(STOP_OFF + XR.PICK_PAD)) for o_ in range(D.TP)]),
++                                   isrx.select(fx.Int32(TK.MA_X0), fx.Int32(0)),
++                                   cs_["iprod"].select(fx.Int32(GS0), gsel), cs_["seltag"])
+ 
+     if fx.const_expr(LSTF):   # (vLLM, measurement) this CTA's A, kv, C and index stages are behind: D follows
+         hx.lite_put(lsa + i64(7 * D.CTAS * 4))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/topk.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/topk.py
+index 4e6686a..d39856c 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/topk.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/topk.py
+@@ -246,7 +246,7 @@ def selection_levels(c, isrx):
+     bound = I32(0)
+     for group in range_constexpr((c["TR"] + 31) // 32):
+         row = fx.min(c["l"] + group * 32, I32(c["TR"] - 1))
+-        bound = fx.max(bound, hx.gload(c["ibound"] + i64(row) * 4, I32))
++        bound = fx.max(bound, bound_at(c["ibound"], row))
+     bound = wave_max(bound)
+     # REINDEX scores at most 2048 retained blocks x 8 rows.
+     sel = isrx.select(I32(2), IP.tree_levels(bound, KSEL))
+@@ -271,6 +271,41 @@ def _n_of_rt(c, mode, tok, bd):
+     return nx
+ 
+ 
++# (vLLM) A row split of the index chain (step.build(index_own=(first, count[, check]))): the verify rows this rank scores
++# and selects; the other rows' picks come from the ranks that serve them (index_xrank.stage_picks). None: every row, as
++# ROCm/ATOM's kernel. Trace-time state, set by the step body before its stages are traced.
++IOWN = [None]
++
++
++def _split():
++    """The rows this build's index chain is limited to, (first, count), or None (no split, or its check build)."""
++    own = IOWN[0]
++    return None if own is None or (len(own) > 2 and own[2]) else (own[0], own[1])
++
++
++def owned_py(row):
++    """(trace time) whether this build's index chain serves verify row `row` (an int)."""
++    own = _split()
++    return own is None or own[0] <= row < own[0] + own[1]
++
++
++def owned(row):
++    """(traced) the same for a traced or int row; None without a split."""
++    own = _split()
++    if own is None:
++        return None
++    r = I32(row) if isinstance(row, int) else row
++    return (r >= I32(own[0])) & (r < I32(own[0] + own[1]))
++
++
++def bound_at(base, row):
++    """Verify row `row`'s index bound as the index chain reads it: its word of the step's bounds; 0 for a row another
++    rank serves (nothing to score or select here)."""
++    v = hx.gload(base + i64(row) * 4, I32)
++    o = owned(row)
++    return v if o is None else o.select(v, I32(0))
++
++
+ def _sel_put_real(c, fslot, real):
+     """The {real, tag} half (8 B, device scope) of a pick's irow slot (attention.SEL_SLOT bytes: {real, tag, pool row, tag}; each half is
+     self-tagged, a reader polls its 8-byte half for this layer's tag: attention._selr, which reads the pool row at +8). Stored as soon as
+@@ -297,7 +332,10 @@ def _emit_any(c, mode, lev, final, tok, j, q, k, lstride, cur, pbase, pos, bits,
+     col = (lev == 0).select(j * SEG + ii, cl)
+     col = (ii >= 0).select(col, I32(-1))
+     cc = fx.max(col, I32(0))
+-    fslot = i64(final.select(tok, I32(T)) * k + pos) * 4
++    keep = final
++    if fx.const_expr(_split() is not None):   # (vLLM) another rank's row (its bound reads 0 here: only the -1 padding
++        keep = final & owned(tok)             # of an empty row is emitted) -> the sink row T, not that row's picks
++    fslot = i64(keep.select(tok, I32(T)) * k + pos) * 4
+     if mode == MODE_BLK:
+         c["stx"](c["icand"] + fslot, col)
+     else:
+@@ -348,7 +386,7 @@ def stage_select_any(c, lev, nlev, mode):
+     TR = c["TR"]
+     ocnt = c["sm"] + O_CNT
+     tc = fx.min(t, I32(TR - 1))
+-    bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
++    bdt = bound_at(c["ibound"], tc)
+     qt = hx.gload(c["ibat"] + i64(tc) * 4, I32)
+     nnt = _n_of_rt(c, mode, tc, bdt)
+     myc = _list_count_rt(nnt, lev, fan)   # thread t: row t's task count
+@@ -472,7 +510,7 @@ def select_mc(c, hb, ctr, isrx, G, anc=None, x0=None, oc=None):   # oc: the per-
+     g = b % G
+     if b < TR * G:
+         if t == 0:
+-            bd0 = hx.gload(c["ibound"] + i64(r) * 4, I32)
++            bd0 = bound_at(c["ibound"], r)
+             bd = fx.max(bd0, I32(0))
+             if isrx:
+                 bd = fx.max(rx_context(c, r, bd0), I32(0))
+@@ -796,7 +834,7 @@ def select_ma_prep(c, G, kp):
+     if bx < TR * G:
+         r = bx // G
+         g = bx % G
+-        bd0 = hx.gload(c["ibound"] + i64(r) * 4, I32)
++        bd0 = bound_at(c["ibound"], r)
+         n = fx.max(rx_context(c, r, bd0), I32(0))
+         ia = g * ((n + (G - 1)) // G) + t
+         lo = hx.gload(kp + i64(MA_KANC) + i64(r) * 4, F32) - F32(MA_S)
+@@ -994,7 +1032,7 @@ def select_mf(c, ctr, G, mf, kp):
+     done = I32(0)
+     if b < TR * G:
+         if t == 0:
+-            bd0 = hx.gload(c["ibound"] + i64(r) * 4, I32)
++            bd0 = bound_at(c["ibound"], r)
+             hx.lstore(sm + O_MC, fx.Vector.from_elements([I32(0), I32(0), k, fx.max(bd0, I32(0))], I32))
+             hx.lstore(sm + O_MAL + 72, fx.Vector.from_elements([I32(0), I32(0)], I32))
+         hx.lstore(sm + O_MCH + t * 4, I32(0))
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index e618c58..080a81e 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -162,6 +162,20 @@ def layer_stamp_record(step: int, start: int, end: int, draft: tuple | None, sta
+ 
+ 
+ FIRST_STEPS = 12  # (a GAP_ENV build) a request's first served steps whose times are logged when it ends
++# The index chain's row split across the TP group (`kernels/index_xrank.py`): "1" -- each verify row's index scores and
++# top-512 come from one rank (`index_rows`), the others receive its picks; "check" -- every rank still selects every
++# row, and counts the picks that differ from the owner's (logged with the statistics). Off by default; the same on
++# every rank of the group.
++INDEX_SPLIT_ENV = "VLLM_DSV41_MONO_INDEX_SPLIT"
++
++
++def index_rows(rank: int, tp: int, rows: int = ROWS_PER_REQ) -> tuple[int, int]:
++    """`(first, count)`: the verify rows whose index scores and selection rank
++    `rank` of `tp` serves with the row split. The rows in order, one more to
++    the first ranks when they do not divide: a row each for ranks 0..5 of TP8
++    (ranks 6 and 7 none), 2, 2, 1, 1 at TP4."""
++    base, extra = divmod(rows, tp)
++    return rank * base + min(rank, extra), base + (1 if rank < extra else 0)
+ 
+ 
+ def first_steps_line(first: list, steps: int, queued_ms: float = 0.0) -> str:
+@@ -421,6 +435,13 @@ class StepRunner:
+             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+         self._ug_fp4 = ug_act == "fp4"
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
++        split = os.environ.get(INDEX_SPLIT_ENV, "0")
++        if split not in ("0", "1", "check"):
++            raise MonoUnsupported(f"{INDEX_SPLIT_ENV}={split!r}: 0, 1 or check")
++        self._index_own = None if split == "0" else (*index_rows(self.rank, TP), split == "check")
++        # (its check build) the count of pick words that differed from their owners', in the receive buffer
++        xr = importlib.import_module(f"{KERNELS}.index_xrank")
++        self._index_diff = self.peer.bytes[M.STOP_OFF + xr.CHECK_OFF : M.STOP_OFF + xr.CHECK_OFF + 4].view(torch.int32)
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -492,7 +513,10 @@ class StepRunner:
+             nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
+             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
+             + (", draft launch stamps (a measurement build)" if self._gap else "")
+-            + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
++            + (", layer stamps (a measurement build)" if self._layer_stamps else "")
++            + ("" if self._index_own is None else
++               f", index rows {self._index_own[0]}..{self._index_own[0] + self._index_own[1] - 1} of the group's split"
++               + (" (check build: every row selected here too)" if self._index_own[2] else "")), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -508,7 +532,7 @@ class StepRunner:
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+                     sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap,
+-                    layer_stamps=self._layer_stamps)
++                    layer_stamps=self._layer_stamps, index_own=self._index_own)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+@@ -672,6 +696,11 @@ class StepRunner:
+             logger.info("gfx1250 step: %s", line)
+         elif line is not None and self.rank == 0:
+             logger.info("gfx1250 step: %s", line)
++        if line is not None and self._index_own is not None and self._index_own[2]:
++            logger.info(
++                "gfx1250 step: index split check: %d pick words differed from their owners' so far (rank %d)",
++                int(self._index_diff[0]), self.rank,
++            )
+         return ms
+ 
+     def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback, state=None) -> tuple:
+-- 
+2.43.0
+

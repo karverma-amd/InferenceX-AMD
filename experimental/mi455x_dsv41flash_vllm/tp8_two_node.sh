@@ -11,7 +11,7 @@
 #   ./tp8_two_node.sh stop      # SIGTERM to both servers, the leader first; containers removed; VRAM and kernel log checked
 #
 # The serve.sh knobs pass through (MONO, EXTRA_ENV, ASYNC_DEPTH, KV_DTYPE, SYNTHETIC, ...). PATCHES_DIR defaults to
-# patches_tp8/ (the TP8 series: the only step kernels here that build at TP8).
+# patches_tp8/ (the TP8 series: the only step kernels here that build at TP8); NEXT=1 adds patches_tp8_next/.
 #
 # stop is not `docker rm -f`: on 2026-12-18 that, during the leader's start-up with the follower already gone, left
 # no-retry page faults in the kernel log and two dead workers holding ~100 GB of VRAM each on the leader.
@@ -69,6 +69,13 @@ case ${1:-} in
     ;;
   start)
     P=${PATCHES_DIR:-$HERE/patches_tp8}
+    if [ "${NEXT:-0}" = 1 ]; then   # patches_tp8/ plus patches_tp8_next/ (work past the TP8 runs: see README_TP8.md)
+      P=$HERE/runs/tp8/patches_run
+      for h in local peer; do
+        mk="rm -rf $P && mkdir -p $P && cp $HERE/patches_tp8/*.patch $HERE/patches_tp8_next/*.patch $P/"
+        if [ $h = local ]; then bash -c "$mk"; else $SSH "$mk"; fi
+      done
+    fi
     common="NAME=$NAME TP=8 NNODES=2 MASTER_ADDR=$MASTER_ADDR PATCHES_DIR=$P MONO=${MONO:-1} SYNTHETIC=${SYNTHETIC:-1} ROTATION=${ROTATION:-vote} ASYNC_DEPTH=${ASYNC_DEPTH:-} KV_DTYPE=${KV_DTYPE:-fp8} IMAGE=$IMAGE"
     mkdir -p "$OUT/node0"
     env $common NODE_RANK=0 NET_IF="$NET_IF" EXTRA_ENV="${EXTRA_ENV:-}" OUT="$OUT/node0" "$HERE/serve.sh" || exit 1

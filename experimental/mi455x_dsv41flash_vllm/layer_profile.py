@@ -2,7 +2,8 @@
 """Where a step's GPU time goes, layer by layer, from a layer-stamps measurement build of the gfx1250 step kernel.
 
 Serve with `EXTRA_ENV="VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_GAP=1"`: every CTA then stamps its
-five points of each layer (its entry; before wo_a; past the attention's TP sum; the routed down; the push), and
+up to eight points of each layer (its entry; the scorer's start and end on an indexer layer; before D; before wo_a;
+past the attention's TP sum; the routed down; the push), and
 each rank appends one step in 256 to `<OUT>/layers.rank<r>.bin`. The columns are what runs after each point: the
 attention up to D (with the index stages on an indexer layer); wo_a, wo_b and the TP sum; the FFN post, router, top-k
 and routed up/gate; the routed down; the push, combine, TP sum and the next layer's attention post. This prints, a rank file:
@@ -33,9 +34,10 @@ US = 0.01  # microseconds a tick of the 100 MHz steady counter
 
 
 # A layer's stamp points in time order, by the points a build stores, and what runs after each
-ORDER = {3: [0, 1, 2], 5: [0, 3, 4, 1, 2]}
+ORDER = {3: [0, 1, 2], 5: [0, 3, 4, 1, 2], 8: [0, 5, 6, 7, 3, 4, 1, 2]}
 NAMES = {3: ["A .. UG", "down", "push .. end"],
-         5: ["A,kv,C,idx,D", "E4,F3,TP sum", "post,router,UG", "down", "push .. end"]}
+         5: ["A,kv,C,idx,D", "E4,F3,TP sum", "post,router,UG", "down", "push .. end"],
+         8: ["A,kv,C,iq", "score", "select", "D", "E4,F3,TP sum", "post,router,UG", "down", "push .. end"]}
 
 
 def records(path):
@@ -70,6 +72,9 @@ def launch_profile(t, end_us):
     period as the median over the CTAs of their own differences; the last layer has no period (its end is the tail's).
     """
     layers = t.shape[0]
+    t = t.copy()
+    for k in range(t.shape[1] - 2, 0, -1):  # a point a layer does not stamp (no scorer): the next one's time
+        t[:, k] = np.where(np.isnan(t[:, k]), t[:, k + 1], t[:, k])
     flat = t.reshape(layers * t.shape[1], -1)
     nxt = np.vstack([flat[1:], np.full((1, flat.shape[1]), np.nan)])
     parts = np.nanmedian(nxt - flat, axis=1).reshape(layers, t.shape[1])
@@ -120,6 +125,19 @@ def main():
         print(f"{'layer':>5} {'kind':16} {'period':>8} " + " ".join(f"{n:>14}" for n in names))
         for layer in range(NL):
             print(f"{layer:5d} {kinds.get(layer, ''):16} {period[layer]:8.1f} " + " ".join(f"{x:14.1f}" for x in parts[layer]))
+        if parts.shape[1] == 8:  # the selection runs on some CTAs only: the others wait for its picks in D
+            print("indexer layers, from the layer's entry, over the CTAs (median / last): the scorer's start, its end, the selection's end")
+            acc = {}
+            for _, start, _, _, _, stamps in recs:
+                t = since(stamps[:NL], start)
+                for layer in range(NL):
+                    if np.isfinite(t[layer, 1]).any():
+                        rel = t[layer, 1:4] - np.nanmedian(t[layer, 0])
+                        acc.setdefault(layer, []).append([f(rel[k]) for k in range(3) for f in (np.nanmedian, np.nanmax)])
+            for layer in sorted(acc):
+                v = med(acc[layer])
+                print(f"  layer {layer:2d} {kinds.get(layer, ''):16}: score start {v[0]:6.1f} / {v[1]:6.1f}, score end {v[2]:6.1f} / {v[3]:6.1f}, "
+                      f"selection end {v[4]:6.1f} / {v[5]:6.1f}  ({len(acc[layer])} steps)")
         print("by kind (mean of the layers' medians; the last layer is in the tail):")
         for kind in sorted({kinds.get(layer, "plain") for layer in range(NL - 1)}):
             idx = [layer for layer in range(NL - 1) if kinds.get(layer, "plain") == kind]

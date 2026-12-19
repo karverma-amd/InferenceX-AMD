@@ -12,6 +12,9 @@
 #            long prompt). The measurement build logs every request's first served steps and what the regular path
 #            left queued before them: summarized after the slice
 #   hold     trace with VLLM_DSV41_MONO_HOLD_OUTPUT=1 (a regular step's tokens wait for the drafts it draws)
+#   xcheck   (patches_tp8_next) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects every row and compares
+#            each row's picks, as a set, with its owner's (logged with the step statistics)
+#   split    (patches_tp8_next) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1 (the index chain's row split)
 #
 #   tmux new -d -s c1run "ARMS='both profile' ./tp8_slices.sh"
 set -uo pipefail
@@ -39,12 +42,14 @@ failed() {  # either node's server died or logged a failed engine
 "$HERE/tp8_two_node.sh" check
 BOTH="VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1"
 for arm in $ARMS; do
-  mono=1; env="VLLM_DSV41_MONO_GAP=1"; kv=fp8
+  mono=1; env="VLLM_DSV41_MONO_GAP=1"; kv=fp8; next=${NEXT:-0}
   case $arm in
     base)    ;;
     both)    env+=" $BOTH" ;;
     trace)   env+=" $BOTH" ;;
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
+    xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1 ;;
+    split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1 ;;
     profile) env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers" ;;
     kvfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; kv=nvfp4_ds_mla ;;
     *) echo "unknown arm $arm"; continue ;;
@@ -52,7 +57,7 @@ for arm in $ARMS; do
   out="$AB/$arm"
   echo "=== $(date -u '+%F %T') TP8 slice $arm (MONO=$mono, kv $kv${env:+, $env}), ${SLICE_S}s"
   until idle; do echo "$(date -u +%T) waiting for idle GPUs on both hosts"; sleep 30; done
-  OUT="$out" MONO=$mono KV_DTYPE=$kv EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
+  OUT="$out" MONO=$mono KV_DTYPE=$kv NEXT=$next EXTRA_ENV="$env" "$HERE/tp8_two_node.sh" start || { echo "slice $arm: start failed"; continue; }
   ok=1; t0=$(date +%s)
   until curl -sf -m 5 http://localhost:8000/health >/dev/null; do
     if failed "$out" || [ $(( $(date +%s) - t0 )) -gt "$START_S" ]; then ok=0; break; fi
@@ -82,7 +87,7 @@ for arm in $ARMS; do
   rsync -a -e "ssh -q -o BatchMode=yes" "$PEER:$out/node1" "$out/" 2>/dev/null
   for n in node0 node1; do
     echo "-- $n"
-    grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
+    grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|index split check|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
       | sed -E 's/^.*(gfx1250 step)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
   done
   if [ "$arm" = trace ] || [ "$arm" = hold ]; then
@@ -108,7 +113,7 @@ if rows:
         print("  e.g.", r[0], "steps: periods", " ".join(f"{x:.2f}" for x in r[1][:8]), "| launches", " ".join(f"{x:.2f}" for x in r[2][:8]), f"| queued {r[4]:.2f}")
 PY
   fi
-  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ]; then
+  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ] || [ "$arm" = split ]; then
     for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
   fi
   sleep 10
