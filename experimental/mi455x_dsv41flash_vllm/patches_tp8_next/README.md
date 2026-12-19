@@ -20,4 +20,4 @@ exchange had no timeout. The slice was cut short: the leader's container was sto
 traffic, and another job was on one of its GPUs, so its step times mean nothing.
 
 Not done: the split itself (`=1`) has not served a token. No speed number, no accuracy run. The host tests pass with
-it (233 at TP4 and TP8), and its builds compile for a rank with rows, a rank without and the check build.
+it (230 at TP4 and TP8), and its builds compile for a rank with rows, a rank without and the check build.
