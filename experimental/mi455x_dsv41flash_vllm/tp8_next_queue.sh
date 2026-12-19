@@ -4,6 +4,12 @@
 #              GSM8K run, with real verification
 #   2 run      a 20-minute AgentX run (the default build, the three host switches)
 #   3 fp8      the same 20-minute run with vLLM's FP8 index keys: the same-session reference
+# and, on top of MXFP4 index keys, the host-side arms (20-minute AgentX runs unless said):
+#   nofence    VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's system-scope fence)
+#   hwq1       GPU_MAX_HW_QUEUES=1 (HIP's streams on one hardware queue)
+#   nofence_hwq1  both
+#   profile    a 3-minute slice of the measurement build (tp8_slices.sh arm mxfp4): the layer profile, and the
+#              host's side of each step (how long every rank waits for the previous target launch)
 # It starts at START (UTC, HH:MM; default: now), and only on idle GPUs on both hosts (it waits WAIT_MIN minutes for
 # them, then gives up). It stops, and runs nothing more, when
 #   - a stage's container was killed by someone else (a docker kill event before this queue's own stop), or
@@ -72,18 +78,23 @@ for stage in $STAGES; do
     gsm8k) OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 RECALL=1 EXTRA_ENV="$SW" "$HERE/tp8_gsm8k.sh" > "$Q/$stage.log" 2>&1 ;;
     run)   OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     fp8)   OUT="$out" NEXT=1 INDEX_DTYPE=fp8 EXTRA_ENV="$SW" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1; want=fp8 ;;
+    nofence) OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    hwq1)  OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW GPU_MAX_HW_QUEUES=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    nofence_hwq1) OUT="$out" NEXT=1 INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1 GPU_MAX_HW_QUEUES=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    profile) AB="$out" ARMS=mxfp4 SLICE_S=180 "$HERE/tp8_slices.sh" > "$Q/$stage.log" 2>&1 ;;
     *) echo "unknown stage $stage" ;;
   esac
   rm -f "$Q/stage_running"; wait $mon 2>/dev/null
   why=""
   k=$(killed_outside "$s0"); [ -n "$k" ] && why="the container was killed from outside: $k"
   [ -f "$Q/abort" ] && why="another job on the GPUs: $(tr '\n' ';' < "$Q/abort")"
-  logs=$(ls "$out"/node0/server.log 2>/dev/null)
+  logs=$(ls "$out"/node0/server.log "$out"/*/node0/server.log 2>/dev/null)
   [ -n "$logs" ] || why=${why:-"no server log"}
   if [ -z "$why" ]; then
     grep -qE "gfx1250 step: serving decode" $logs || why="the step kernel did not serve"
     grep -qE "gfx1250 step: built .* index keys $want" $logs || why=${why:-"the step was not built for $want index keys"}
-    nbad=$(cat $logs "$out"/node1/server.log 2>/dev/null | grep -cE "StepTimeout|launch [0-9]+ failed|gfx1250 step: off|Traceback")
+    nbad=$(cat $logs "$out"/node1/server.log "$out"/*/node1/server.log 2>/dev/null | grep -cE "StepTimeout|launch [0-9]+ failed|gfx1250 step: off|Traceback")
+    case $stage in nofence*) grep -q "the target launch's event has no system-scope fence" $logs || why=${why:-"the no-fence event was not in use"} ;; esac
     [ "$nbad" = 0 ] || why=${why:-"$nbad step failures / tracebacks in the server logs"}
     if [ "$stage" = gsm8k ]; then   # every record found on both paths, but one a check (the model's own misses)
       grep -E "^RECALL" "$Q/$stage.log"
@@ -91,7 +102,7 @@ for stage in $STAGES; do
       grep -E "^RECALL" "$Q/$stage.log" | grep -qvE "record found (19|20)/20" && why=${why:-"recall.py did not find its records"}
     fi
   fi
-  grep -E "healthy|summary:|interactivity p50|step period|correct [0-9]+ \(" "$Q/$stage.log" | tail -6 | cut -c1-230
+  grep -E "healthy|summary:|interactivity p50|step period|correct [0-9]+ \(|^mxfp4 +[0-9]" "$Q/$stage.log" | tail -6 | cut -c1-230
   if [ -n "$why" ]; then echo "=== $(date -u '+%F %T') stage $stage: STOPPING THE QUEUE: $why"; "$HERE/tp8_two_node.sh" stop >/dev/null 2>&1; exit 1; fi
   echo "=== $(date -u '+%F %T') stage $stage done"
   n=0
