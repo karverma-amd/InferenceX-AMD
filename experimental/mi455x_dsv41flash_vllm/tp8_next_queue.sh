@@ -22,13 +22,15 @@
 #   - a GPU process that is not this queue's container appears on either host (two checks in a row), or
 #   - a stage fails its own check (a step failure, a server that did not come up, a record recall.py did not find).
 #
+#   tmux new -d -s mi455x_test ./tp8_next_queue.sh                      # the default stages: gsm8k, run
 #   tmux new -d -s mi455x_test "START=02:15 ./tp8_next_queue.sh"
 #   STAGES="gsm8k" ./tp8_next_queue.sh
+#   FAST=0 STAGES=run ./tp8_next_queue.sh                               # the AgentX run as one hour of traffic
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PEER=${PEER:-ctheliosr-1b112-b09-1}
 NAME=${NAME:-mi455x_test}
-STAGES=${STAGES:-gsm8k run fp8}
+STAGES=${STAGES:-gsm8k run}
 WAIT_MIN=${WAIT_MIN:-30}
 Q=${Q:-$HERE/runs/tp8/next_$(date -u +%m%d_%H%M)}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
