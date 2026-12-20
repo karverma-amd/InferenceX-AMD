@@ -104,6 +104,20 @@ differ by.
   kernel's draft launch (about 3 ms a request there), and the mHC statistics fused in prefill (its TTFT 125 to 106
   ms); its other changes of 12-19 are in SGLang's own scheduler and prefix cache. Its row split is a port of this
   one and has no finished run; it also carries this folder's layer stamps.
+- **SGLang on 12-20** (its run files on both hosts, TP4 on one host each; the image is unchanged, the kernel tree is
+  mounted over it). Two kernel changes it now runs by default, neither of which is here:
+  - *The next layer's stage-A weights earlier* (`wqkv_early`): the 160 column-owner CTAs prefetch the next layer's
+    `wqkv` tile before their TP-sum receive poll instead of after their attention post. A cache hint only. Its
+    slices: target launch 2.234 to 2.212 ms (two pairs).
+  - *The index front before stage C* (`idx_front_early`): on the indexer layers the index query, the head weights,
+    the compressor GEMM and their count run before the attention's stage C, and C runs while those stores drain
+    (mode 2: the compressor GEMM after C as well). Its slices: target launch 2.238 to 2.208 ms (mode 1) and 2.193
+    (mode 2).
+  - Both in 20-minute runs: target launch 2.131 to 2.114 ms, P90 1,451 (12-19) to 1,460; 1,466 with a change in
+    SGLang's own GEMM configs. Its GSM8K run with them: no step declined.
+  - Tried there and dropped: an Engram change (target launch 2.254 to 2.291 ms). Its row split at TP4: target launch
+    +61 and +67 µs on the two hosts, slower, as here at TP8.
+  - Its one-hour TP4 run of that day: p50 1,485, P90 1,437.
 - **ATOM.** The images on these hosts (`main` at 2aaec2ffc of 12-07 and 6395a90f7 of 12-17) have the older gfx1250
   step kernel; the C1 kernels here are from its pull request 4542 (c7217c23f).
 
@@ -111,13 +125,14 @@ differ by.
 
 | Candidate | What the numbers say | State |
 |---|---|---|
+| SGLang's two kernel changes of 12-20 (above) | 17 µs of target launch in its TP4 result runs, 22 and 44 µs in its slices; 17.5 µs a step is P90 1,600 here | Not ported. This kernel has the same code at both places (`step.py`: the owners' prefetches while the TP sum is in flight, and stage C ahead of the index chain; `attention.py`: stage C's wait for the query blocks) |
 | A request's first served step | 0.39 ms a request; P90 is set by short answers, so up to about +18 tok/s | Cause not found. `tp8_slices.sh` arms `trace` and `hold` log what is queued before it |
 | The index stages' fixed costs | The scores' floor 7.7 µs on each of 8 layers, the selection's last CTAs 3–5 µs behind the median, the index query 5 µs a layer | Kernel work; each piece unmeasured |
 | The draft launch | 177 µs a step, 87 of it the last layer, head and Markov | Not profiled inside |
 | The plain layers | 1 µs off each layer is 40 µs a step. TP8 is 4% faster a step than TP4 with twice the GPUs, so a layer waits on handoffs and exchanges more than it computes | No lead yet |
 | The target launch's entry and tail | 31 and 86 µs | Not examined |
 
-If the first three all gave what the table allows, P90 would be about 1,620 to 1,650. 1,680 needs a gain in the plain
+If the candidates below the first row all gave what the table allows, P90 would be about 1,620 to 1,650. 1,680 needs a gain in the plain
 layers as well.
 
 Not P90: TTFT (146 ms here against SGLang's 106 ms: vLLM's regular prefill path); the `StepTimeout` of the FP8
@@ -126,6 +141,10 @@ happened with MXFP4 keys).
 
 ## Next steps, in order
 
+0. **Port SGLang's two kernel changes of 12-20**, each behind a switch that is off by default (the default build's
+   hash unchanged), the host tests at TP4 and TP8, then on the GPUs: `recall.py` and GSM8K with real verification and
+   a 20-minute run against a same-session baseline. It is the only change on this list with a measured gain on this
+   kernel family.
 1. **A finished one-hour run** (67 minutes on both hosts, nobody else on them):
    `tmux new -d -s mi455x_test "FAST=0 STAGES=run ./tp8_next_queue.sh"`
 2. **The first served step**, two 8-minute slices of the measurement build with MXFP4 keys:
