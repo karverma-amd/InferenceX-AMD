@@ -5,6 +5,8 @@
 #   mxfp4    MXFP4 index keys (INDEX_DTYPE=mxfp4)
 #   nofence  mxfp4 + VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's system-scope fence)
 #   hwq1     mxfp4 + GPU_MAX_HW_QUEUES=1 (HIP's streams on one hardware queue; SGLang's gfx1250 step runs so)
+#   front    mxfp4 + the two orderings of patches_tp8_front (VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2);
+#            that folder's patches are applied for this arm only
 # The patches are patches_tp8/ and patches_tp8_next/ unless PATCHES_DIR names one folder with a whole set.
 # Each arm is 20 minutes of traffic (FAST=0: one hour) and about 6 minutes of loading. An arm starts only on idle
 # GPUs, and the queue stops, with a SIGTERM to its own server, when a GPU process that is not its container appears
@@ -57,7 +59,10 @@ monitor() {
 }
 
 for arm in $ARMS; do
+  pdir="$PATCHES_DIR"
   case $arm in
+    front)   index=mxfp4; sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2"
+             pdir="$AB/patches_front"; mkdir -p "$pdir"; cp "$HERE"/patches_tp8/*.patch "$HERE"/patches_tp8_next/*.patch "$HERE"/patches_tp8_front/*.patch "$pdir"/ ;;
     fp8)     index=fp8;   sw="$SW" ;;
     mxfp4)   index=mxfp4; sw="$SW" ;;
     nofence) index=mxfp4; sw="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1" ;;
@@ -70,12 +75,12 @@ for arm in $ARMS; do
     n=$((n + 1)); [ $n -gt 20 ] && { echo "$(date -u +%T) the GPUs are in use: not running ($(others | tr '\n' ';'))"; exit 1; }
     echo "$(date -u +%T) GPUs in use: waiting"; sleep 30
   done
-  echo "=== $(date -u '+%F %T') arm $arm ($(ls "$PATCHES_DIR"/*.patch | wc -l) patches; index keys $index; $sw):" \
+  echo "=== $(date -u '+%F %T') arm $arm ($(ls "$pdir"/*.patch | wc -l) patches; index keys $index; $sw):" \
        "no_system_mem_limit=$(cat /sys/module/amdgpu/parameters/no_system_mem_limit)" \
        "numa_balancing=$(cat /proc/sys/kernel/numa_balancing) governor=$(sort -u /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | tr '\n' ' ')"
   s0=$(date +%s); : > "$AB/arm_running"
   NAME="$NAME" MONO=1 INDEX_DTYPE="$index" SYNTHETIC=$([ -n "$GSM8K" ] && echo 0 || echo 1) EXTRA_ENV="$sw" \
-    PATCHES_DIR="$PATCHES_DIR" OUT="$out" "$HERE/serve.sh" | tail -1
+    PATCHES_DIR="$pdir" OUT="$out" "$HERE/serve.sh" | tail -1
   monitor & mon=$!
   if [ -n "$GSM8K" ]; then
     until curl -sf -m 5 http://localhost:8000/health >/dev/null; do

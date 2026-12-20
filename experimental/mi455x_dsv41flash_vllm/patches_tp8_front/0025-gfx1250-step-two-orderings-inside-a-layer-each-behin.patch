@@ -1,0 +1,465 @@
+From 6d445c523a4dda38bf9a08b4facf5f684f9785e8 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:42 +0000
+Subject: [PATCH 25/26] gfx1250 step: two orderings inside a layer, each behind
+ a switch (VLLM_DSV41_MONO_WQKV_EARLY, VLLM_DSV41_MONO_INDEX_FRONT)
+
+Both are from SGLang's gfx1250 port of this kernel (its plugin of 2026-12-20:
+the width-plan knobs wqkv_early and idx_front_early), ported to the kernels
+vendored here. The stages and their arithmetic are unchanged; what moves is
+when a CTA runs them. Off by default: the default builds are byte-identical
+(MXFP4 index keys: TP4 target a72c2c181523, TP8 f15d8ccd7ddd; FP8: TP4
+e07f9c9e2993, TP8 474a67e21e40; the draft launch bf0806d6666e / dc583e49d30e).
+
+VLLM_DSV41_MONO_WQKV_EARLY=1 (step.build(wqkv_early=True), both launches):
+the 160 column owners prefetch the next layer's stage-A weights (their wqkv
+tile) to L2 while the TP sum of the layer's output is in flight, before their
+receive poll, instead of after their attention post. The other stage-A CTAs
+prefetch where they did. A cache hint only.
+
+VLLM_DSV41_MONO_INDEX_FRONT=1|2 (step.build(index_front=...), the one-request
+target launch): on the indexer layers the index front (the wait for the
+query blocks, iq, iw, their KV_C count) runs before the attention's stage C,
+and C runs while the other CTAs' iq / iw stores drain and the counts arrive;
+wave 3's KV_C poll, iquant and the scorer follow C. Nothing of the index
+chain reads C's output (D does, past the selection). C skips its own wait
+for the query blocks (the front waited for the same tags and the CTA
+barrier). REINDEX's rx_prefill runs past C, so C's first barrier does not
+wait for it. 1: the compressor GEMM stays in the front; 2: it runs past C
+too. The plain layers keep C where it was.
+
+LDS: without a payload offset here, C's partials [0, 8 KB) cover the
+compressor GEMM's tags and partials (488 .. 4096) and the iquant words (504,
+508). step.index_front_lds lists the regions by stage (front, C, post) and
+asserts at build time that no two are live in one stage: the GEMM's words
+are dead at C's first CTA barrier (mode 1) or written past its last (mode
+2), and the iquant words and the scorer's first batch are written past it.
+
+Measured in SGLang's TP4 runs (its run files, 2026-12-20): target launch
+2.234 to 2.212 ms with the first, 2.238 to 2.208 (1) and 2.193 ms (2) with
+the second, in short slices; 2.131 to 2.114 ms with both in 20-minute runs.
+
+Here: compile-only. The builds with either switch and with both compile at
+TP4 and TP8 within the scratch bounds (the target launch is about 4 KB
+longer with index_front: the indexer layers' own copy of C); 242 host tests
+pass with the kernels sized for TP4 and for TP8. Not run on a GPU.
+---
+ .../amd/test_gfx1250_step_build.py            |  49 ++++++
+ .../amd/test_gfx1250_step_runner.py           |   9 ++
+ .../amd/mono/gfx1250/kernels/attention.py     |   6 +-
+ .../amd/mono/gfx1250/kernels/step.py          | 142 +++++++++++++++---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   |  28 +++-
+ 5 files changed, 206 insertions(+), 28 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 0b64e30..45ff958 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -166,6 +166,55 @@ def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
+     assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
+ 
+ 
++def test_the_two_layer_orderings_are_builds_of_their_launches():
++    """`wqkv_early` (both launches) and `index_front` (the target launch's
++    indexer layers) are builds of their own, within the scratch bounds. The
++    draft launch has no indexer layer, and the default builds are unchanged."""
++    def elf(part, **kw):
++        launch, _ = step.build(
++            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
++            trd=C.SPEC_TOKENS, kv_rec="fp8", **kw,
++        )
++        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
++        (code,) = launcher_code_objects(launch)
++        return code
++
++    target, draft = elf("target"), elf("draft")
++    early = {"target": elf("target", wqkv_early=True), "draft": elf("draft", wqkv_early=True)}
++    fronts = [elf("target", index_front=mode) for mode in (1, 2)]
++    assert len({target, early["target"], *fronts}) == 4 and early["draft"] != draft
++    for code in (early["target"], *fronts):
++        assert Q.code_object_target(code) == (C.ARCH, 32)
++        assert Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
++    assert Q.scratch_bytes(early["draft"]) <= SCRATCH_BOUND["draft"]
++    assert elf("draft", index_front=2) == draft
++    assert elf("target") == target
++    with pytest.raises(AssertionError):
++        step.build(C.ROWS_PER_REQ, 0, part="target", sources="test", kv_rec="fp8", index_front=3)
++
++
++@pytest.mark.parametrize("mode", [1, 2])
++def test_the_index_fronts_lds_regions_are_not_live_together(mode, monkeypatch):
++    """With `index_front` stage C runs between the index front and the rest of
++    the index chain, over LDS the compressor GEMM and the iquant words also
++    use: never in the same stage (`step.index_front_lds`)."""
++    rows = {name: (lo, hi, first, last) for name, lo, hi, first, last in step.index_front_lds(C.ROWS_PER_REQ, mode)}
++    part, cgk, words = rows["C.part"], rows["cgk.part"], rows["iquant.words"]
++    assert part[0] <= cgk[0] and cgk[1] <= part[1] and part[0] <= words[0] and words[1] <= part[1]
++    assert cgk[2:] == (("front", "front") if mode == 1 else ("post", "post"))
++    assert part[2:] == ("C", "C") and words[2:] == ("post", "post")
++    assert rows["rx.pf"][0] >= rows["C.ss"][1]
++    # a compressor GEMM that ran beside C would be refused
++    table = step.index_front_table
++    monkeypatch.setattr(
++        step, "index_front_table",
++        lambda TR, m: [(n, lo, hi, "C" if n == "cgk.part" else a, "C" if n == "cgk.part" else b)
++                       for n, lo, hi, a, b in table(TR, m)],
++    )
++    with pytest.raises(AssertionError, match="cgk.part"):
++        step.index_front_lds(C.ROWS_PER_REQ, mode)
++
++
+ def test_the_start_stamps_are_past_the_stop_area():
+     assert step.LITE_PAD >= R.STOP_WORDS * 4
+ 
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 62d2c2a..773ce79 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -315,6 +315,15 @@ class FakeHip:
+         return call
+ 
+ 
++def test_the_layer_orderings_are_read_from_the_environment():
++    assert R.layer_orderings({}) == (False, 0)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1)
++    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"}):
++        with pytest.raises(R.MonoUnsupported):
++            R.layer_orderings(bad)
++
++
+ def test_the_no_fence_event_is_a_hip_event_without_the_system_fence():
+     hip, stream = FakeHip(), NS(cuda_stream=0x1234)
+     event = R.NoFenceEvent(hip)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
+index 1f3cdf7..bb24d4a 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/attention.py
+@@ -938,7 +938,9 @@ def stage_C(c):
+         preQ, rcs = stage_C_pre(c)
+     mi_p = fx.min(w % 3, I32(MT - 1))
+     if fx.const_expr("a2flag" in c):   # (v3 e3) the q blocks of A2 (wave 0: 2 tags a lane)
+-        hx.wait_tags_r(c["qr8"] + i64(A2_BASE), A2R, A2_TAG, QL // 32, c["a2tag"], w, l, 8)
++        if fx.const_expr("a2seen" not in c):   # (index_front) a2seen: the caller's index front waited for the same tags; the
++            # barrier below then orders the front's LDS (the compressor GEMM's partials / tags) before C's partials
++            hx.wait_tags_r(c["qr8"] + i64(A2_BASE), A2R, A2_TAG, QL // 32, c["a2tag"], w, l, 8)
+         hx.bar()
+     if w == 4:   # a spare wave (TP8: NJ == 1, waves 4..7 have no GEMV) sums the 40 blocks' row-sum shares into LDS before the epilogue's barrier
+         ssl_ = a2_ss_red(c, a2_ss_ld(c))
+@@ -1035,7 +1037,7 @@ def stage_C(c):
+         hx.bar()
+         if t == 0:
+             hx.put(c["cflag"] + i64(b) * 8, I32(0), c["ctag"])
+-    if fx.const_expr(C_EPI8(MT) and C_PAD > 0):   # (layout) the code the 8-wave A sums / C epilogue saved, skipped over:
++    if fx.const_expr(C_EPI8(MT) and C_PAD > 0 and "a2seen" not in c):   # (index_front: the indexer layers' copy of C, in the cold index block, needs no pad) (layout) the code the 8-wave A sums / C epilogue saved, skipped over:
+         # every later stage at its former address (a branch over it, never executed)
+         llvm.inline_asm(None, [], f"s_branch {C_PAD // 4 - 1}\n" + "s_nop 0\n" * (C_PAD // 4 - 1), "", has_side_effects=True)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 3df9238..4938d5a 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -272,8 +272,40 @@ L0_MID_KB, L0_MID_ONE_IN = 96, 16   # layer 0's mid-layer L2 code prefetch (targ
+ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot code (layout checked: inside .text)
+ 
+ 
++INDEX_FRONT_SEQ = ("front", "C", "post")
++IQ_WORDS = 504   # LDS: the CTA's iquant count and tag (layer_part's IQ_LCNT, IQ_LFLAG)
++
++
++def index_front_table(TR, mode):
++    """(index_front) The LDS an indexer layer's stages touch around stage C, bytes from the kernel's LDS base: rows
++    (name, lo, hi, first stage, last stage) over INDEX_FRONT_SEQ. A wave runs the three in order; C's CTA barriers (its
++    first, past the front; its last, past its stores) separate them for every wave. mode 1: the compressor GEMM in the
++    front; 2: past C."""
++    assert mode in (1, 2), mode
++    cg = "front" if mode == 1 else "post"
++    sub = SC.IP.score_sub(TR, CTAS)
++    return [("C.part", 0, 8 * 32 * 8 * 4, "C", "C"),                     # (stage_C: wave w lane l's 8 f32 at (w 32 + l) 32)
++            ("C.ss", AS.A2_SSO, AS.A2_SSO + 6 * 4, "C", "C"),            # (its spare wave's row sums, read in its epilogue)
++            ("cgk.tag", CS.CGK_TAG, CS.CGK_TAG + 3 * 4, cg, cg),         # (stage_cgemm_split: waves 4..6's tags, read by wave 7)
++            ("cgk.part", CS.CGK_LDS, CS.CGK_LDS + 3 * 1024, cg, cg),
++            ("iquant.words", IQ_WORDS, IQ_WORDS + 8, "post", "post"),    # (wave 3, past its KV_C poll)
++            ("rx.pf", SC.O_PF, SC.O_PF + SC.SCORE_RB * sub * 256 * 8, "post", "post")]   # (rx_prefill -> the scorer)
++
++
++def index_front_lds(TR, mode):
++    """Asserts that no two of index_front_table's regions overlap in bytes while their stages intersect. Returns the rows."""
++    rows = index_front_table(TR, mode)
++    at = {n: i for i, n in enumerate(INDEX_FRONT_SEQ)}
++    live = lambda r: set(range(at[r[3]], at[r[4]] + 1))
++    bad = [f"{a[0]} [{a[1]}, {a[2]}) {a[3]}..{a[4]} x {b[0]} [{b[1]}, {b[2]}) {b[3]}..{b[4]}"
++           for i, a in enumerate(rows) for b in rows[i + 1:] if a[1] < b[2] and b[1] < a[2] and live(a) & live(b)]
++    assert not bad, f"index_front {mode}: LDS regions live together at TR={TR}: " + "; ".join(bad)
++    return rows
++
++
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False):
++          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
++          wqkv_early=False, index_front=0):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -282,7 +314,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
+     the cache walk does not reach still rebuilds).
+     ug_fp4: the target launch's routed up / gate GEMM reads MXFP4 activations (ROCm/ATOM #4542's q8T, the default); False
+-    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them."""
++    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them.
++    wqkv_early, index_front: two orderings inside a layer (the same stages, the same arithmetic), off by default."""
+     assert part in ("all", "target", "draft")
+     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
+     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
+@@ -304,6 +337,23 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     layer_stamps = bool(layer_stamps)
+     if layer_stamps:
+         keyed = keyed + (("layer_stamps", True),)
++    # (two orderings of SGLang's gfx1250 port of this kernel, 2026-12-20; the same stages and the same arithmetic. Off by
++    # default: the default build's code and key are unchanged)
++    # wqkv_early: the 160 column owners prefetch the next layer's stage-A weights (their wqkv tile) to L2 while the TP
++    # sum of the layer's output is in flight, before their receive poll, not after their attention post. A cache hint.
++    wqkv_early = bool(wqkv_early)
++    if wqkv_early:
++        keyed = keyed + (("wqkv_early", True),)
++    # index_front: the one-request target's indexer layers run the index front (the wait for the query blocks, iq, iw,
++    # their KV_C count) before stage C, and C while those stores drain and the counts arrive; nothing of the index chain
++    # reads C's output (D does, past the selection). 1: the compressor GEMM stays in the front (C's first barrier waits
++    # for it); 2: it runs past C. The draft launch has no indexer layer.
++    assert index_front in (0, 1, 2), index_front
++    if part == "draft" or TR != D.ROWS_PER_REQ:
++        index_front = 0
++    if index_front:
++        index_front_lds(TR, index_front)   # (build-time check only: no device code)
++        keyed = keyed + (("index_front", index_front),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -450,7 +500,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
+-                                     LST=layer_stamps, lsb=rbase), Ly)
++                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -637,6 +687,7 @@ def layer_part(E, Ly, part):
+     fptr, ltab, cwith = S.fptr, S.ltab, S.cwith
+     moe_ids = E["moe_ids"]
+     DRS = E.get("DRS", False)            # (the draft segment: TRD rows, 128 experts top-3, the draft metadata)
++    WQE = bool(E.get("wqe", False))      # (wqkv_early) the owners' next-layer wqkv prefetch before their TP poll
+     RNE, RTOPK, DSUF = D.EXPERTS, FS.TOPK, ""
+     if fx.const_expr(DRS):
+         RNE, RTOPK, DSUF = D.DRAFT_EXPERTS, D.DRAFT_TOPK, "_d"
+@@ -761,6 +812,8 @@ def layer_part(E, Ly, part):
+             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
+                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
+                 pf_rows(ltab(fp, Ly + 1, "fnl")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
++                if fx.const_expr(WQE):   # (wqkv_early) and this owner's next-layer wqkv tile (every owner is a stage-A CTA)
++                    pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
+             xs_ = MS.recv_owner_s(dict(t=t, b=b, rank=rank, recv=c["recv"]), par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)   # (streaming)
+         if b >= FS.NOWN:
+             hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
+@@ -779,8 +832,12 @@ def layer_part(E, Ly, part):
+                 FS.xh_out(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, x1g=plog(X1A), part2=plog(P2A),
+                                nw=ltab(fp, Ly, "anw")(), norm_eps=D.RMS_EPS, xh=XHP, pflag=apnfl, ptag=apntg), TR)
+         # the next layer's stage-A weights (wqkv tile) and norm weight -> L2
+-        if (b < 224) & (Ly + 1 < LEND):
+-            pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
++        if fx.const_expr(not WQE):
++            if (b < 224) & (Ly + 1 < LEND):
++                pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
++        if fx.const_expr(WQE):   # (wqkv_early) the owners' went out before their TP poll
++            if (b >= FS.NOWN) & (b < 224) & (Ly + 1 < LEND):
++                pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
+         if b < D.HID * 2 // 128:
+             pf_rows(ltab(fp, Ly, "anw")() + i64(b) * 128, 128, 1, 128, t)
+ 
+@@ -823,10 +880,18 @@ def layer_part(E, Ly, part):
+             # row's gate (ffn_post_owner's engkv) -- no copy of slot 1 to slot 0 and no KV_C handoff for it
+ 
+     # ---- kv, C (on A2 flags) -> kvflag / cflag
+-    preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
+-    if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
+-        stage_kv(cwith(c, **v3a))
+-    stage_C(cwith(c, **v3a, preC=preC))
++    # (index_front: the one-request target) on the indexer layers C runs inside the index block instead (past the index
++    # front, before wave 3's KV_C poll: below); the plain layers keep it here
++    IDXF = E.get("idxf", 0) if (not DRS and Lx["MT"] == 1) else 0
++    if fx.const_expr(not IDXF):
++        preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
++        if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
++            stage_kv(cwith(c, **v3a))
++        stage_C(cwith(c, **v3a, preC=preC))
++    if fx.const_expr(IDXF):
++        if hx.likely(lfl(8) == (fx.Int32(0) != fx.Int32(0))):   # (a plain layer: C as above)
++            preCp = AS.stage_C_pre(cwith(c, **v3a))
++            stage_C(cwith(c, **v3a, preC=preCp))
+ 
+     # ---- indexer layers: iq / iw / compressor GEMM, iquant / compressor rows, scorer + selection
+     if fx.const_expr(not DRS):   # (c1 code size) the draft rows' lflags are 0: no index chain / KV_C handoff in the draft launch
+@@ -851,22 +916,50 @@ def layer_part(E, Ly, part):
+             ci = cwith(c, iqw=ltab(fp, Ly, "iqw")(), iqws=ltab(fp, Ly, "iqws")(), iww=ltab(fp, Ly, "iww")(),
+                        iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), axn=fptr(fp, "axn"))
+             # (P2) a REINDEX layer: waves 6 / 7 (idle through iq / iw) put the scorer's first page batch in LDS now
+-            if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):
+-                SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
+-                                    btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
+-                                    irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
++            if fx.const_expr(not IDXF):   # (index_front: past C, below)
++                if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):
++                    SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
++                                        btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
++                                        irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
+             IS.stage_iq(ci)
+             IS.stage_iw(ci)
+             lfl1 = ltab(fp, Ly, "lflags")()
+             hascomp = (lfl1 & fx.Int64(2)) != fx.Int64(0)
+             r1 = (lfl1 & fx.Int64(4)) != fx.Int64(0)
+-            if hascomp:
+-                if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
++            if fx.const_expr(IDXF != 2):   # (index_front 2: the compressor GEMM past C, below)
++                if hascomp:
++                    if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
++                        CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
++                                             hx.epoch32(tep, Ly, 6))
++                    else:
++                        CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
++                    if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
++                        if w == CS.CG_WAVE:
++                            hx.wait_storecnt0()
++                            if l == 0:
++                                hx.atomic_add(lc + i64(LY.KV_CG), 1)
++            if fx.const_expr(IDXF):
++                # (index_front) the iq / iw waves count KV_C now (the count below, moved: the same waves, each past its own
++                # s_wait_storecnt 0), then C on every wave: C runs while the other CTAs' iq / iw stores drain and the counts
++                # arrive; wave 3's KV_C poll and iquant follow C. The front waited for C's query-block tags and the CTA's
++                # barrier already (a2seen: C skips that wait). LDS (index_front_lds): C's partials [0, 8 KB) and its row
++                # sums are written past C's first CTA barrier, which every wave reaches past its front (the compressor
++                # GEMM's tags and partials at 488 .. 4096 are dead there); the scorer's first batch (rx_prefill) and
++                # iquant's words (504 / 508) are written past C's last CTA barrier, which orders its LDS reads before them
++                if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
++                    hx.wait_storecnt0()
++                    if l == 0:
++                        hx.atomic_add(lc + i64(LY.KV_C), 1)
++                preCi = AS.stage_C_pre(cwith(c, **v3a))
++                stage_C(cwith(c, **v3a, preC=preCi, a2seen=True))
++                if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):   # (P2) rx_prefill past C: C's first barrier does not wait for it
++                    SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
++                                        btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
++                                        irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
++            if fx.const_expr(IDXF == 2):   # (index_front 2) the compressor GEMM past C as well (as above)
++                if hascomp:
+                     CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
+                                          hx.epoch32(tep, Ly, 6))
+-                else:
+-                    CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
+-                if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
+                     if w == CS.CG_WAVE:
+                         hx.wait_storecnt0()
+                         if l == 0:
+@@ -877,7 +970,7 @@ def layer_part(E, Ly, part):
+         # TARGET_FRONT handoff, read in place, and their A stage writes no engkv
+         IQW = IS.iq_waves(Lx["MT"])       # iquant's waves a CTA (6 at c1: waves 6 / 7 prefill the REINDEX scorer's pages)
+         NIQC = (TR * IS.HEADS + IQW - 1) // IQW   # the iquant CTAs (a (token, head) row a wave)
+-        IQ_LCNT = 504                     # (c1 REINDEX) LDS: the CTA's iquant waves done (see below)
++        IQ_LCNT = IQ_WORDS                # (c1 REINDEX) LDS: the CTA's iquant waves done (see below)
+         engent = (ltab(fp, Ly, "lflags")() & fx.Int64(S.ENG_ENTRY)) != fx.Int64(0)   # (every engentry row: its kv the entry's)
+         if hx.unlikely(keepA & (isidx == (fx.Int32(0) != fx.Int32(0))) & (engent == (fx.Int32(0) != fx.Int32(0)))):
+             handoff(lc + i64(LY.KV_C), t, True)
+@@ -892,10 +985,11 @@ def layer_part(E, Ly, part):
+                 # counts KV_CG for the compressor rows alone -- before, every CTA counted KV_C past a CTA barrier behind its
+                 # GEMM (wave 3, ~10 us at ratio 2, ktrace L2 / L8 / L14), and the iquant CTAs waited for all 256
+                 KVC_WAVES = CTAS + 2 * IS.IW_SLICES
+-                if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
+-                    hx.wait_storecnt0()   # (this wave's iq / iw stores: device-scope exchange stores, complete before its count)
+-                    if l == 0:
+-                        hx.atomic_add(lc + i64(LY.KV_C), 1)
++                if fx.const_expr(not IDXF):   # (index_front: counted before C, above)
++                    if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
++                        hx.wait_storecnt0()   # (this wave's iq / iw stores: device-scope exchange stores, complete before its count)
++                        if l == 0:
++                            hx.atomic_add(lc + i64(LY.KV_C), 1)
+                 # c1 REINDEX: no CTA barrier around iquant (it waited for waves 6 / 7's page prefill, ktrace L24). Wave 3 (idle
+                 # through iq / iw) polls KV_C for the CTA, acquires (the CTA's one acquire, as before its barrier), zeroes the
+                 # CTA's iquant count (LDS IQ_LCNT) and posts the layer's tag (LDS IQ_LFLAG; both in the scorer's unused first
+@@ -904,7 +998,7 @@ def layer_part(E, Ly, part):
+                 # wave (192) starved the iq / iw waves' memory requests (~0.8 s, ktrace L24); 192 IQ_DONE atomics and an
+                 # acquire a wave were +0.8 / +0.7 us at the scorer (ktrace L24-36). (C3) FULL the same
+                 if b < NIQC:
+-                    IQ_LFLAG = 508
++                    IQ_LFLAG = IQ_WORDS + 4
+                     assert TR * 20 * 4 <= IQ_LCNT
+                     iqtag = hx.epoch32(tep, Ly, 2)
+                     if (w == 3) & (l == 0):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 7d795fa..155fd7c 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -90,6 +90,15 @@ GAP_ENV = "VLLM_DSV41_MONO_GAP"
+ # kernel's output slot); what the host reads of a step it reads behind vLLM's copies and this runner's other events.
+ # Off unless "1" (SGLang's gfx1250 step runs with it; not yet measured here).
+ NOFENCE_ENV = "VLLM_DSV41_MONO_NOFENCE_EVENT"
++# Two orderings inside a layer (the same stages and arithmetic; from SGLang's gfx1250 port of this kernel). Off unless
++# set; they must be the same on every rank of the group.
++# "1": the column owners prefetch the next layer's stage-A weights while the TP sum of the layer's output is in flight
++# (`step.build(wqkv_early=True)`), both launches.
++WQKV_EARLY_ENV = "VLLM_DSV41_MONO_WQKV_EARLY"
++# "1" or "2": the target launch's indexer layers run the index front (the index query, the head weights, their count)
++# before the attention's stage C, and C while those stores drain (`step.build(index_front=...)`); "1" keeps the
++# compressor GEMM in the front, "2" runs it past C.
++INDEX_FRONT_ENV = "VLLM_DSV41_MONO_INDEX_FRONT"
+ # A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -211,6 +220,17 @@ def rotation_mode(value: str | None) -> str | int | None:
+     raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+ 
+ 
++def layer_orderings(environ=os.environ) -> tuple[bool, int]:
++    """`WQKV_EARLY_ENV` and `INDEX_FRONT_ENV`: (wqkv_early, index_front) of `step.build`."""
++    early = environ.get(WQKV_EARLY_ENV) or "0"
++    if early not in ("0", "1"):
++        raise MonoUnsupported(f"{WQKV_EARLY_ENV}={early!r}: 0 or 1")
++    front = environ.get(INDEX_FRONT_ENV) or "0"
++    if front not in ("0", "1", "2"):
++        raise MonoUnsupported(f"{INDEX_FRONT_ENV}={front!r}: 0, 1 or 2")
++    return early == "1", int(front)
++
++
+ def rotation_class(stamps: np.ndarray) -> int | None:
+     """The late window of a target launch's CTA start stamps (`[256]` int32,
+     the steady counter's low word, by hardware CTA): the hardware queue
+@@ -491,6 +511,7 @@ class StepRunner:
+             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+         self._ug_fp4 = ug_act == "fp4"
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
++        self._wqkv_early, self._index_front = layer_orderings()
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -564,7 +585,9 @@ class StepRunner:
+             "" if forced is None else f", forced acceptance {forced}",
+             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
+             + (", draft launch stamps (a measurement build)" if self._gap else "")
+-            + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
++            + (", layer stamps (a measurement build)" if self._layer_stamps else "")
++            + (", the next layer's stage-A weights prefetched early" if self._wqkv_early else "")
++            + (f", index front before stage C (mode {self._index_front})" if self._index_front else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -580,7 +603,8 @@ class StepRunner:
+         built = [
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+                     sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
+-                    draft_stamps=self._gap, layer_stamps=self._layer_stamps)
++                    draft_stamps=self._gap, layer_stamps=self._layer_stamps, wqkv_early=self._wqkv_early,
++                    index_front=self._index_front if part == "target" else 0)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+-- 
+2.43.0
+

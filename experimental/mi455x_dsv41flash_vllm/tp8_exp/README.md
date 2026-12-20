@@ -125,7 +125,7 @@ differ by.
 
 | Candidate | What the numbers say | State |
 |---|---|---|
-| SGLang's two kernel changes of 12-20 (above) | 17 µs of target launch in its TP4 result runs, 22 and 44 µs in its slices; 17.5 µs a step is P90 1,600 here | Not ported. This kernel has the same code at both places (`step.py`: the owners' prefetches while the TP sum is in flight, and stage C ahead of the index chain; `attention.py`: stage C's wait for the query blocks) |
+| SGLang's two kernel changes of 12-20 (above) | 17 µs of target launch in its TP4 result runs, 22 and 44 µs in its slices; 17.5 µs a step is P90 1,600 here | Ported on the CPU, not run: `../patches_tp8_front/` (`VLLM_DSV41_MONO_WQKV_EARLY`, `VLLM_DSV41_MONO_INDEX_FRONT`) |
 | A request's first served step | 0.39 ms a request; P90 is set by short answers, so up to about +18 tok/s | Cause not found. `tp8_slices.sh` arms `trace` and `hold` log what is queued before it |
 | The index stages' fixed costs | The scores' floor 7.7 µs on each of 8 layers, the selection's last CTAs 3–5 µs behind the median, the index query 5 µs a layer | Kernel work; each piece unmeasured |
 | The draft launch | 177 µs a step, 87 of it the last layer, head and Markov | Not profiled inside |
@@ -141,10 +141,12 @@ happened with MXFP4 keys).
 
 ## Next steps, in order
 
-0. **Port SGLang's two kernel changes of 12-20**, each behind a switch that is off by default (the default build's
-   hash unchanged), the host tests at TP4 and TP8, then on the GPUs: `recall.py` and GSM8K with real verification and
-   a 20-minute run against a same-session baseline. It is the only change on this list with a measured gain on this
-   kernel family.
+0. **Run SGLang's two kernel changes of 12-20, ported in `../patches_tp8_front/`** (each behind a switch, off by
+   default; the default builds' hashes unchanged; 242 host tests at TP4 and TP8; not run on a GPU):
+   `tmux new -d -s mi455x_test "STAGES='front_gsm8k run front' ./tp8_next_queue.sh"` (the recall checks and GSM8K with
+   both, a same-session baseline, the 20-minute run with both; about 70 minutes), then
+   `STAGES='wqkv ifront1 ifront2 front_profile' ./tp8_next_queue.sh` for each alone and the stage profile. It is the
+   only change on this list with a measured gain on this kernel family.
 1. **A finished one-hour run** (67 minutes on both hosts, nobody else on them):
    `tmux new -d -s mi455x_test "FAST=0 STAGES=run ./tp8_next_queue.sh"`
 2. **The first served step**, two 8-minute slices of the measurement build with MXFP4 keys:
@@ -164,7 +166,8 @@ happened with MXFP4 keys).
    baseline.
 
 `tp8_slices.sh` does not watch for other jobs; `tp8_next_queue.sh` does (its stages `profile`, `splitcheck`, `split`,
-`split_gsm8k`, `onestream` cover the experiments above; `NEXT_DIR` in its environment adds the stage stamps to
+`split_gsm8k`, `onestream`, `front`, `front_gsm8k`, `wqkv`, `ifront1`, `ifront2`, `front_profile` cover the
+experiments above; `NEXT_DIR` in its environment adds the stage stamps to
 `profile`).
 
 ## Moving to another system
@@ -182,6 +185,9 @@ F=/path/to/experimental/mi455x_dsv41flash_vllm
 git am $F/patches_tp8/*.patch $F/patches_tp8_next/*.patch      # the results' tree (24 commits)
 git am $F/patches_tp8_wip/*.patch                              # the experiments on top (5 more)
 ```
+
+`patches_tp8_front/` (two patches) goes on the results' tree instead of `patches_tp8_wip/`: the two sets do not
+combine.
 
 What a new pair of hosts needs, beyond `../README_TP8.md`'s "Run it":
 

@@ -15,6 +15,8 @@
 #   mxfp4    (patches_tp8_next) profile with the MXFP4 indexer K cache (INDEX_DTYPE=mxfp4)
 #   nofence  (patches_tp8_next) hold with VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's
 #            system-scope fence)
+#   front    (patches_tp8_next + patches_tp8_front) mxfp4 with the two orderings (VLLM_DSV41_MONO_WQKV_EARLY=1
+#            VLLM_DSV41_MONO_INDEX_FRONT=2) and the indexer's stage stamps
 #   xcheck   (patches_tp8_next + patches_tp8_wip) both + VLLM_DSV41_MONO_INDEX_SPLIT=check: every rank selects every
 #            row and compares each row's picks, as a set, with its owner's (logged with the step statistics)
 #   split    (patches_tp8_next + patches_tp8_wip) profile with VLLM_DSV41_MONO_INDEX_SPLIT=1
@@ -54,6 +56,7 @@ for arm in $ARMS; do
     trace)   env+=" $BOTH" ;;
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
     mxfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; next=1; index=mxfp4 ;;
+    front)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2"; next=1; next_dir="$HERE/patches_tp8_next $HERE/patches_tp8_front"; index=mxfp4 ;;
     nofence) env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1 VLLM_DSV41_MONO_NOFENCE_EVENT=1"; next=1 ;;
     xcheck)  env+=" $BOTH VLLM_DSV41_MONO_INDEX_SPLIT=check"; next=1; next_dir=$WIP ;;
     split)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_INDEX_SPLIT=1"; next=1; next_dir=$WIP ;;
@@ -121,7 +124,7 @@ if rows:
         print("  e.g.", r[0], "steps: periods", " ".join(f"{x:.2f}" for x in r[1][:8]), "| launches", " ".join(f"{x:.2f}" for x in r[2][:8]), f"| queued {r[4]:.2f}")
 PY
   fi
-  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ] || [ "$arm" = split ] || [ "$arm" = mxfp4 ]; then
+  if [ "$arm" = profile ] || [ "$arm" = kvfp4 ] || [ "$arm" = split ] || [ "$arm" = mxfp4 ] || [ "$arm" = front ]; then
     for f in "$out"/node0/layers.rank0.bin "$out"/node1/layers.rank4.bin; do [ -f "$f" ] && "$HERE/layer_profile.py" "$f" --roles; done
   fi
   sleep 10
