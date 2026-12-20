@@ -15,6 +15,7 @@
 #   tmux new -d -s mi455x_test ./index_ab.sh                 # the mxfp4 arm (the default)
 #   tmux new -d -s mi455x_test "ARMS='mxfp4 fp8' ./index_ab.sh"
 #   GSM8K=/path/gsm8k_test.jsonl ./index_ab.sh               # the GSM8K run (real verification) instead of AgentX
+#   RECALL=1 GSM8K=/path/gsm8k_test.jsonl ./index_ab.sh      # recall.py's four long-context checks before it
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ARMS=${ARMS:-mxfp4}
@@ -87,6 +88,12 @@ for arm in $ARMS; do
       docker ps --format '{{.Names}}' | grep -qx "$NAME" || break; sleep 10
     done
     if curl -sf -m 5 http://localhost:8000/health >/dev/null; then
+      if [ "${RECALL:-0}" = 1 ]; then   # about 2 minutes: keys prefill wrote and keys decode wrote, the kernel's path and vLLM's
+        for args in "--records 3000 --seed 3000" "--mode generated --records 150" "--records 3000 --seed 3000 --logprobs" "--mode generated --records 150 --logprobs"; do
+          # shellcheck disable=SC2086
+          python3 "$HERE/recall.py" $args --asks 20 | grep -E "^RECALL|WRONG|did not"
+        done
+      fi
       python3 "$HERE/gsm8k.py" --data "$GSM8K" --n 1319 --out "$out/gsm8k.json" > "$out/gsm8k.log" 2>&1
       tail -1 "$out/gsm8k.log"
     else

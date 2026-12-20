@@ -8,7 +8,9 @@ MXFP4 index keys and the three host switches unless a line says otherwise.
 
 | Run | Interactivity p50 (tok/s) | P90 (tok/s) | Note |
 |---|---|---|---|
-| vLLM step kernel, MXFP4 index keys, 20 minutes (12-19) | 1,649 | 1,588 | 183 requests, 0 errors: the result in `../README_TP8.md` |
+| vLLM step kernel, MXFP4 index keys and the two orderings, one hour (12-20) | 1,651 | 1,595 | 537 requests, 0 errors: the result in `../README_TP8.md` |
+| The same, 20 minutes, against a same-session run without the orderings (12-20) | 1,663 | 1,608 | Without them: 1,648 / 1,597; each request about 1% faster |
+| vLLM step kernel, MXFP4 index keys, 20 minutes (12-19) | 1,649 | 1,588 | 183 requests, 0 errors |
 | The same, one hour, cut at 47.3 minutes (12-19) | 1,631 | 1,585 | 318 requests; containers killed from outside; the trace's last 12 minutes (short requests) not served |
 | vLLM step kernel, FP8 index keys, one hour (12-18) | 1,476 | 1,381 | 524 requests. On the 318 requests of the cut run: 1,441 / 1,379 |
 | SGLang's port of the same kernel, one hour (12-19, the same two hosts, read from its run files) | 1,493 | 1,450 | On the 315 requests the cut run also served: 1,484 / 1,449 |
@@ -125,7 +127,7 @@ differ by.
 
 | Candidate | What the numbers say | State |
 |---|---|---|
-| SGLang's two kernel changes of 12-20 (above) | 17 µs of target launch in its TP4 result runs, 22 and 44 µs in its slices; 17.5 µs a step is P90 1,600 here | Ported on the CPU, not run: `../patches_tp8_front/` (`VLLM_DSV41_MONO_WQKV_EARLY`, `VLLM_DSV41_MONO_INDEX_FRONT`) |
+| SGLang's two kernel changes of 12-20 (above) | Done (`../patches_tp8_front/`, merged as #24): target launch 1.896 to 1.883 ms, P90 1,597 to 1,608 in a same-session 20-minute pair; the hour 1,595 | In the results' setup. Each alone and the stage profile with them are not run |
 | A request's first served step | 0.39 ms a request; P90 is set by short answers, so up to about +18 tok/s | Cause not found. `tp8_slices.sh` arms `trace` and `hold` log what is queued before it |
 | The index stages' fixed costs | The scores' floor 7.7 µs on each of 8 layers, the selection's last CTAs 3–5 µs behind the median, the index query 5 µs a layer | Kernel work; each piece unmeasured |
 | The draft launch | 177 µs a step, 87 of it the last layer, head and Markov | Not profiled inside |
@@ -141,18 +143,19 @@ happened with MXFP4 keys).
 
 ## Next steps, in order
 
-0. **Run SGLang's two kernel changes of 12-20, ported in `../patches_tp8_front/`** (each behind a switch, off by
-   default; the default builds' hashes unchanged; 242 host tests at TP4 and TP8; not run on a GPU):
-   `tmux new -d -s mi455x_test "STAGES='front_gsm8k run front' ./tp8_next_queue.sh"` (the recall checks and GSM8K with
-   both, a same-session baseline, the 20-minute run with both; about 70 minutes), then
-   `STAGES='wqkv ifront1 ifront2 front_profile' ./tp8_next_queue.sh` for each alone and the stage profile. It is the
-   only change on this list with a measured gain on this kernel family.
-1. **A finished one-hour run** (67 minutes on both hosts, nobody else on them):
-   `tmux new -d -s mi455x_test "FAST=0 STAGES=run ./tp8_next_queue.sh"`
-2. **The first served step**, two 8-minute slices of the measurement build with MXFP4 keys:
-   `NEXT=1 INDEX_DTYPE=mxfp4 ARMS='trace hold' ./tp8_slices.sh`, then
-   `tp8_exp/tools/first_steps.py runs/tp8/slices_*/hold/node0/server.log`. The slice's own summary prints the GPU
-   work queued before each request's first step.
+0. **The two orderings, each alone, and the stage profile with them** (they are in the results' setup; what each
+   gives and where the index stages' time is now are not measured):
+   `STAGES='wqkv ifront1 ifront2 front_profile' ./tp8_next_queue.sh`
+1. **A repeat of the one-hour run** (67 minutes on both hosts): one run is 1,595, and two runs of one build differ
+   by about 10 tok/s: `tmux new -d -s mi455x_test "FAST=0 STAGES=front ./tp8_next_queue.sh"`
+2. **The first served step.** In the two profile slices of 12-19 (44 requests) its excess follows the GPU work still
+   queued in front of it when it is issued: none queued (2 requests): no excess; a few ms (short prefills): about
+   +0.3 ms; 30 to 135 ms (long prefills): about +0.6 ms. So the launch is slow when it runs behind, or beside, the
+   regular path's leftover work (the end of prefill, the first round's drafts), not because caches are cold. Not
+   proven. The test: two 8-minute slices, one with HIP's streams on one hardware queue:
+   `NEXT=1 INDEX_DTYPE=mxfp4 ARMS='hold hold_hwq1' ./tp8_slices.sh`, then
+   `tp8_exp/tools/first_steps.py runs/tp8/slices_*/hold*/node0/server.log`. If the excess goes with one queue, the
+   fix is the first round's drafts on the kernel's draft launch (SGLang's change), which removes that work.
 3. **The stage profile at long contexts** (the one above is of 120K-token contexts; the hour's P90 is set at 500K and
    more). The profile arm with the stage stamps, run long enough to reach them:
    `SLICE_S=2700 NEXT=1 NEXT_DIR="$PWD/patches_tp8_next $PWD/patches_tp8_wip" ARMS=mxfp4 ./tp8_slices.sh`.
@@ -212,13 +215,7 @@ The measurement scripts are in the parent folder: `tp8_slices.sh` (short slices 
 `layer_profile.py` (the layer and stage profile), `stream_probe.py` (chunk arrival times), `index_cache_check.sh`
 (the MXFP4 cache on one GPU against a torch reference).
 
-| Runs' files | Zip in `../results/` |
-|---|---|
-| The no-fence event, one hardware queue, the layer profile | `dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip` |
-| The stage profile | `dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip` |
-| The row split: its check slice and its 20-minute run | `dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_row_split_agentx_20min_20261219.zip` |
-| The one-hour run cut at 47 minutes | `dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_1h_cut_at_47min_20261219.zip` |
-| FP8 index keys (12-18): the one-hour run, a 20-minute run, GSM8K | `dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_agentx_perf_20261218.zip`, `..._agentx_20min_20261218.zip`, `..._gsm8k_accuracy_20261218.zip` |
+The zips of the earlier runs are no longer in `../results/`; they are in this branch's history (last at commit `63ab32a9`). The one-hour run and the accuracy run of 12-20 are `../README_TP8.md`'s.
 
 ## Earlier measurements (FP8 index keys, 2026-12-18)
 

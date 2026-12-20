@@ -41,6 +41,4 @@ waits 1.49 ms a step for the previous target launch (`../patches_tp8_next/README
 
 `VLLM_TREE=<a tree with the three sets> ../run_tests.sh`: 242 pass with the kernels sized for TP4, and 242 with `TP=8`.
 
-| Run | Files |
-|---|---|
-| The check slice and the split's AgentX run | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_row_split_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_row_split_agentx_20min_20261219.zip) |
+The zips of the earlier runs are no longer in `../results/`; they are in this branch's history (last at commit `63ab32a9`).

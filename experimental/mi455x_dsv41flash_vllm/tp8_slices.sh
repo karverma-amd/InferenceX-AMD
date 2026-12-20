@@ -12,6 +12,8 @@
 #            long prompt). The measurement build logs every request's first served steps and what the regular path
 #            left queued before them: summarized after the slice
 #   hold     trace with VLLM_DSV41_MONO_HOLD_OUTPUT=1 (a regular step's tokens wait for the drafts it draws)
+#   hold_hwq1  hold with GPU_MAX_HW_QUEUES=1 (HIP's streams on one hardware queue: nothing of another stream runs
+#            beside a target launch)
 #   mxfp4    (patches_tp8_next) profile with the MXFP4 indexer K cache (INDEX_DTYPE=mxfp4)
 #   nofence  (patches_tp8_next) hold with VLLM_DSV41_MONO_NOFENCE_EVENT=1 (the target launch's event without HIP's
 #            system-scope fence)
@@ -55,6 +57,7 @@ for arm in $ARMS; do
     both)    env+=" $BOTH" ;;
     trace)   env+=" $BOTH" ;;
     hold)    env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1" ;;
+    hold_hwq1) env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1 GPU_MAX_HW_QUEUES=1" ;;
     mxfp4)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers"; next=1; index=mxfp4 ;;
     front)   env+=" $BOTH VLLM_DSV41_MONO_LAYER_STAMPS=/out/layers VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2"; next=1; next_dir="$HERE/patches_tp8_next $HERE/patches_tp8_front"; index=mxfp4 ;;
     nofence) env+=" $BOTH VLLM_DSV41_MONO_HOLD_OUTPUT=1 VLLM_DSV41_MONO_NOFENCE_EVENT=1"; next=1 ;;
@@ -83,7 +86,7 @@ for arm in $ARMS; do
         -d '{"model":"deepseek-ai/DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"Write a very long, detailed story about a lighthouse keeper. Do not stop early."}],"max_tokens":6000,"temperature":1}' \
         | python3 -c 'import json,sys; u=json.load(sys.stdin)["usage"]; print("short-context request:", u)' ;;
     esac
-    if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = nofence ]; then
+    if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = hold_hwq1 ] || [ "$arm" = nofence ]; then
       "$HERE/stream_probe.py" --tokens 16 64 --repeat 3 --prompt-words 20 40000 2>&1 | tee "$out/probe.txt" | cut -c1-330
     fi
     TP=8 MONO=$mono OUT="$out" AIPERF_EXPERIMENTAL_FAST=1 "$HERE/bench.sh" > "$out/bench.out" 2>&1 &
@@ -101,7 +104,7 @@ for arm in $ARMS; do
     grep -hE "gfx1250 step: (off|built|serving|the state preparation|the output slot|no state|the block tables|the preparation launch fills|[0-9]+ decode steps)|regular path serves|StepTimeout|index split check|MonoUnsupported|Traceback" "$out/$n/server.log" 2>/dev/null \
       | sed -E 's/^.*(gfx1250 step)/\1/; s/\(rank [0-9]+\)//; s/built in [0-9.]+ s/built in N s/' | cut -c1-190 | sort | uniq -c | head -14
   done
-  if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = nofence ]; then
+  if [ "$arm" = trace ] || [ "$arm" = hold ] || [ "$arm" = hold_hwq1 ] || [ "$arm" = nofence ]; then
     python3 - "$out/node0/server.log" <<'PY'
 import re, statistics, sys
 rows = []

@@ -1,9 +1,11 @@
-# Not yet run on a GPU: two orderings inside a layer
+# Two orderings inside a layer
 
 Two patches on top of `../patches_tp8/` and `../patches_tp8_next/` (`NEXT=1 NEXT_DIR="$PWD/../patches_tp8_next $PWD"
 ../tp8_two_node.sh start`). Both switches are off by default, and with them off the step builds are byte-identical to
-`../patches_tp8_next/`'s. No result in `../README.md` or `../README_TP8.md` used them. `../patches_tp8_wip/` is a
-different set on the same base and does not combine with this one.
+`../patches_tp8_next/`'s. `../README_TP8.md`'s results use them; `../README.md`'s (TP4) do not yet.
+`../patches_tp8_wip/` is a different set on the same base and does not combine with this one. Both patches are merged
+into the `main` of [karverma-amd/vllm](https://github.com/karverma-amd/vllm) as
+[#24](https://github.com/karverma-amd/vllm/pull/24) and [#25](https://github.com/karverma-amd/vllm/pull/25).
 
 | Patch | Content |
 |---|---|
@@ -13,17 +15,26 @@ different set on the same base and does not combine with this one.
 Both orderings are ports from SGLang's gfx1250 port of the same kernel (its plugin of 2026-12-20). The stages and
 their arithmetic do not change; what moves is when a CTA runs them.
 
-## What is known
+## Measured (2026-12-20, TP8 over two hosts, MXFP4 index keys, both orderings with `INDEX_FRONT=2`)
 
-Measured in SGLang's TP4 runs on these hosts (its run files, 2026-12-20), not here:
+AgentX, concurrency 1, 20 minutes, back to back in one session:
 
-| Its arm | Target launch (ms) |
-|---|---|
-| The stage-A weights early, short slices (two pairs) | 2.234 to 2.212 |
-| The index front before C, short slices | 2.238 to 2.208 (mode 1), 2.193 (mode 2) |
-| Both, 20-minute runs | 2.131 to 2.114 |
+| Run | Interactivity p50 (tok/s) | Interactivity P90 (tok/s) | ITL p50 (ms) | Step period (ms) | Target launch (ms) | Requests / errors |
+|---|---|---|---|---|---|---|
+| Without the orderings | 1,648 | 1,597 | 0.607 | 2.109 | 1.896 | 183 / 0 |
+| With both | 1,663 | 1,608 | 0.601 | 2.094 | 1.883 | 183 / 0 |
 
-Here, on the CPU only:
+On the 182 requests both served, each request is about 1% faster at every input length. The P90 difference is about
+what two runs of one build differ by; the per-request comparison is the evidence.
+
+The one-hour run with both (`../README_TP8.md`): p50 1,651, P90 1,595, 537 requests, 0 errors. Accuracy with both, two
+runs: GSM8K 1,255 and 1,257 of 1,319 (1,257 without them), `recall.py` 20 of 20 in each of its four checks, no step
+failure. Each ordering alone, and the stage profile with them, have not been run.
+
+In SGLang's TP4 runs of the same two changes (its run files): target launch 2.131 to 2.114 ms with both in 20-minute
+runs; in short slices 2.234 to 2.212 ms with the first, 2.238 to 2.208 (mode 1) and 2.193 ms (mode 2) with the second.
+
+On the CPU:
 
 - The default builds' hashes are unchanged (MXFP4 index keys: TP4 target `a72c2c181523`, TP8 `f15d8ccd7ddd`; FP8:
   `e07f9c9e2993`, `474a67e21e40`; the draft launch `bf0806d6666e`, `dc583e49d30e`).
@@ -35,7 +46,7 @@ Here, on the CPU only:
 - `VLLM_TREE=<a tree with the three sets> ../run_tests.sh`: 242 pass with the kernels sized for TP4, and 242 with
   `TP=8`.
 
-## To run (both hosts idle)
+## To run
 
 ```bash
 # TP8: the recall checks and GSM8K with both, then a same-session baseline and the 20-minute run with both

@@ -142,10 +142,7 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 
 | Run | Files |
 |---|---|
-| TP8 AgentX, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
-| TP8 AgentX, MXFP4, the one-hour run cut at 47 minutes | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_1h_cut_at_47min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_1h_cut_at_47min_20261219.zip) |
-| TP8 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |
-| TP8 AgentX, MXFP4: the no-fence event, one hardware queue, the profile slice | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip) |
-| TP8, MXFP4: the profile slice with the indexer's stage stamps | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip) |
 | TP4 AgentX, MXFP4 and the FP8 reference | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
 | TP4 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp4_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |
+
+The zips of the earlier runs are no longer in `../results/`; they are in this branch's history (last at commit `63ab32a9`).
