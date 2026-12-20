@@ -122,7 +122,12 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 
 ## Not done
 
-- No one-hour run with MXFP4 index keys, and no repeat of any run above.
+- No finished one-hour run with MXFP4 index keys, and no repeat of any run above. A one-hour TP8 run (2026-12-19
+  23:15 UTC) was cut after 47.3 minutes of traffic: its containers were killed from outside. Its 318 measured requests
+  (inputs up to 653K tokens): p50 1,631, P90 1,585 tok/s, no step failure; in minutes 30 to 47 (median input 520K to
+  611K tokens) P90 was 1,578 to 1,580. The same 318 requests in the FP8 hour of 12-18: 1,441 and 1,379, and the
+  per-request gain grows with the context (1.10 under 50K input tokens, 1.15 over 500K). The trace's last 12 minutes
+  (short requests) were not served.
 - The row split of the index stages and the one-launch output path: `../patches_tp8_wip/` (the split ran and is
   slower; the output path has not run in a server).
 - vLLM's regular path scores decode rows of an MXFP4 cache with a Triton kernel, not a tuned one: fine for the steps
@@ -138,6 +143,7 @@ vLLM's regular path reads it through a conversion instead of a new scorer.
 | Run | Files |
 |---|---|
 | TP8 AgentX, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_20min_20261219.zip) |
+| TP8 AgentX, MXFP4, the one-hour run cut at 47 minutes | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_1h_cut_at_47min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_agentx_1h_cut_at_47min_20261219.zip) |
 | TP8 GSM8K and recall, MXFP4 | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_gsm8k_accuracy_20261219.zip) |
 | TP8 AgentX, MXFP4: the no-fence event, one hardware queue, the profile slice | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_host_arms_agentx_20min_20261219.zip) |
 | TP8, MXFP4: the profile slice with the indexer's stage stamps | [`dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip`](../results/dsv41flash_mi455x_vllm_tp8_two_node_monokernel_c1_mxfp4_index_stage_profile_20261219.zip) |
