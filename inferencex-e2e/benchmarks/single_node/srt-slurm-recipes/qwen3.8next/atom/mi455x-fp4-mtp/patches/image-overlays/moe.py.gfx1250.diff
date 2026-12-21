@@ -1,0 +1,43 @@
+--- /tmp/moe_orig.py	2026-12-17 07:33:53.000000000 +0000
++++ /mnt/data/karverma/atom-img/moe.py	2026-12-19 19:28:53.847622008 +0000
+@@ -958,7 +958,25 @@
+             layer.intermediate_size_per_partition,
+         )
+         # reshaping weights is required for aiter moe kernel.
+-        shuffle_weights(layer.w13_weight, layer.w2_weight)
++        # gfx1250 (MI455X): the G1U1 fused_moe requires the GUGU gate/up-row
++        # interleaved layout, not the gfx950 16x16 block shuffle. Mirror
++        # Mxfp4MoEMethod's gfx1250 prep so the BF16 shared/MTP experts match
++        # what aiter's gfx1250 kernel (and gate_mode=INTERLEAVE) expect.
++        if get_gfx() in ("gfx1250", "gfx1250-strict"):
++            from aiter.ops.shuffle import moe_shuffle_weight
++
++            layer.w13_weight = atom_parameter(
++                moe_shuffle_weight(
++                    layer.w13_weight.data, is_guinterleave=True, gate_up=True
++                )
++            )
++            layer.w2_weight = atom_parameter(
++                moe_shuffle_weight(layer.w2_weight.data, gate_up=False)
++            )
++            layer.w13_weight.is_shuffled = True
++            layer.w2_weight.is_shuffled = True
++        else:
++            shuffle_weights(layer.w13_weight, layer.w2_weight)
+ 
+     def get_fused_moe_quant_config(
+         self, layer: torch.nn.Module
+@@ -1004,6 +1022,13 @@
+             expert_mask=layer.expert_mask,
+             activation=activation,
+             num_local_tokens=scheduled_tokens_gpu,
++            # gfx1250: weights are GUGU gate/up-interleaved above; the kernel
++            # requires the matching gate_mode (SEPARATED elsewhere).
++            gate_mode=(
++                GateMode.INTERLEAVE.value
++                if get_gfx() in ("gfx1250", "gfx1250-strict")
++                else GateMode.SEPARATED.value
++            ),
+         )
+ 
+ 

@@ -1,0 +1,104 @@
+From bd2a9b3bf5d27087293793e82a8af21362a71ad2 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Sat, 19 Dec 2026 22:30:00 +0000
+Subject: [PATCH] qwen38/mono: scaffold gfx1250 single-launch decode package
+ (self-gated off)
+
+Package skeleton mirroring deepseek_v41/mono/gfx1250 for the Qwen3.8-Flash-Next
+fused decode on MI455X. config_refusal is self-gated off (returns a
+not-implemented reason) so the model keeps serving the portable qwen4_exp path;
+flip _NOT_IMPLEMENTED once kernels/step.py and the stage device kernels land.
+See FUSED_DECODE_GFX1250_DESIGN.md.
+---
+ atom/models/qwen38/mono/gfx1250/__init__.py | 38 +++++++++++++++++++++
+ atom/models/qwen38/mono/gfx1250/config.py   | 33 ++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+ create mode 100644 atom/models/qwen38/mono/gfx1250/__init__.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/config.py
+
+diff --git a/atom/models/qwen38/mono/gfx1250/__init__.py b/atom/models/qwen38/mono/gfx1250/__init__.py
+new file mode 100644
+index 0000000..45b8344
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/__init__.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""Qwen3.8-Flash-Next decode as one FlyDSL launch a step on gfx1250 (MI455X).
++
++Target: the single-launch fused decode that closes the interactivity gap vs. the
++portable path (measured 294 tok/s/user) toward the MI355X mono / Vera Rubin
++fused-decode range (437-735 tok/s/user). Mirrors the DeepSeek-V4.1 gfx1250 mono
++(``atom/models/deepseek_v41/mono/gfx1250``): the 48 target layers (36 GDN + 12
++QSA), the MTP (NEXTN) draft steps and the step tail in one persistent FlyDSL
++kernel, fence-free device-scope handoffs, double-buffered by step parity.
++
++STATUS: scaffold only. The persistent-CTA device kernels (kernels/step.py,
++attention/qsa, gdn, moe, indexer, tail) are not yet implemented, so ``refusal``
++returns a reason and the model keeps serving the portable qwen4_exp path. See
++porting.patches/FUSED_DECODE_GFX1250_DESIGN.md for the design, the gfx950 Qwen
++mono source to port (atom/models/qwen38/mono), and the proven gfx1250 stage
++kernels to adapt (qsa_gfx1250, grouped_gemm_a8w4_tdm_gfx1250, opus mqa_logits).
++"""
++
++import torch
++
++from atom.models.qwen38.mono.gfx1250.config import config_refusal
++from atom.utils import envs
++
++
++def enabled() -> bool:
++    """``ATOM_MONO_ENABLE`` on a gfx1250 device."""
++    if not envs.ATOM_MONO_ENABLE or not torch.cuda.is_available():
++        return False
++    arch = torch.cuda.get_device_properties(
++        torch.cuda.current_device()
++    ).gcnArchName.split(":")[0]
++    return arch == "gfx1250"
++
++
++def refusal(atom_config) -> str | None:
++    """Why this deployment cannot run the single-launch step, or ``None``."""
++    return config_refusal(atom_config)
+diff --git a/atom/models/qwen38/mono/gfx1250/config.py b/atom/models/qwen38/mono/gfx1250/config.py
+new file mode 100644
+index 0000000..211843b
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/config.py
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""Deployment + arch gate for the gfx1250 Qwen single-launch decode.
++
++While the persistent-CTA device kernels are unimplemented this returns a
++not-implemented reason, so ``install_mono_decode`` keeps the portable qwen4_exp
++path. Once ``kernels/step.py`` et al. land, drop ``_NOT_IMPLEMENTED`` and let the
++real deployment checks (shape / TP / spec / cache format) gate it, mirroring
++``deepseek_v41/mono/gfx1250/config.py``.
++"""
++
++from atom.models.qwen38.mono.kernels.target import device_arch
++
++#: The arch this single-launch step is (will be) built for.
++GFX1250 = "gfx1250"
++
++#: Flip to False when kernels/step.py + the stage device kernels are implemented.
++_NOT_IMPLEMENTED = True
++
++
++def config_refusal(atom_config) -> str | None:
++    """Why this deployment cannot run the gfx1250 single-launch step, or ``None``."""
++    arch = device_arch()
++    if arch is not None and arch != GFX1250:
++        return f"arch {arch}: the gfx1250 single-launch step needs a gfx1250 device"
++    if _NOT_IMPLEMENTED:
++        return (
++            "gfx1250 single-launch step not yet implemented; serving the portable "
++            "qwen4_exp path (see FUSED_DECODE_GFX1250_DESIGN.md)"
++        )
++    # Future: shape / TP==1 / MTP3 / Quark-MXFP4 / cache-format checks here,
++    # mirroring atom/models/qwen38/mono/config.py and the DSV4.1 gfx1250 config.
++    return None
+-- 
+2.53.0
+

@@ -1,0 +1,13 @@
+--- /tmp/qsa_orig.py	2026-12-17 04:03:07.000000000 +0000
++++ /mnt/data/karverma/atom-img/qsa.py	2026-12-19 19:08:25.611452925 +0000
+@@ -1827,6 +1827,10 @@
+             allow_flydsl
+             and key_fmt == _FMT_BF16
+             and compressed_k_cache.shape[1] == qsa_flydsl_layout.PAGE_SIZE
++            # gfx1250 (MI455X): qsa_paged_mqa_logits_flydsl is a wave64 MFMA
++            # kernel (v_mfma + permlane32_swap); neither selects on gfx1250.
++            # Fall through to triton _scorer_mfma (lowers tl.dot to WMMA).
++            and not _is_gfx1250()
+         ):
+             qsa_flydsl_layout.qsa_paged_mqa_logits_flydsl(
+                 q,

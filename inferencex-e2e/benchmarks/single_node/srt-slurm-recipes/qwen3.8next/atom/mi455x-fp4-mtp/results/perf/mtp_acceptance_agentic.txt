@@ -1,0 +1,1 @@
+[atom 23:48:36] [MTP Stats         ] Average toks/fwd: 2.06, Accepted/Total Draft tokens: 408304/1925000, Acceptance rate: 21.21%, Accepted tokens distribution: {0: '51.16%', 1: '22.26%', 2: '11.52%', 3: '5.70%', 4: '3.13%', 5: '6.22%'}

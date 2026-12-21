@@ -1,0 +1,176 @@
+From aa2857112de79b7ebc8c2c2529480eadc3beb0eb Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Sun, 20 Dec 2026 04:23:14 +0000
+Subject: [PATCH 7/7] qwen38/mono/gfx1250: step.py orchestration skeleton
+ (READY=False, gated off)
+
+The persistent-CTA fused-step orchestration for Qwen3.8 TP4: target entry ->
+48-layer walk with per-layer-kind dispatch (GDN: inproj/conv/recur; QSA: qkv/
+qknorm+quant/index_qk/score/select/sparse_gqa) -> shared out_proj/hc/TP1/front/
+MoE(router/UG/down/combine)/hc/TP2 -> head/sample/MTP-verify -> MTP draft. Handoff
+sequence uses layout.py slots. Per-stage WMMA device math are documented stubs
+(the remaining kernel work). READY=False keeps config gated to the portable path
+(verified: no regression); flip True once stages pass ATOM_MONO_CHECK.
+---
+ atom/models/qwen38/mono/gfx1250/config.py     |  21 +++-
+ .../qwen38/mono/gfx1250/kernels/step.py       | 109 ++++++++++++++++++
+ 2 files changed, 124 insertions(+), 6 deletions(-)
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/step.py
+
+diff --git a/atom/models/qwen38/mono/gfx1250/config.py b/atom/models/qwen38/mono/gfx1250/config.py
+index d29a4a8..afd3f90 100644
+--- a/atom/models/qwen38/mono/gfx1250/config.py
++++ b/atom/models/qwen38/mono/gfx1250/config.py
+@@ -18,10 +18,19 @@ GFX1250 = "gfx1250"
+ 
+ 
+ def _step_kernel_ready() -> bool:
+-    """Whether the persistent step kernel has been implemented."""
+-    return importlib.util.find_spec(
+-        "atom.models.qwen38.mono.gfx1250.kernels.step"
+-    ) is not None
++    """Whether the persistent step kernel is implemented AND validated.
++
++    Guarded by the step module's ``READY`` flag (not mere importability), so a
++    WIP skeleton never enables a broken path. The kernel author flips
++    ``kernels/step.py:READY = True`` once the stages pass ATOM_MONO_CHECK.
++    """
++    if importlib.util.find_spec("atom.models.qwen38.mono.gfx1250.kernels.step") is None:
++        return False
++    try:
++        from atom.models.qwen38.mono.gfx1250.kernels import step
++        return bool(getattr(step, "READY", False))
++    except Exception:
++        return False
+ 
+ 
+ def device_refusal() -> str | None:
+@@ -43,8 +52,8 @@ def config_refusal(atom_config) -> str | None:
+         return f"arch {arch}: the gfx1250 single-launch step needs a gfx1250 device"
+     if not _step_kernel_ready():
+         return (
+-            "gfx1250 single-launch step not yet implemented "
+-            "(kernels/step.py missing); serving the portable qwen4_exp path"
++            "gfx1250 single-launch step not ready (kernels/step.py READY=False, "
++            "stages pending ATOM_MONO_CHECK); serving the portable qwen4_exp path"
+         )
+     dev = device_refusal()
+     if dev is not None:
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/step.py b/atom/models/qwen38/mono/gfx1250/kernels/step.py
+new file mode 100644
+index 0000000..044dafb
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/step.py
+@@ -0,0 +1,109 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++"""The Qwen3.8-Flash-Next decode step as one persistent FlyDSL kernel (gfx1250, TP4).
++
++WIP ORCHESTRATION SKELETON. ``READY = False`` keeps the deployment on the portable
++qwen4_exp path (config._step_kernel_ready gates on this flag, not file existence).
++Flip ``READY = True`` only once every stage passes ATOM_MONO_CHECK vs the portable
++forward. The per-stage WMMA device math (the ``stage_*`` calls below) is the
++remaining kernel work; this module fixes the *orchestration*: CTA roles, the
++48-layer walk with per-layer-kind dispatch, the fence-free handoff sequence
++(layout.py slots), the tail, and the MTP draft -- mirroring
++deepseek_v41/mono/gfx1250/kernels/step.py.
++
++Step outline (one persistent launch of D.CTAS CTAs, per rank, double-buffered by
++step parity):
++  target entry  input-id embedding -> block state (R=HC hyper-connection copies) ->
++                layer 0 attention front
++  48 layers     by LAYER_TYPES[Ly]:
++                  GDN  : stage_gdn_inproj -> stage_gdn_conv -> stage_gdn_recur ->
++                         stage_out_proj
++                  QSA  : stage_qsa_qkv -> stage_qk_rmsnorm_quant ->
++                         stage_index_qk -> stage_index_score -> stage_select ->
++                         stage_sparse_gqa -> stage_out_proj
++                then shared: stage_hc_attn -> tp_allreduce(y1) -> stage_front ->
++                         stage_moe_router -> stage_moe_ug -> stage_moe_down ->
++                         stage_moe_combine -> stage_hc_mlp -> tp_allreduce(y2) ->
++                         next layer front
++  target tail   stage_head -> sampling -> MTP verify (tail)
++  draft         MTP (NEXTN) layer with the draft shape -> draft head
++"""
++
++from __future__ import annotations
++
++READY = False  # flip True only after per-stage ATOM_MONO_CHECK passes
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++
++
++def _not_impl(name):
++    raise NotImplementedError(
++        f"gfx1250 Qwen mono stage '{name}' not implemented; see FUSED_DECODE_GFX1250_DESIGN.md"
++    )
++
++
++# --- stage device functions (WMMA math TODO; interfaces are the contract) ---
++# GDN (linear-attention) layer stages
++def stage_gdn_inproj(ctx, Ly):  _not_impl("gdn_inproj")   # in_proj qkv/z/b/a -> LY.GDN_INPROJ
++def stage_gdn_conv(ctx, Ly):    _not_impl("gdn_conv")     # short causal conv  -> LY.GDN_CONV
++def stage_gdn_recur(ctx, Ly):   _not_impl("gdn_recur")    # gated-delta recurrence (ReplaySSM) -> LY.GDN_RECUR
++
++# QSA (sparse full-attention) layer stages
++def stage_qsa_qkv(ctx, Ly):            _not_impl("qsa_qkv")            # -> LY.QSA_QKV
++def stage_qk_rmsnorm_quant(ctx, Ly):   _not_impl("qk_rmsnorm_quant")  # -> LY.QSA_QKNORM (reuse aiter fused_qk_rmsnorm_group_quant layout)
++def stage_index_qk(ctx, Ly):           _not_impl("index_qk")          # -> LY.IDX_QK
++def stage_index_score(ctx, Ly):        _not_impl("index_score")       # OPUS mqa_logits -> LY.IDX_SCORE
++def stage_select(ctx, Ly, p):          _not_impl("select")            # top-k pass p -> LY.IDX_SELECT0 + 4*p
++def stage_sparse_gqa(ctx, Ly):         _not_impl("sparse_gqa")        # adapt qsa_gfx1250 WMMA -> LY.QSA_ATTN
++
++# shared stages (both layer kinds)
++def stage_out_proj(ctx, Ly):      _not_impl("out_proj")       # -> LY.OUT_PROJ
++def stage_hc_attn(ctx, Ly):       _not_impl("hc_attn")        # attn hyper-connection -> LY.HC_ATTN
++def tp_allreduce(ctx, Ly, which): _not_impl("tp_allreduce")   # TP4 cross-rank reduce (fence-free exchange) -> LY.TP1_DONE / TP2_DONE
++def stage_front(ctx, Ly):         _not_impl("front")          # FFN front -> LY.FRONT
++def stage_moe_router(ctx, Ly):    _not_impl("moe_router")     # top-10 router -> LY.MOE_ROUTER
++def stage_moe_ug(ctx, Ly):        _not_impl("moe_ug")         # routed+shared gate/up (grouped_gemm_a8w4_tdm_gfx1250) -> LY.MOE_UG
++def stage_moe_down(ctx, Ly):      _not_impl("moe_down")       # down proj -> LY.MOE_DOWN
++def stage_moe_combine(ctx, Ly):   _not_impl("moe_combine")    # weighted combine -> LY.MOE_COMBINE
++def stage_hc_mlp(ctx, Ly):        _not_impl("hc_mlp")         # mlp hyper-connection -> LY.HC_MLP
++def stage_ple(ctx):               _not_impl("ple")            # PLE n-gram embedding (layer D.PLE_LAYER_IDS)
++
++# tail + draft
++def stage_head(ctx):              _not_impl("head")           # logits over VR vocab rows
++def stage_sample_verify(ctx):     _not_impl("sample_verify")  # 4-row MTP verify + sampling
++def stage_mtp_draft(ctx):         _not_impl("mtp_draft")      # NEXTN draft layer (DRAFT_LAYERS)
++
++
++def _layer_body(ctx, Ly):
++    """One target layer's stage sequence, dispatched by layer kind (GDN vs QSA)."""
++    if D.LAYER_TYPES[Ly] == "gdn":
++        stage_gdn_inproj(ctx, Ly); stage_gdn_conv(ctx, Ly); stage_gdn_recur(ctx, Ly)
++    else:  # QSA
++        stage_qsa_qkv(ctx, Ly); stage_qk_rmsnorm_quant(ctx, Ly)
++        stage_index_qk(ctx, Ly); stage_index_score(ctx, Ly)
++        for p in range(LY.IDX_SELECT_PASSES):
++            stage_select(ctx, Ly, p)
++        stage_sparse_gqa(ctx, Ly)
++    stage_out_proj(ctx, Ly); stage_hc_attn(ctx, Ly)
++    tp_allreduce(ctx, Ly, which=1)
++    stage_front(ctx, Ly); stage_moe_router(ctx, Ly); stage_moe_ug(ctx, Ly)
++    stage_moe_down(ctx, Ly); stage_moe_combine(ctx, Ly); stage_hc_mlp(ctx, Ly)
++    tp_allreduce(ctx, Ly, which=2)
++
++
++def step_program(ctx):
++    """The persistent step: target entry -> 48 layers -> tail -> MTP draft.
++
++    ``ctx`` carries the kernel args (weight/kv/handoff/table pointers), the CTA's
++    role (front / TP / tail), and the step-parity epoch. Handoffs between stages
++    use hx.handoff/hx.wait_count on the layout.py counters (fence-free, device
++    scope); the 48 layers reuse one copy of _layer_body (host-filled per-layer
++    weight tables select the layer).
++    """
++    _not_impl("step_program (orchestration body)")
++    for Ly in range(D.LAYERS):
++        _layer_body(ctx, Ly)
++    stage_head(ctx); stage_sample_verify(ctx); stage_mtp_draft(ctx)
+-- 
+2.53.0
+

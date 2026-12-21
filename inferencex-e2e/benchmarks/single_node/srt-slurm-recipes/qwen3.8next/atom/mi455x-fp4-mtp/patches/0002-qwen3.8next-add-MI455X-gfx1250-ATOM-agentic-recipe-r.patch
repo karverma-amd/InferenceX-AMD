@@ -1,0 +1,314 @@
+From 2af0006742de0f8721f21989e6bc2594f9dd92ec Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Sat, 19 Dec 2026 01:19:53 +0000
+Subject: [PATCH] qwen3.8next: add MI455X (gfx1250) ATOM agentic recipe +
+ runner
+
+TP1 MXFP4 + native MTP3. Mono refuses on gfx1250 (see atom patch) and the
+portable qwen4_exp path serves; BF16 KV for the gfx1250 FlyDSL QSA attention.
+---
+ .../atom/mi455x-fp4-mtp/agentic.yaml          | 165 ++++++++++++++++++
+ inferencex-e2e/configs/amd-master.yaml        |  27 +++
+ inferencex-e2e/configs/runners.yaml           |  62 +++++++
+ 3 files changed, 254 insertions(+)
+ create mode 100644 inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/atom/mi455x-fp4-mtp/agentic.yaml
+
+diff --git a/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/atom/mi455x-fp4-mtp/agentic.yaml b/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/atom/mi455x-fp4-mtp/agentic.yaml
+new file mode 100644
+index 0000000..1fb67cc
+--- /dev/null
++++ b/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/atom/mi455x-fp4-mtp/agentic.yaml
+@@ -0,0 +1,165 @@
++# Qwen3.8-Flash-Next Quark MXFP4 MoE (MTP experts included) on MI455X (gfx1250)
++# via ATOM, native MTP (3 speculative tokens). Multimodal MoE combining Gated
++# DeltaNet (GDN), sparse attention (QSA) and a PLE n-gram table. The ~116 GiB
++# checkpoint fits on one MI455X, so TP1.
++#
++# gfx1250 notes (vs the validated MI355X/gfx950 ATOM recipe):
++#   * The gfx950 per-layer mono kernels (wave64, permlane32) are refused on
++#     gfx1250. ATOM selects its own fused single-launch decode instead, switched
++#     by the same ATOM_MONO_ENABLE flag, so c1-c16 keep ATOM_MONO_ENABLE=1.
++#   * QSA sparse attention uses the gfx1250 paged-GQA kernel
++#     (atom/model_ops/qwen4_exp/ops/qsa_gfx1250.py); FP8 KV with BF16 index keys.
++#   * FlyDSL/mori kernels are pinned to gfx1250 via *_GPU_ARCH env.
++# Server knobs mirror atom/recipes/Qwen3.8-Flash-Next.md (the gfx950 recipe):
++# c1-c16 ATOM_MONO_ENABLE=1, max-num-seqs 160, GPU KV; c32-c64 ATOM_MONO_ENABLE=0,
++# max-num-seqs 64, lmcache_offload host-DRAM offload.
++base:
++  schema: 2
++  name: qwen3.8next-fp4-mi455x-atom-agentic
++  resources:
++    gpu_type: mi455x
++    gpus_per_node: 8
++  frontend:
++    type: atomesh
++    container_image: rocm/atom-dev@sha256:1bb1909ada9e3d178e315a3f89d041c05c7e90e7cc32de8d507ff5ab4cd4702c
++    enable_multiple_frontends: false
++  observability:
++    enabled: false
++    tachometer:
++      enabled: false
++  engine: atom
++  roles:
++    agg:
++      nodes: 1
++      args:
++        # ATOM validated this model from the plain Quark MXFP4 base, applying the
++        # online ptpc_fp8 pass below; point --model at that checkpoint.
++        served-model-name: amd/Qwen3.8-Flash-Next-Quark-MXFP4
++        trust-remote-code: true
++        gpu-memory-utilization: 0.95
++        enable_prefix_caching: true
++        max-num-batched-tokens: 16384
++        max-model-len: 262144
++        block-size: 64
++        # gfx1250: the FlyDSL QSA attention path (ATOM_QSA_FLYDSL_ATTN=1) requires
++        # a BF16 KV cache; an FP8 KV forces a fallback scorer that emits gfx950
++        # intrinsics. Matches the DeepSeek-V4.1 gfx1250 recipe (BF16 KV, FP8 index).
++        kv_cache_dtype: bf16
++        index_cache_dtype: bf16
++        state-checkpoint-interval-tokens: 8192
++        method: mtp
++        num-speculative-tokens: 3
++        spec-decode-acceptance-length: 2.32
++        timeout-keep-alive: 60
++        # ptpc_fp8 on dense linears; experts stay MXFP4, PLE/indexer/MTP excluded.
++        online_quant_config: '{"global_quant_config":"ptpc_fp8","exclude_layer":["lm_head","*mlp.gate","*shared_expert_gate","*mlp.experts*","*mlp.shared_expert*","*hyper_connection*","*indexer*","*.ple.*","model.visual.*","mtp.*"]}'
++      env:
++        PYTHONNOUSERSITE: '1'
++        AITER_LOG_LEVEL: WARNING
++        # Pin FlyDSL / mori kernel codegen to the MI455X arch.
++        FLYDSL_GPU_ARCH: gfx1250
++        MORI_GPU_ARCHS: gfx1250
++        AITER_USE_FLYDSL_MOE_SORTING: '1'
++  benchmark:
++    env:
++      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'atom:'
++      AIPERF_APPLY_CHAT_TEMPLATE: 'true'
++
++# -- c1..c16: ATOM fused single-launch decode on, GPU-resident KV + PLE, no offload --
++override_c1:
++  roles:
++    agg:
++      args: &mono_args
++        max-num-seqs: 160
++        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,20,22,24,26,28,30,32,40,48,56,64]'
++      env: &mono_env
++        ATOM_MONO_ENABLE: '1'
++  benchmark:
++    env:
++      CONC: '1'
++      KV_OFFLOADING: none
++
++override_c2:
++  roles:
++    agg:
++      args: *mono_args
++      env: *mono_env
++  benchmark:
++    env:
++      CONC: '2'
++      KV_OFFLOADING: none
++
++override_c4:
++  roles:
++    agg:
++      args: *mono_args
++      env: *mono_env
++  benchmark:
++    env:
++      CONC: '4'
++      KV_OFFLOADING: none
++
++override_c8:
++  roles:
++    agg:
++      args: *mono_args
++      env: *mono_env
++  benchmark:
++    env:
++      CONC: '8'
++      KV_OFFLOADING: none
++
++override_c16:
++  roles:
++    agg:
++      args: *mono_args
++      env: *mono_env
++  benchmark:
++    env:
++      CONC: '16'
++      KV_OFFLOADING: none
++
++# -- c32..c64: fused decode off, lmcache_offload host-DRAM KV (208.6 GB pool,
++#    104.3 GB state cap), per the gfx950 recipe's high-concurrency points. The
++#    pool respects the DRAM-proportional rule (TP1 = 1/8 of a <=3 TB server). --
++override_c32:
++  roles:
++    agg:
++      args: &offload_args
++        max-num-seqs: 64
++        cudagraph-capture-sizes: '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,20,22,24,26,28,30,32,40,48,56,64]'
++        extra-kv-connectors: &lmcache_offload
++          - kv_connector: lmcache_offload
++            kv_role: offload
++      env: &offload_env
++        ATOM_MONO_ENABLE: '0'
++        LMCACHE_LOCAL_CPU: 'True'
++        LMCACHE_MAX_LOCAL_CPU_SIZE: '208.6'
++        OFFLOAD_STATE_CPU_SIZE: '104.3'
++        LMCACHE_CHUNK_SIZE: '256'
++        OFFLOAD_MIN_SAVE_TOKENS: '256'
++        OFFLOAD_MIN_LOAD_TOKENS: '256'
++  benchmark:
++    env:
++      CONC: '32'
++      KV_OFFLOADING: dram
++
++override_c48:
++  roles:
++    agg:
++      args: *offload_args
++      env: *offload_env
++  benchmark:
++    env:
++      CONC: '48'
++      KV_OFFLOADING: dram
++
++override_c64:
++  roles:
++    agg:
++      args: *offload_args
++      env: *offload_env
++  benchmark:
++    env:
++      CONC: '64'
++      KV_OFFLOADING: dram
+diff --git a/inferencex-e2e/configs/amd-master.yaml b/inferencex-e2e/configs/amd-master.yaml
+index 96f8b05..268bbdf 100644
+--- a/inferencex-e2e/configs/amd-master.yaml
++++ b/inferencex-e2e/configs/amd-master.yaml
+@@ -249,6 +249,33 @@ qwen3.8next-fp4-mi355x-tokenspeed-agentic-mtp:
+       - { gpus-per-worker: 1, tp: 1, ep: 1, dp-attn: false, require-power: true, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: kvstore }, conc-list: [80], srt-recipe: agg-variants.yaml:override_tp1_c80 }
+       - { gpus-per-worker: 1, tp: 1, ep: 1, dp-attn: false, require-power: true, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: kvstore }, conc-list: [108], srt-recipe: agg-variants.yaml:override_tp1_c108 }
+ 
++# Qwen3.8-Flash-Next Quark MXFP4 on MI455X (gfx1250) via ATOM with native MTP
++# (3 speculative tokens). TP1: the ~116 GiB checkpoint fits on one MI455X.
++# c1-c16 use ATOM's gfx1250 fused single-launch decode (ATOM_MONO_ENABLE=1) and
++# serve from GPU KV; c32-c64 disable it and add lmcache_offload host-DRAM KV.
++# WIP bring-up for new hardware (gfx1250); see docs/MODELS.md new-SKU policy.
++qwen3.8next-fp4-mi455x-atom-agentic-mtp:
++  image: rocm/atom-dev@sha256:1bb1909ada9e3d178e315a3f89d041c05c7e90e7cc32de8d507ff5ab4cd4702c
++  model: amd/Qwen3.8-Flash-Next-Quark-MXFP4
++  model-prefix: qwen3.8next
++  runner: cluster:mi455x-amds
++  precision: fp4
++  # WIP framework (no customers yet)
++  framework: atom
++  multinode: false
++  srt-recipe-dir: qwen3.8next/atom/mi455x-fp4-mtp
++  scenarios:
++    agentic-coding:
++    - search-space:
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [1], srt-recipe: agentic.yaml:override_c1 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [2], srt-recipe: agentic.yaml:override_c2 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [4], srt-recipe: agentic.yaml:override_c4 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [8], srt-recipe: agentic.yaml:override_c8 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: agentic.yaml:override_c16 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [32], srt-recipe: agentic.yaml:override_c32 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [48], srt-recipe: agentic.yaml:override_c48 }
++      - { gpus-per-worker: 1, tp: 1, ep: 1, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: lmcache }, conc-list: [64], srt-recipe: agentic.yaml:override_c64 }
++
+ glm5.3flash-fp8-mi300x-sglang-agentic-mtp:
+   image: lmsysorg/sglang:v1.0.0-rocm10-mi30x@sha256:5269b8c95150ba884e3750b8a334864649de33d44c69140edffa2b8fc1c51a44
+   model: zai-org/GLM-5.3-Flash
+diff --git a/inferencex-e2e/configs/runners.yaml b/inferencex-e2e/configs/runners.yaml
+index 0bfea0c..b94ae30 100644
+--- a/inferencex-e2e/configs/runners.yaml
++++ b/inferencex-e2e/configs/runners.yaml
+@@ -62,6 +62,10 @@ labels:
+     - mi355x-amds_07
+     - mi355x-amds_08
+     - mi355x-amds_09
++  # MI455X (gfx1250) bring-up. Node hostnames are placeholders; replace with the
++  # real MI455X runner names once the cluster is registered.
++  mi455x:
++    - mi455x-amds_00
+   gb200:
+     - gb200-nv_00
+     - gb200-nv_01
+@@ -338,6 +342,10 @@ labels:
+     - mi355x-amds_07
+     - mi355x-amds_08
+     - mi355x-amds_09
++  # MI455X (gfx1250) bring-up. Placeholder node hostname; replace with the real
++  # MI455X runner name once the cluster is registered.
++  cluster:mi455x-amds:
++    - mi455x-amds_00
+   cluster:rtx5090-exo:
+     - rtx5090-exo_00
+   cluster:rtx6000pro-exo:
+@@ -863,6 +871,60 @@ clusters:
+           visible_devices_env: ROCR_VISIBLE_DEVICES
+           default_gpu_exporter: *amd-exporter
+           nginx_raise_ulimit: false
++  # MI455X (gfx1250) bring-up cluster. Mirrors the MI355X AMD cluster; the host
++  # has 4 gfx1250 GPUs. Reuses the mi355x-amds setup hook (shared AMD setup).
++  mi455x-amds:
++    gpus-per-node: 4
++    available-cpu-dram-mib: 3_079_397
++    arch: x86_64
++    env:
++      MORI_RDMA_TC: '@fabric.rdma-tc'
++    scheduler: slurm
++    slurm:
++      partition: compute
++      exclusive: true
++      gres: "gpu:{gpus}"
++      cpus-per-task: 128
++      srun-args: [--container-remap-root, --container-writable]
++      volumes:
++        hf-hub-cache: {path: /var/lib/hf-hub-cache, visibility: node-local}
++        shared-hf-hub-cache: {path: /it-share/hf-hub-cache}
++        aiperf-cache: {path: /it-share/aiperf-cache}
++        it-share-data: {path: /it-share/data}
++      squash:
++        dir: /it-share/gharunners2/srt-slurm/containers
++        visibility: shared
++        import: compute
++        multi-node-import: false
++      srt-slurm:
++        workspace-mounts: *amd-exporter-config
++        network-interface: eno0
++        fabric:
++          rdma-devices: [rdma0, rdma1, rdma2, rdma3]
++          socket-ifname: [eno0]
++          rdma-gid-index: 1
++          rdma-tc: 104
++        single-node-time-limit: 500
++        gpus-per-node-directive: true
++        segment-directive: false
++        outputs: /it-share/gharunners2/srt-slurm/outputs
++        cpu-power-exporter: {source: rapl}
++        host-setup:
++          script: runners/srt-slurm/hooks/mi355x-amds/setup.sh
++          env:
++            IBDEVICES: '@fabric.rdma-devices'
++          timeout-s: 4200
++          nodes: all
++        volume-mounts:
++          shared-hf-hub-cache: /hf_hub_cache/hub
++        mounts:
++          /dev/kfd: /dev/kfd
++          /dev/dri: /dev/dri
++          /it-share/hf_home: /it-share/hf_home
++        extra:
++          visible_devices_env: ROCR_VISIBLE_DEVICES
++          default_gpu_exporter: *amd-exporter
++          nginx_raise_ulimit: false
+   rtx5090-exo:
+     gpus-per-node: 2
+     available-cpu-dram-mib: 109_472
+-- 
+2.53.0
+

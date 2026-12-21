@@ -1,0 +1,259 @@
+From b29112c503244338e828e343133a835af647f069 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Sun, 20 Dec 2026 04:13:51 +0000
+Subject: [PATCH 5/7] qwen38/mono/gfx1250: build single-launch decode framework
+ (dims+config+dispatch)
+
+Enablement foundation for the Qwen3.8-Flash-Next fused decode on MI455X,
+mirroring deepseek_v41/mono/gfx1250:
+- kernels/dims.py: Qwen3.8 model+deployment dims (48 layers=36 GDN+12 QSA, 512
+  experts top-10, QSA/indexer/GDN/PLE shapes, MTP3, TP1).
+- config.py: real deployment checks + arch gate + auto-gate that flips on once
+  kernels/step.py exists.
+- dispatch.py: install_mono_decode routes to the gfx1250 step on gfx1250
+  (self-refuses to the portable qwen4_exp path until the step kernel lands).
+Device kernels (step.py + stage kernels) remain; see FUSED_DECODE_GFX1250_DESIGN.md.
+---
+ atom/models/qwen38/mono/dispatch.py           | 15 ++++
+ atom/models/qwen38/mono/gfx1250/config.py     | 70 +++++++++++----
+ .../qwen38/mono/gfx1250/kernels/__init__.py   | 11 +++
+ .../qwen38/mono/gfx1250/kernels/dims.py       | 90 +++++++++++++++++++
+ 4 files changed, 171 insertions(+), 15 deletions(-)
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/__init__.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/dims.py
+
+diff --git a/atom/models/qwen38/mono/dispatch.py b/atom/models/qwen38/mono/dispatch.py
+index 23369a3..2c2e4cf 100644
+--- a/atom/models/qwen38/mono/dispatch.py
++++ b/atom/models/qwen38/mono/dispatch.py
+@@ -56,6 +56,21 @@ def install_mono_decode(
+     model: nn.Module, atom_config, drafter, *, metadata_builder=None
+ ) -> nn.Module:
+     """``model`` wrapped for Qwen Mono decode, or ``model`` itself when Mono does not serve this deployment."""
++    # gfx1250 (MI455X): the gfx950 per-layer mono kernels (wave64/MFMA) do not
++    # run here; route to the gfx1250 single-launch step instead. It self-refuses
++    # (serving the portable qwen4_exp path) until kernels/step.py lands.
++    from atom.models.qwen38.mono import gfx1250 as _gfx1250_mono
++
++    if _gfx1250_mono.enabled():
++        g_why = _gfx1250_mono.refusal(atom_config)
++        if g_why is not None:
++            logger.info("Qwen gfx1250 mono off: %s", g_why)
++            return model
++        from atom.models.qwen38.mono.gfx1250.runner import install_gfx1250_mono_decode
++
++        return install_gfx1250_mono_decode(
++            model, atom_config, drafter, metadata_builder=metadata_builder
++        )
+     why = config_refusal(atom_config)
+     if why is not None:
+         if refused_by_switch_only(atom_config):
+diff --git a/atom/models/qwen38/mono/gfx1250/config.py b/atom/models/qwen38/mono/gfx1250/config.py
+index 211843b..d29a4a8 100644
+--- a/atom/models/qwen38/mono/gfx1250/config.py
++++ b/atom/models/qwen38/mono/gfx1250/config.py
+@@ -1,33 +1,73 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+-"""Deployment + arch gate for the gfx1250 Qwen single-launch decode.
++"""Deployment + arch gate for the gfx1250 Qwen3.8 single-launch decode.
+ 
+-While the persistent-CTA device kernels are unimplemented this returns a
+-not-implemented reason, so ``install_mono_decode`` keeps the portable qwen4_exp
+-path. Once ``kernels/step.py`` et al. land, drop ``_NOT_IMPLEMENTED`` and let the
+-real deployment checks (shape / TP / spec / cache format) gate it, mirroring
+-``deepseek_v41/mono/gfx1250/config.py``.
++Mirrors deepseek_v41/mono/gfx1250/config.py. Until the persistent step kernel
++(kernels/step.py) and its stage kernels exist, ``config_refusal`` returns a
++not-implemented reason, so ``install_mono_decode`` keeps serving the portable
++qwen4_exp path. The gate flips automatically once kernels/step.py is importable.
+ """
+ 
++import importlib.util
++import os
++
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
+ from atom.models.qwen38.mono.kernels.target import device_arch
+ 
+-#: The arch this single-launch step is (will be) built for.
+ GFX1250 = "gfx1250"
+ 
+-#: Flip to False when kernels/step.py + the stage device kernels are implemented.
+-_NOT_IMPLEMENTED = True
++
++def _step_kernel_ready() -> bool:
++    """Whether the persistent step kernel has been implemented."""
++    return importlib.util.find_spec(
++        "atom.models.qwen38.mono.gfx1250.kernels.step"
++    ) is not None
++
++
++def device_refusal() -> str | None:
++    """Env-level reasons the step cannot run (before anything is built)."""
++    import torch
++
++    if not torch.cuda.is_available():
++        return None
++    mask = os.environ.get("HSA_CU_MASK", "").strip()
++    if mask:
++        return f"HSA_CU_MASK={mask}: a masked device will not dispatch the step's clusters of {D.CL}"
++    return None
+ 
+ 
+ def config_refusal(atom_config) -> str | None:
+-    """Why this deployment cannot run the gfx1250 single-launch step, or ``None``."""
++    """Why this deployment cannot run the gfx1250 single-launch step, or None."""
+     arch = device_arch()
+     if arch is not None and arch != GFX1250:
+         return f"arch {arch}: the gfx1250 single-launch step needs a gfx1250 device"
+-    if _NOT_IMPLEMENTED:
++    if not _step_kernel_ready():
+         return (
+-            "gfx1250 single-launch step not yet implemented; serving the portable "
+-            "qwen4_exp path (see FUSED_DECODE_GFX1250_DESIGN.md)"
++            "gfx1250 single-launch step not yet implemented "
++            "(kernels/step.py missing); serving the portable qwen4_exp path"
+         )
+-    # Future: shape / TP==1 / MTP3 / Quark-MXFP4 / cache-format checks here,
+-    # mirroring atom/models/qwen38/mono/config.py and the DSV4.1 gfx1250 config.
++    dev = device_refusal()
++    if dev is not None:
++        return dev
++    # Deployment checks the step kernel is built for (mirror qwen38/mono/config.py).
++    spec = getattr(atom_config, "speculative_config", None)
++    checks: list[tuple[bool, str]] = [
++        (getattr(atom_config, "tensor_parallel_size", 1) == D.TP, f"TP must be {D.TP}"),
++        (getattr(spec, "method", None) == "mtp", "not MTP speculative decode"),
++        (
++            getattr(spec, "num_speculative_tokens", None) == D.SPEC - 1,
++            f"not MTP{D.SPEC - 1} (num_speculative_tokens {D.SPEC - 1})",
++        ),
++        (
++            getattr(atom_config.hf_config, "num_hidden_layers", None) == D.LAYERS,
++            f"not {D.LAYERS} layers",
++        ),
++        (
++            getattr(atom_config.hf_config, "num_experts", None) == D.EXPERTS,
++            f"expert count != {D.EXPERTS}",
++        ),
++    ]
++    for ok, why in checks:
++        if not ok:
++            return why
+     return None
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/__init__.py b/atom/models/qwen38/mono/gfx1250/kernels/__init__.py
+new file mode 100644
+index 0000000..e811758
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/__init__.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""gfx1250 Qwen3.8 single-launch step kernels.
++
++Device code lives here once implemented (mirrors
++deepseek_v41/mono/gfx1250/kernels): ``dims`` (done), then ``layout`` (handoff
++counters, LDS regions, per-layer tables), ``device`` (wave32/WMMA primitives,
++fence-free exchange stores -- reuse the DSV4.1 module), ``step`` (the persistent
++kernel), and the stage kernels: ``gdn``, ``qsa`` (sparse attn), ``indexer``,
++``ple``, ``moe``, ``hc``, ``head``, ``sample``, ``tail`` and the ``mtp`` draft.
++"""
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/dims.py b/atom/models/qwen38/mono/gfx1250/kernels/dims.py
+new file mode 100644
+index 0000000..fc37f21
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/dims.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""The gfx1250 Qwen3.8-Flash-Next single-launch step's model + deployment dims.
++
++Defined once; every kernel module takes its sizes from here (mirrors
++deepseek_v41/mono/gfx1250/kernels/dims.py). Values are the Quark MXFP4
++checkpoint's, cross-checked against atom/models/qwen38/mono/config.py.
++
++Qwen3.8-Flash-Next, TP4 (our MI455X deployment; matches the DSV4.1 gfx1250 mono
++template -- less per-GPU work per layer gives better single-user interactivity),
++MTP3 verify (4 rows a request), a few requests a step at the interactivity point.
++"""
++
++# --- model ----------------------------------------------------------------
++HID = 2560                 # hidden_size
++VOCAB = 248320
++LAYERS = 48                # 36 GDN (linear_attention) + 12 QSA (full_attention)
++# layer l is QSA/full when (l+1) % 4 == 0, else GDN/linear
++LAYER_TYPES = tuple("qsa" if (l + 1) % 4 == 0 else "gdn" for l in range(LAYERS))
++QSA_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "qsa")   # 12
++GDN_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "gdn")   # 36
++
++RMS_EPS = 1e-6
++HIDDEN_ACT = "silu"
++
++# MoE
++EXPERTS = 512
++TOPK = 10
++MOE_INTER = 640            # moe_intermediate_size (== shared_expert_intermediate_size)
++NORM_TOPK_PROB = True
++
++# hyper-connections (mHC residual streams)
++HC = 4
++HC_RANK = 320
++
++# QSA (sparse full attention) + its MQA indexer
++QSA_HEADS = 24
++QSA_KV_HEADS = 2
++QSA_HEAD_DIM = 256
++OUTPUT_GATE = "sigmoid"
++# indexer: (heads, kv_heads, head_dim, budget, compress_ratio)
++INDEX_HEADS, INDEX_KV_HEADS, INDEX_DIM, INDEX_BUDGET, COMPRESS_RATIO = 4, 1, 128, 2048, 4
++
++# GDN (gated delta net): (key heads, value heads, key/value head dim, conv width)
++GDN_KEY_HEADS, GDN_VALUE_HEADS, GDN_HEAD_DIM, GDN_CONV = 16, 48, 128, 4
++GDN_STATE_DTYPE = "float32"
++
++# PLE (parallel n-gram) embedding
++PLE_LAYER_IDS = (2,)
++PLE_CONV = 4
++PLE_NGRAM = 3
++
++# --- the MTP (NEXTN) draft -------------------------------------------------
++DRAFT_LAYERS = 1           # mtp.layers.0 (one NEXTN layer)
++SPEC = 4                   # MTP3 verify rows a request (anchor + 3 drafts)
++
++# --- deployment (TP4 -- our MI455X deployment, matching DSV4.1 gfx1250 mono) -
++TP = 4
++# per-rank widths under tensor parallelism (expert-parallel OFF: each rank holds
++# all experts but 1/TP of the intermediate, as the production TP4 run does).
++QSA_HEADS_R = QSA_HEADS // TP          # 6 QSA query heads a rank
++GDN_KEY_HEADS_R = GDN_KEY_HEADS // TP  # 4 GDN key heads a rank
++GDN_VALUE_HEADS_R = GDN_VALUE_HEADS // TP  # 12 GDN value heads a rank
++MOE_I = MOE_INTER // TP                # 160 expert intermediate columns a rank
++VR = VOCAB // TP                       # 62080 vocab rows a rank (the head)
++# 2 QSA KV heads < TP4: KV heads are replicated, KV_REP ranks share a KV head.
++KV_REP = TP // QSA_KV_HEADS            # 2 ranks share each of the 2 QSA KV heads
++# The indexer is MQA (1 kv head): replicated across all ranks.
++
++MAX_REQ = 4                # requests a step at the interactivity point
++ROWS_PER_REQ = SPEC        # target rows a request under MTP3 verify
++T_MAX = MAX_REQ * ROWS_PER_REQ
++
++assert QSA_HEADS % TP == 0 and GDN_KEY_HEADS % TP == 0 and GDN_VALUE_HEADS % TP == 0
++assert VOCAB % TP == 0
++
++# KV / cache formats the kernels assume (QSA FP8 K/V w/ fp32 scales, BF16 index)
++KV_CACHE_DTYPE = "fp8_e4m3"
++INDEX_CACHE_DTYPE = "bf16"
++KV_BLOCK = 64
++
++# --- the launch (persistent CTAs; filled when the step kernel lands) --------
++# gfx1250: wave32, one resident CTA cluster a set of CUs; tuned against MI455X
++# (256 CUs). CTAS/THREADS/WAVES/CL are set by the step build once kernels/step.py
++# exists; placeholders here keep the module importable for the config gate.
++CTAS, THREADS, WAVES = 256, 256, 2
++CL = 16                    # CTAs a hardware cluster (handoff clustering)
++
++assert len(LAYER_TYPES) == LAYERS
++assert len(QSA_LAYERS) == 12 and len(GDN_LAYERS) == 36
+-- 
+2.53.0
+

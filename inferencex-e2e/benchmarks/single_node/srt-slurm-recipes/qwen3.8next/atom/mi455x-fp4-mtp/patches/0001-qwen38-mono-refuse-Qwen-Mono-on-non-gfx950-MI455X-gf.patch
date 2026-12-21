@@ -1,0 +1,51 @@
+From 9ee9db2efcdf2ed4cc36bf6af6c9c822882755d6 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Sat, 19 Dec 2026 01:20:05 +0000
+Subject: [PATCH] qwen38/mono: refuse Qwen Mono on non-gfx950 (MI455X/gfx1250)
+ and serve portable qwen4_exp path
+
+The Qwen Mono layer programs are hand-written gfx950 device code (wave64, MFMA,
+permlane32); their binaries do not load on gfx1250. Add an arch gate to
+config_refusal so Qwen Mono cleanly refuses on MI455X/gfx1250 (and any non-gfx950
+device) and the model serves the portable qwen4_exp forward, whose QSA decode
+already has a gfx1250 kernel (model_ops/qwen4_exp/ops/qsa_gfx1250.py). Mirrors the
+DeepSeek-V4.1 'mono decode off: arch gfx1250' gate.
+---
+ atom/models/qwen38/mono/config.py | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/atom/models/qwen38/mono/config.py b/atom/models/qwen38/mono/config.py
+index 08bf81b..40e9c34 100644
+--- a/atom/models/qwen38/mono/config.py
++++ b/atom/models/qwen38/mono/config.py
+@@ -19,6 +19,7 @@ import torch
+ 
+ from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+ from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
++from atom.models.qwen38.mono.kernels.target import MI355X, device_arch
+ from atom.mono.plan.shard import Shard
+ from atom.mono.runtime.deployment import (
+     common_refusals,
+@@ -190,6 +191,19 @@ def config_refusal(atom_config) -> str | None:
+     """Why this deployment cannot run Qwen Mono, or ``None``."""
+     if not envs.ATOM_MONO_ENABLE:
+         return "ATOM_MONO_ENABLE is off"
++    # The layer programs are hand-written gfx950 device code (wave64, MFMA,
++    # permlane32); their binaries do not load on any other arch. On MI455X
++    # (gfx1250) and elsewhere, refuse here so the model serves the portable
++    # qwen4_exp path, whose QSA decode already has a gfx1250 kernel
++    # (model_ops/qwen4_exp/ops/qsa_gfx1250.py). Mirrors the DeepSeek-V4.1
++    # "mono decode off: arch gfx1250" gate. device_arch() is None without a
++    # visible device (build / compile-only), which leaves Mono selectable.
++    arch = device_arch()
++    if arch is not None and arch != MI355X.arch:
++        return (
++            f"arch {arch}: Qwen Mono builds {MI355X.arch} programs only "
++            f"(gfx1250/MI455X serves the portable qwen4_exp path)"
++        )
+     return first_refusal(_deployment_checks(atom_config) + _switch_checks())
+ 
+ 
+-- 
+2.53.0
+
