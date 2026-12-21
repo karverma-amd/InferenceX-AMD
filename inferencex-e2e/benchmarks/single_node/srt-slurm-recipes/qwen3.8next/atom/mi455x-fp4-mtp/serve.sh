@@ -1,9 +1,28 @@
 #!/usr/bin/env bash
 # ATOM Qwen3.8-Flash-Next server launcher for gfx1250 (MI455X). Env overrides:
 #   TP (default 4), KV (bf16), EAGER (0/1), EXTRA (extra server args),
-#   CONC (unused here), DEVS (HIP_VISIBLE_DEVICES)
+#   CONC (unused here), DEVS (HIP_VISIBLE_DEVICES),
+#   MONO (1: the gfx1250 single-launch verify step of patch 0008; 0: the portable separate-kernel path),
+#   APPLY_PATCHES (1: apply patches/0001,0004-0008 to the image's /app/ATOM first), PATCHES (their dir)
 set -euo pipefail
 export HIP_VISIBLE_DEVICES="${DEVS:-0,1,2,3}"
+PATCHES="${PATCHES:-$(cd "$(dirname "$0")" && pwd)/patches}"
+mark=/app/ATOM/.mi455x-fp4-mtp-patches
+if [ "${APPLY_PATCHES:-1}" = "1" ] && [ ! -e "$mark" ]; then
+  # 0002 is the InferenceX recipe itself, not an ATOM patch
+  for p in "$PATCHES"/000[14-8]-*.patch; do
+    git -C /app/ATOM apply "$p" || { echo "=== $(basename "$p") does not apply to /app/ATOM ===" >&2; exit 1; }
+    echo "=== applied $(basename "$p") ==="
+  done
+  (cd "$PATCHES" && ls 000[14-8]-*.patch) > "$mark"
+fi
+if [ "${MONO:-1}" = "1" ]; then
+  # the single launch serves only the classic GDN verify on an fp32 state; anything it refuses logs
+  # "Qwen gfx1250 mono off: <reason>" and serves the portable path
+  export ATOM_MONO_ENABLE=1 ATOM_ENABLE_REPLAYSSM=0 ATOM_GDN_SSM_DTYPE=fp32
+else
+  export ATOM_MONO_ENABLE=0
+fi
 TP="${TP:-4}"; KV="${KV:-bf16}"; EAGER="${EAGER:-0}"; EXTRA="${EXTRA:-}"
 if [ -n "${QUANT_OVERRIDE:-}" ]; then
   QUANT="$QUANT_OVERRIDE"
@@ -13,7 +32,7 @@ fi
 eager_arg=""; [ "$EAGER" = "1" ] && eager_arg="--enforce-eager"
 # MTP speculative decode on by default; MTP=0 disables it (drops the BF16 draft experts).
 mtp_args="--method mtp --num-speculative-tokens ${NSPEC:-3}"; [ "${MTP:-1}" = "0" ] && mtp_args=""
-echo "=== serve: TP=$TP KV=$KV EAGER=$EAGER EXTRA='$EXTRA' DEVS=$HIP_VISIBLE_DEVICES ==="
+echo "=== serve: TP=$TP KV=$KV EAGER=$EAGER MONO=${MONO:-1} CHECK=${ATOM_MONO_CHECK:-0} EXTRA='$EXTRA' DEVS=$HIP_VISIBLE_DEVICES ==="
 exec python3 -u -m atom.entrypoints.openai_server \
   --model /assets/model --served-model-name amd/Qwen3.8-Flash-Next-Quark-MXFP4 \
   --host 127.0.0.1 --server-port 8000 --port 29500 --data-parallel-master-port 29501 \

@@ -1,0 +1,2957 @@
+From 87616f098e981042e09dcf5f8425848e128cda10 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma@amd.com>
+Date: Mon, 21 Dec 2026 09:28:23 +0000
+Subject: [PATCH] qwen38/mono/gfx1250: single-launch TP4 MTP verify decode (48
+ layers + PLE in one persistent kernel)
+
+All 48 target decoder layers (36 GDN + 12 QSA, with layers.1's PLE) and the
+final pending hyper-connection combine of an MTP verify step run as ONE
+persistent FlyDSL launch per rank at TP4: phases separated by device-wide
+handoffs, TP all-reduces exchanged directly between the ranks' kernels
+through fine-grained symmetric peer buffers. LM head, sampling and the MTP
+drafter stay on ATOM's path.
+
+- kernels/: hc, gdn, qsa (+ indexer top-k), moe (router, MXFP4 experts,
+  shared expert), ple phases; step.py composes them (READY=True).
+- weights.py: per-rank BF16 WMMA tiles / FP4 expert units from the checkpoint.
+- runner.py: install, pool binding, step metadata, CUDA-graph capturable.
+- config.py: refusals (TP4, MTP S in 2..8, B*S <= 16, BF16 caches, block 64,
+  ATOM_ENABLE_REPLAYSSM=0, ATOM_GDN_SSM_DTYPE=fp32); refused -> portable path.
+- check.py: ATOM_MONO_CHECK=1 compares eager steps against ATOM's model.
+
+Projections use the checkpoint's BF16 weights (the portable path quantizes
+GDN/QSA projections to PTPC FP8 online), so results are close, not bit-exact.
+---
+ atom/models/qwen38/mono/gfx1250/__init__.py   |  21 +-
+ atom/models/qwen38/mono/gfx1250/check.py      |  78 ++++
+ atom/models/qwen38/mono/gfx1250/config.py     | 108 +++--
+ .../qwen38/mono/gfx1250/kernels/common.py     | 289 +++++++++++++
+ .../qwen38/mono/gfx1250/kernels/dims.py       | 131 +++---
+ .../models/qwen38/mono/gfx1250/kernels/gdn.py | 187 ++++++++
+ atom/models/qwen38/mono/gfx1250/kernels/hc.py | 124 ++++++
+ .../qwen38/mono/gfx1250/kernels/layout.py     | 158 +++----
+ .../models/qwen38/mono/gfx1250/kernels/moe.py | 292 +++++++++++++
+ .../models/qwen38/mono/gfx1250/kernels/ple.py | 123 ++++++
+ .../models/qwen38/mono/gfx1250/kernels/qsa.py | 400 ++++++++++++++++++
+ .../qwen38/mono/gfx1250/kernels/step.py       | 262 +++++++-----
+ atom/models/qwen38/mono/gfx1250/runner.py     | 357 ++++++++++++++++
+ atom/models/qwen38/mono/gfx1250/weights.py    | 210 +++++++++
+ 14 files changed, 2440 insertions(+), 300 deletions(-)
+ create mode 100644 atom/models/qwen38/mono/gfx1250/check.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/common.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/gdn.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/hc.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/moe.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/ple.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/kernels/qsa.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/runner.py
+ create mode 100644 atom/models/qwen38/mono/gfx1250/weights.py
+
+diff --git a/atom/models/qwen38/mono/gfx1250/__init__.py b/atom/models/qwen38/mono/gfx1250/__init__.py
+index 45b83445e..aa4af7395 100644
+--- a/atom/models/qwen38/mono/gfx1250/__init__.py
++++ b/atom/models/qwen38/mono/gfx1250/__init__.py
+@@ -2,19 +2,14 @@
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ """Qwen3.8-Flash-Next decode as one FlyDSL launch a step on gfx1250 (MI455X).
+ 
+-Target: the single-launch fused decode that closes the interactivity gap vs. the
+-portable path (measured 294 tok/s/user) toward the MI355X mono / Vera Rubin
+-fused-decode range (437-735 tok/s/user). Mirrors the DeepSeek-V4.1 gfx1250 mono
+-(``atom/models/deepseek_v41/mono/gfx1250``): the 48 target layers (36 GDN + 12
+-QSA), the MTP (NEXTN) draft steps and the step tail in one persistent FlyDSL
+-kernel, fence-free device-scope handoffs, double-buffered by step parity.
+-
+-STATUS: scaffold only. The persistent-CTA device kernels (kernels/step.py,
+-attention/qsa, gdn, moe, indexer, tail) are not yet implemented, so ``refusal``
+-returns a reason and the model keeps serving the portable qwen4_exp path. See
+-porting.patches/FUSED_DECODE_GFX1250_DESIGN.md for the design, the gfx950 Qwen
+-mono source to port (atom/models/qwen38/mono), and the proven gfx1250 stage
+-kernels to adapt (qsa_gfx1250, grouped_gemm_a8w4_tdm_gfx1250, opus mqa_logits).
++An MTP verify step's 48 target decoder layers (36 GDN + 12 QSA, layers.1's PLE) and
++the final pending combine run as ONE persistent FlyDSL launch at TP4 (``kernels/step.py``,
++``runner.py``), the phases separated by device-wide handoffs and the TP all-reduces exchanged
++directly between the ranks' kernels. The LM head, sampling and the MTP drafter stay on ATOM's
++path. ``config.config_refusal`` names what a deployment misses (TP4, MTP verify of <= 16 rows,
++BF16 caches, classic GDN verify ``ATOM_ENABLE_REPLAYSSM=0``, fp32 state); a refused deployment
++serves the portable qwen4_exp path. ``ATOM_MONO_CHECK=1`` compares each served eager step
++against ATOM's model (``check.py``).
+ """
+ 
+ import torch
+diff --git a/atom/models/qwen38/mono/gfx1250/check.py b/atom/models/qwen38/mono/gfx1250/check.py
+new file mode 100644
+index 000000000..3fee2d2ad
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/check.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""``ATOM_MONO_CHECK=1``: a served step on the single launch, then on ATOM's model from the same state.
++
++Every slot the step writes is saved before the launch and restored after it: the GDN conv windows (out slot) and
++per-row states, the QSA K / V / raw index rows at the step's slots and the compressed rows they close, the PLE conv
++window and n-gram state (out slot). ATOM's model then runs the same step; the difference of the final streams is
++logged and ATOM's result is served (its state is the one kept). Eager steps only (it synchronizes).
++"""
++
++import logging
++
++import torch
++
++from atom.utils.forward_context import get_forward_context
++
++logger = logging.getLogger("atom")
++
++
++def _rows(t: torch.Tensor, flat_rows: bool):
++    return t.view(-1, *t.shape[2:]) if flat_rows else t
++
++
++def _snapshot(r, md, b):
++    S = r.S
++    gdn, ple = md.gdn_metadata, md.ple_metadata
++    idx = gdn.spec_state_indices_tensor[:b, :S].long()
++    sm = md.slot_mapping[: b * S].view(b, S).long()
++    valid = (idx[:, 0] >= 0) & (sm[:, 0] >= 0)
++    cout = idx[:, 0][valid]
++    sw = idx[valid].flatten()
++    sw = sw[sw >= 0]
++    rows = sm[valid].flatten()
++    rows = rows[rows >= 0]
++    pout = ple.state_indices_out[:b].long()[valid]
++    pout = pout[pout >= 0]
++    saved = []
++
++    def keep(t, sel, flat=False):
++        v = _rows(t, flat)
++        saved.append((v, sel, v[sel].clone()))
++
++    caches = get_forward_context().kv_cache_data
++    for i, g in r._gdn.items():
++        c = caches[f"layer_{g}"]
++        keep(c.k_cache, cout)
++        keep(c.v_cache, sw)
++    for i, q in r._qsa.items():
++        keep(q.k_cache, rows, True)
++        keep(q.v_cache, rows, True)
++        keep(q.raw_key_cache, rows, True)
++        keep(q.compressed_key_cache, rows // 4, True)
++    keep(ple.conv_state, pout)
++    keep(ple.ngram_state, pout)
++    return saved
++
++
++def _restore(saved):
++    for v, sel, old in saved:
++        v[sel] = old
++
++
++def checked_step(wrapper, input_ids, positions, b):
++    r = wrapper.runner
++    md = get_forward_context().attn_metadata
++    saved = _snapshot(r, md, b)
++    out = r.forward(input_ids, positions, b)
++    torch.cuda.synchronize()
++    _restore(saved)
++    ref = wrapper.model(input_ids, positions)
++    ref_f = ref.float().view_as(out)
++    d = out.float() - ref_f
++    rel = (d.norm() / ref_f.norm().clamp_min(1e-30)).item()
++    logger.info(
++        "Qwen gfx1250 mono check (rank %d, B%d S%d): streams max |d| %.4g, rel %.3g, ref max %.4g",
++        r.rank, b, r.S, d.abs().max().item(), rel, ref_f.abs().max().item(),
++    )  # fmt: skip
++    return ref
+diff --git a/atom/models/qwen38/mono/gfx1250/config.py b/atom/models/qwen38/mono/gfx1250/config.py
+index afd3f90ad..5c575b8b0 100644
+--- a/atom/models/qwen38/mono/gfx1250/config.py
++++ b/atom/models/qwen38/mono/gfx1250/config.py
+@@ -2,37 +2,53 @@
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ """Deployment + arch gate for the gfx1250 Qwen3.8 single-launch decode.
+ 
+-Mirrors deepseek_v41/mono/gfx1250/config.py. Until the persistent step kernel
+-(kernels/step.py) and its stage kernels exist, ``config_refusal`` returns a
+-not-implemented reason, so ``install_mono_decode`` keeps serving the portable
+-qwen4_exp path. The gate flips automatically once kernels/step.py is importable.
++The step serves the 48-layer Quark MXFP4 checkpoint at TP4 on gfx1250 with MTP verify steps of 1 or 2 requests x S rows
++(S = num_speculative_tokens + 1 <= 8, B x S <= 16), the classic GDN verify (``ATOM_ENABLE_REPLAYSSM=0``: the state
++snapshotted per verify row) with an fp32 state, BF16 K / V and index caches on 64-token pages. ``config_refusal``
++names the first condition a deployment misses; a refused deployment serves the portable qwen4_exp path whole.
+ """
+ 
+ import importlib.util
+ import os
+ 
++from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
++from atom.models.qwen38.mono.config import _shape_checks
+ from atom.models.qwen38.mono.gfx1250.kernels import dims as D
+ from atom.models.qwen38.mono.kernels.target import device_arch
++from atom.mono.plan.shard import Shard
++from atom.mono.runtime.deployment import common_refusals, first_refusal
++from atom.utils import envs
+ 
+ GFX1250 = "gfx1250"
++SUPPORTED_TP = (D.TP,)
+ 
+ 
+ def _step_kernel_ready() -> bool:
+-    """Whether the persistent step kernel is implemented AND validated.
+-
+-    Guarded by the step module's ``READY`` flag (not mere importability), so a
+-    WIP skeleton never enables a broken path. The kernel author flips
+-    ``kernels/step.py:READY = True`` once the stages pass ATOM_MONO_CHECK.
+-    """
++    """The step module imports and says ``READY``."""
+     if importlib.util.find_spec("atom.models.qwen38.mono.gfx1250.kernels.step") is None:
+         return False
+     try:
+         from atom.models.qwen38.mono.gfx1250.kernels import step
++
+         return bool(getattr(step, "READY", False))
+     except Exception:
+         return False
+ 
+ 
++def spec_rows(atom_config) -> int | None:
++    """S: the rows of a request's MTP verify step, or None without MTP."""
++    spec = getattr(atom_config, "speculative_config", None)
++    if spec is None or getattr(spec, "method", None) != "mtp":
++        return None
++    return int(spec.num_speculative_tokens) + 1
++
++
++def batches(atom_config) -> tuple[int, ...]:
++    """The requests a served verify step carries (one WMMA token tile of rows)."""
++    s = spec_rows(atom_config) or 0
++    return tuple(b for b in range(1, D.MAX_REQ + 1) if 0 < b * s <= D.RMAX)
++
++
+ def device_refusal() -> str | None:
+     """Env-level reasons the step cannot run (before anything is built)."""
+     import torch
+@@ -41,42 +57,56 @@ def device_refusal() -> str | None:
+         return None
+     mask = os.environ.get("HSA_CU_MASK", "").strip()
+     if mask:
+-        return f"HSA_CU_MASK={mask}: a masked device will not dispatch the step's clusters of {D.CL}"
++        return f"HSA_CU_MASK={mask}: the step's persistent CTAs must all be resident"
+     return None
+ 
+ 
+-def config_refusal(atom_config) -> str | None:
+-    """Why this deployment cannot run the gfx1250 single-launch step, or None."""
+-    arch = device_arch()
+-    if arch is not None and arch != GFX1250:
+-        return f"arch {arch}: the gfx1250 single-launch step needs a gfx1250 device"
+-    if not _step_kernel_ready():
+-        return (
+-            "gfx1250 single-launch step not ready (kernels/step.py READY=False, "
+-            "stages pending ATOM_MONO_CHECK); serving the portable qwen4_exp path"
+-        )
+-    dev = device_refusal()
+-    if dev is not None:
+-        return dev
+-    # Deployment checks the step kernel is built for (mirror qwen38/mono/config.py).
+-    spec = getattr(atom_config, "speculative_config", None)
+-    checks: list[tuple[bool, str]] = [
+-        (getattr(atom_config, "tensor_parallel_size", 1) == D.TP, f"TP must be {D.TP}"),
+-        (getattr(spec, "method", None) == "mtp", "not MTP speculative decode"),
++def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
++    s = spec_rows(atom_config)
++    shared = [
++        c
++        for c in common_refusals(atom_config, Shard, SUPPORTED_TP)
++        if not (isinstance(c[1], str) and c[1].startswith("arch "))
++    ]
++    quant = getattr(atom_config, "quant_config", None)
++    width = -(-int(atom_config.max_model_len) // D.KV_BLOCK)
++    return shared + [
++        (s is not None, "not MTP speculative decode"),
++        (s is not None and 2 <= s <= D.SMAX, f"MTP verify rows {s} (the step takes 2..{D.SMAX})"),
++        (
++            normalize_qsa_cache_formats(atom_config) == ("bf16", "bf16"),
++            f"KV / index caches {normalize_qsa_cache_formats(atom_config)} (the step reads BF16 caches)",
++        ),
+         (
+-            getattr(spec, "num_speculative_tokens", None) == D.SPEC - 1,
+-            f"not MTP{D.SPEC - 1} (num_speculative_tokens {D.SPEC - 1})",
++            atom_config.kv_cache_block_size == D.KV_BLOCK,
++            f"KV block {atom_config.kv_cache_block_size}, not {D.KV_BLOCK}",
+         ),
++        (width <= 4608, f"max_model_len {atom_config.max_model_len}: block table wider than the step's 4608"),
++        (getattr(quant, "quant_method", None) == "quark", "not the Quark MXFP4 checkpoint"),
++        (str(atom_config.torch_dtype).endswith("bfloat16"), "activation dtype is not BF16"),
++        *_shape_checks(atom_config.hf_config),
++    ]
++
++
++def _switch_checks() -> list[tuple[bool, str]]:
++    return [
+         (
+-            getattr(atom_config.hf_config, "num_hidden_layers", None) == D.LAYERS,
+-            f"not {D.LAYERS} layers",
++            envs.ATOM_ENABLE_REPLAYSSM is False,
++            "ReplaySSM GDN verify (the step runs the classic verify: ATOM_ENABLE_REPLAYSSM=0)",
+         ),
+         (
+-            getattr(atom_config.hf_config, "num_experts", None) == D.EXPERTS,
+-            f"expert count != {D.EXPERTS}",
++            envs.ATOM_GDN_SSM_DTYPE == "fp32",
++            f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE} (the step keeps an fp32 GDN state)",
+         ),
+     ]
+-    for ok, why in checks:
+-        if not ok:
+-            return why
+-    return None
++
++
++def config_refusal(atom_config) -> str | None:
++    """Why this deployment cannot run the gfx1250 single-launch step, or None."""
++    arch = device_arch()
++    if arch is not None and arch != GFX1250:
++        return f"arch {arch}: the gfx1250 single-launch step needs a gfx1250 device"
++    if not _step_kernel_ready():
++        return "gfx1250 single-launch step not ready (kernels/step.py READY=False)"
++    why = first_refusal(_deployment_checks(atom_config) + _switch_checks())
++    return why if why is not None else device_refusal()
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/common.py b/atom/models/qwen38/mono/gfx1250/kernels/common.py
+new file mode 100644
+index 000000000..15b4c8f99
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/common.py
+@@ -0,0 +1,289 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""Shared device code of the step kernel: table access, math with ATOM's rounding points, wave / CTA reductions,
++the BF16 WMMA GEMV forms and the TP all-reduce.
++
++Packed BF16 weights (``weights.pack_bf16``): W [N][K] as tiles [N/16][K/32][2][16 rows][16], one 1 KB unit a
++(tile, k step); lane l of a wave reads row l % 16, k half l // 16 (32 B) -- the A operand of v_wmma_f32_16x16x32_bf16.
++The B operand is a token row: lane l reads token l % 16, the same 16 k. The result: lane l holds token l % 16, rows
++(l // 16) * 8 + e of the tile.
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import gpu, range_constexpr
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++
++F32, BF16, I32, I64 = fx.Float32, fx.BFloat16, fx.Int32, fx.Int64
++LOG2E = 1.4426950408889634
++LN2 = 0.6931471805599453
++
++
++def i64(x):
++    return fx.Int64(x)
++
++
++# ---------------------------------------------------------------- tables
++def opaque_s64(x):
++    """asm volatile("" : "+s"(x)) on an i64: a table base no load can be merged across or hoisted past (the table
++    loads are constant-space, so otherwise one load would be held from the kernel entry through every layer)."""
++    from flydsl._mlir.dialects import llvm
++    return fx.Int64(llvm.inline_asm(hx.i64(), [hx._v(fx.Int64(x))], "", "=s,0", has_side_effects=True))
++
++
++def gp(fp, name):
++    """Step pointer ``name`` (scalar load at the use)."""
++    return hx.sload64(opaque_s64(fp) + i64(LY.GPTRS.index(name) * 8))
++
++
++def lp(fp, Ly, name):
++    """Layer ``Ly``'s entry ``name``."""
++    return hx.sload64(opaque_s64(fp) + (i64(len(LY.GPTRS)) + i64(Ly) * len(LY.LKEYS) + i64(LY.LKEYS.index(name))) * 8)
++
++
++def meta(fp, b, word):
++    """Request b's step metadata word (int32)."""
++    return hx.gload(gp(fp, "meta") + i64(b * 32 + word) * 4, I32)
++
++
++# ---------------------------------------------------------------- math
++def rb(x):
++    """x through bf16 (round to nearest even), back in f32: an eager BF16 result."""
++    return F32(x).to(BF16).to(F32)
++
++
++def exp2f(x):
++    return F32(hx.intrin(F32.ir_type, "llvm.amdgcn.exp2.f32", [F32(x)]))
++
++
++def expf(x):
++    return exp2f(F32(x) * F32(LOG2E))
++
++
++def logf(x):
++    return F32(hx.intrin(F32.ir_type, "llvm.amdgcn.log.f32", [F32(x)])) * F32(LN2)
++
++
++def sqrtf(x):
++    return F32(hx.intrin(F32.ir_type, "llvm.sqrt.f32", [F32(x)]))
++
++
++def rsq(x):
++    return F32(hx.intrin(F32.ir_type, "llvm.amdgcn.rsq.f32", [F32(x)]))
++
++
++def sigmoid(x):
++    return F32(1.0) / (F32(1.0) + expf(F32(0.0) - x))
++
++
++def silu(x):
++    return x * sigmoid(x)
++
++
++def softplus20(x):
++    """softplus with PyTorch's threshold 20."""
++    return (x > F32(20.0)).select(x, logf(F32(1.0) + expf(fx.min(x, F32(20.0)))))
++
++
++def bf16_bits(x):
++    return F32(x).to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF
++
++
++def bits_f32(lo16):
++    """bf16 bits (low 16 of an i32) -> f32."""
++    return (I32(lo16) << 16).bitcast(F32)
++
++
++def e8m0_of(amax):
++    """code_ceil(max(amax, 1e-10) / 448) clamped to [1, 254]: the MXFP8 group scale."""
++    v = fx.max(amax, F32(1e-10)) / F32(448.0)
++    bits = v.bitcast(I32)
++    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).select(I32(1), I32(0))
++    return fx.max(fx.min(e, I32(254)), I32(1))
++
++
++def inv_pow2(code):
++    return ((I32(254) - code) << 23).bitcast(F32)
++
++
++def q8words(vals, inv):
++    """e4m3 bytes of vals * inv, 4 a word."""
++    cl = [fx.min(fx.max(vals[e] * inv, F32(-448.0)), F32(448.0)) for e in range(len(vals))]
++    out = []
++    for k in range(len(vals) // 4):
++        lo = hx.cvt_pk_fp8_w(0, cl[4 * k], cl[4 * k + 1], False)
++        out.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
++    return out
++
++
++def bf16x8(addr):
++    """8 bf16 at a 16-byte aligned global address -> 8 f32."""
++    v = hx.gload(addr, BF16, 8)
++    return [v[e].to(F32) for e in range(8)]
++
++
++def store_bf16x8(addr, vals):
++    hx.gstore(addr, fx.Vector.from_elements([F32(v).to(BF16) for v in vals], BF16))
++
++
++def store_bf16x4(addr, vals):
++    hx.gstore(addr, fx.Vector.from_elements([F32(v).to(BF16) for v in vals], BF16))
++
++
++# ---------------------------------------------------------------- reductions
++def wsum(x):
++    for o in range(5):
++        x = x + x.shuffle_xor(16 >> o, 32)
++    return x
++
++
++def wmax(x):
++    for o in range(5):
++        x = fx.max(x, x.shuffle_xor(16 >> o, 32))
++    return x
++
++
++@ASTRewriter.transform
++def csum(x, t, sm):
++    """CTA sum (256 threads): each wave's sum, then the 8 in a fixed order. Every thread gets it. Uses LDS
++    [LDS_RED, +64) and two barriers."""
++    s = wsum(x)
++    w = t // 32
++    gpu.barrier()
++    if t % 32 == 0:
++        hx.lstore(sm + LY.LDS_RED + w * 4, s)
++    gpu.barrier()
++    tot = hx.lload(sm + LY.LDS_RED, F32)
++    for k in range(1, 8):
++        tot = tot + hx.lload(sm + LY.LDS_RED + k * 4, F32)
++    return tot
++
++
++# ---------------------------------------------------------------- handoff
++def handoff(fp, cnt, Ly, slot, t, nctas):
++    """Every CTA's stores before this are visible to every CTA's loads after it (release / acquire at agent scope)."""
++    hx.handoff(cnt + (i64(Ly) * LY.CNT_LAYER + i64(slot)) * 4, t, False, n=nctas, site=100 + slot)
++
++
++# ---------------------------------------------------------------- GEMV
++def tok_row(l, R):
++    """Lane l's B-operand token (clamped to the step's rows: the result columns past R are not stored)."""
++    return fx.min(l % 16, I32(R - 1))
++
++
++@ASTRewriter.transform
++def gemv_partials(W, X, xstride, P, NTILE, KS, KW, NP, R, gw, nw, l):
++    """P[kc][r][n] = sum over k steps [kc*KW, kc*KW + KW) of W[n] . X[r] (f32), every (tile, kc) one wave unit.
++    W packed (KS k steps a tile), X bf16 rows of xstride elements, NP the padded row width of P. Global wave gw of nw."""
++    KC = KS // KW
++    tr = tok_row(l, R)
++    xrow = X + i64(tr) * (xstride * 2) + i64((l // 16) * 32)
++    for u in range(gw, NTILE * KC, nw):
++        tile = u // KC
++        kc = u % KC
++        wb = W + (i64(tile) * KS + i64(kc * KW)) * 1024 + i64(l * 32)
++        xb = xrow + i64(kc * KW) * 64
++        A = [hx.gload(wb + i64(j * 1024), BF16, 16, nt=True) for j in range_constexpr(KW)]
++        Bv = [hx.gload(xb + i64(j * 64), BF16, 16) for j in range_constexpr(KW)]
++        acc = fx.Vector.filled(8, 0.0, F32)
++        for j in range_constexpr(KW):
++            acc = hx.wmma_bf16(A[j], Bv[j], acc)
++        if l % 16 < R:
++            pb = P + ((i64(kc) * R + i64(l % 16)) * NP + i64(tile * 16 + (l // 16) * 8)) * 4
++            hx.gstore(pb, acc)
++
++
++def psum(P, KC, R, NP, r, n):
++    """sum over kc of P[kc][r][n] in kc order."""
++    s = hx.gload(P + (i64(r) * NP + i64(n)) * 4, F32)
++    for kc in range(1, KC):
++        s = s + hx.gload(P + ((i64(kc) * R + i64(r)) * NP + i64(n)) * 4, F32)
++    return s
++
++
++@ASTRewriter.transform
++def psum_dyn(P, KC, R, NP, r, n):
++    s = F32(0.0)
++    for kc in range(0, KC):
++        s = s + hx.gload(P + ((i64(kc) * R + i64(r)) * NP + i64(n)) * 4, F32)
++    return s
++
++
++def ksplit_tile(W, X, xstride, tile, KS, R, w, l):
++    """This wave's share of output tile ``tile`` (16 rows of W) over K: k steps [w * KS/8, (w + 1) * KS/8)."""
++    KW = KS // 8
++    tr = tok_row(l, R)
++    wb = W + (i64(tile) * KS + i64(w * KW)) * 1024 + i64(l * 32)
++    xb = X + i64(tr) * (xstride * 2) + i64((l // 16) * 32) + i64(w * KW) * 64
++    A = [hx.gload(wb + i64(j * 1024), BF16, 16, nt=True) for j in range(KW)]
++    Bv = [hx.gload(xb + i64(j * 64), BF16, 16) for j in range(KW)]
++    acc = fx.Vector.filled(8, 0.0, F32)
++    for j in range(KW):
++        acc = hx.wmma_bf16(A[j], Bv[j], acc)
++    return acc
++
++
++def wave_partial_store(sm, w, l, acc):
++    hx.lstore(sm + LY.LDS_W + (w * 32 + l) * 32, acc)
++
++
++@ASTRewriter.transform
++def reduce_to_payload(sm, t, R):
++    """The 8 waves' partials (LDS_W) summed in wave order -> the CTA's tile [R][16] f32 at LDS_TP."""
++    gpu.barrier()
++    if t < 32:
++        acc = hx.lload(sm + LY.LDS_W + t * 32, F32, 8)
++        for k in range_constexpr(1, 8):
++            acc = acc + hx.lload(sm + LY.LDS_W + (k * 32 + t) * 32, F32, 8)
++        if t % 16 < R:
++            for e in range_constexpr(8):
++                hx.lstore(sm + LY.LDS_TP + ((t % 16) * 16 + (t // 16) * 8 + e) * 4, acc[e])
++    gpu.barrier()
++
++
++# ---------------------------------------------------------------- TP all-reduce
++@ASTRewriter.transform
++def tp_allreduce(fp, sm, t, tile, R, rank, region, tag, out):
++    """The CTA's tile partial [R][16] (LDS_TP) summed over the 4 ranks, in rank order on every rank (bitwise the same
++    result everywhere) -> bf16 out[r][tile * 16 + c]. 3 f32 + the tag a 16-byte word, pushed nontemporally to every
++    peer's receive region ``region`` (source-major), the peers' words polled for the tag."""
++    NV = R * 16
++    NW = (NV + 2) // 3
++    if t < NW:
++        vals = []
++        for q in range_constexpr(3):
++            i = fx.min(t * 3 + q, I32(NV - 1))
++            vals.append(hx.lload(sm + LY.LDS_TP + i * 4, F32))
++        word = fx.Vector.from_elements([vals[0].bitcast(I32), vals[1].bitcast(I32), vals[2].bitcast(I32), I32(tag)], I32)
++        woff = i64(region) * LY.TP_REGION + (i64(tile) * LY.TP_WORDS + i64(t)) * 16
++        for o in range_constexpr(4):
++            if fx.const_expr(o != rank):
++                dst = gp(fp, f"recv{o}") + woff + i64(rank) * (160 * LY.TP_WORDS * 16)
++                hx.gstore(dst, word, nt=True)
++        mine = gp(fp, f"recv{rank}") + woff
++        srcs = [mine + i64(o) * (160 * LY.TP_WORDS * 16) for o in range(4) if o != rank]
++        t0 = hx.clock()
++        while ((hx.gload(srcs[0] + i64(12), I32, nt=True) != tag) | (hx.gload(srcs[1] + i64(12), I32, nt=True) != tag)
++               | (hx.gload(srcs[2] + i64(12), I32, nt=True) != tag)) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)):
++            hx.s_sleep(0)
++        hx.note_timeout(t0, 6)
++        got = [hx.gload(s, I32, 4, nt=True) for s in srcs]
++        for q in range_constexpr(3):
++            parts = []
++            k = 0
++            for o in range_constexpr(4):
++                if fx.const_expr(o == rank):
++                    parts.append(vals[q])
++                else:
++                    parts.append(got[k][q].bitcast(F32))
++                    k += 1
++            s = parts[0] + parts[1] + parts[2] + parts[3]
++            i = t * 3 + q
++            if i < NV:
++                hx.gstore(out + (i64(i // 16) * D.HID + i64(tile * 16 + i % 16)) * 2, s.to(BF16))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/dims.py b/atom/models/qwen38/mono/gfx1250/kernels/dims.py
+index fc37f2163..a3d6929d1 100644
+--- a/atom/models/qwen38/mono/gfx1250/kernels/dims.py
++++ b/atom/models/qwen38/mono/gfx1250/kernels/dims.py
+@@ -2,89 +2,76 @@
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ """The gfx1250 Qwen3.8-Flash-Next single-launch step's model + deployment dims.
+ 
+-Defined once; every kernel module takes its sizes from here (mirrors
+-deepseek_v41/mono/gfx1250/kernels/dims.py). Values are the Quark MXFP4
+-checkpoint's, cross-checked against atom/models/qwen38/mono/config.py.
+-
+-Qwen3.8-Flash-Next, TP4 (our MI455X deployment; matches the DSV4.1 gfx1250 mono
+-template -- less per-GPU work per layer gives better single-user interactivity),
+-MTP3 verify (4 rows a request), a few requests a step at the interactivity point.
++Values are the Quark MXFP4 checkpoint's (config.json text_config), per rank at TP4.
++The step covers the 48 target decoder layers of an MTP verify step (S = num_speculative_tokens + 1 rows a request,
++up to 16 rows: one WMMA token tile) and the final pending combine; the LM head, sampling and the MTP drafter stay on
++ATOM's path.
+ """
+ 
+ # --- model ----------------------------------------------------------------
+-HID = 2560                 # hidden_size
+-VOCAB = 248320
+-LAYERS = 48                # 36 GDN (linear_attention) + 12 QSA (full_attention)
+-# layer l is QSA/full when (l+1) % 4 == 0, else GDN/linear
++HID = 2560
++LAYERS = 48
+ LAYER_TYPES = tuple("qsa" if (l + 1) % 4 == 0 else "gdn" for l in range(LAYERS))
+-QSA_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "qsa")   # 12
+-GDN_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "gdn")   # 36
+-
++QSA_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "qsa")
++GDN_LAYERS = tuple(l for l, k in enumerate(LAYER_TYPES) if k == "gdn")
++PLE_LAYER = 1              # ple_layer_ids [2] is 1-based: the PLE runs in layers.1
+ RMS_EPS = 1e-6
+-HIDDEN_ACT = "silu"
+ 
+-# MoE
+-EXPERTS = 512
+-TOPK = 10
+-MOE_INTER = 640            # moe_intermediate_size (== shared_expert_intermediate_size)
+-NORM_TOPK_PROB = True
+-
+-# hyper-connections (mHC residual streams)
++# hyper-connections
+ HC = 4
+ HC_RANK = 320
++HCD = HC * HID             # 10240: the flattened streams
++HC_N = HC_RANK + HC        # 324: input_mix_weight_down rows + block_inject rows
++HC_NT = (HC_N + 15) // 16  # 21 tiles
+ 
+-# QSA (sparse full attention) + its MQA indexer
+-QSA_HEADS = 24
+-QSA_KV_HEADS = 2
+-QSA_HEAD_DIM = 256
+-OUTPUT_GATE = "sigmoid"
+-# indexer: (heads, kv_heads, head_dim, budget, compress_ratio)
+-INDEX_HEADS, INDEX_KV_HEADS, INDEX_DIM, INDEX_BUDGET, COMPRESS_RATIO = 4, 1, 128, 2048, 4
+-
+-# GDN (gated delta net): (key heads, value heads, key/value head dim, conv width)
+-GDN_KEY_HEADS, GDN_VALUE_HEADS, GDN_HEAD_DIM, GDN_CONV = 16, 48, 128, 4
+-GDN_STATE_DTYPE = "float32"
+-
+-# PLE (parallel n-gram) embedding
+-PLE_LAYER_IDS = (2,)
+-PLE_CONV = 4
+-PLE_NGRAM = 3
+-
+-# --- the MTP (NEXTN) draft -------------------------------------------------
+-DRAFT_LAYERS = 1           # mtp.layers.0 (one NEXTN layer)
+-SPEC = 4                   # MTP3 verify rows a request (anchor + 3 drafts)
+-
+-# --- deployment (TP4 -- our MI455X deployment, matching DSV4.1 gfx1250 mono) -
++# MoE (MXFP4 experts, e8m0 scale a 32-k group)
++EXPERTS = 512
++TOPK = 10
++MOE_INTER = 640
+ TP = 4
+-# per-rank widths under tensor parallelism (expert-parallel OFF: each rank holds
+-# all experts but 1/TP of the intermediate, as the production TP4 run does).
+-QSA_HEADS_R = QSA_HEADS // TP          # 6 QSA query heads a rank
+-GDN_KEY_HEADS_R = GDN_KEY_HEADS // TP  # 4 GDN key heads a rank
+-GDN_VALUE_HEADS_R = GDN_VALUE_HEADS // TP  # 12 GDN value heads a rank
+-MOE_I = MOE_INTER // TP                # 160 expert intermediate columns a rank
+-VR = VOCAB // TP                       # 62080 vocab rows a rank (the head)
+-# 2 QSA KV heads < TP4: KV heads are replicated, KV_REP ranks share a KV head.
+-KV_REP = TP // QSA_KV_HEADS            # 2 ranks share each of the 2 QSA KV heads
+-# The indexer is MQA (1 kv head): replicated across all ranks.
+-
+-MAX_REQ = 4                # requests a step at the interactivity point
+-ROWS_PER_REQ = SPEC        # target rows a request under MTP3 verify
+-T_MAX = MAX_REQ * ROWS_PER_REQ
+-
+-assert QSA_HEADS % TP == 0 and GDN_KEY_HEADS % TP == 0 and GDN_VALUE_HEADS % TP == 0
+-assert VOCAB % TP == 0
+-
+-# KV / cache formats the kernels assume (QSA FP8 K/V w/ fp32 scales, BF16 index)
+-KV_CACHE_DTYPE = "fp8_e4m3"
+-INDEX_CACHE_DTYPE = "bf16"
++MOE_I = MOE_INTER // TP    # 160 intermediate columns a rank
++SHARED = EXPERTS           # the shared expert's id in the packed expert arrays
++NEXP = EXPERTS + 1
++ROUTER_N = 528             # 512 router rows + the shared-expert gate row, padded to a tile
++
++# GDN, per rank
++GK = 4                     # key heads
++GV = 12                    # value heads
++GD = 128                   # head dim
++GQ = GK * GD               # 512
++GCONV = 2 * GQ + GV * GD   # 2560 conv channels: q | k | v
++GZ = GV * GD               # 1536
++GIN_N = GCONV + GZ + 2 * GV          # 4120: q k v z a b
++GIN_NT = (GIN_N + 15) // 16          # 258 tiles
++GCONV_K = 4
++
++# QSA, per rank
++QH = 6                     # query heads
++QD = 256
++QROT = 64                  # rotary dims (partial_rotary_factor 0.25)
++QIN_Q = QH * QD            # 1536
++QIN_N = 2 * QIN_Q + 2 * QD + 4 * 128 + 128   # 4224: q | gate | k | v | index q (4 x 128) | index k
++QIN_NT = QIN_N // 16       # 264
++IH, ID = 4, 128            # indexer heads, head dim
++IROT = 64
++CRATIO = 4                 # indexer compress ratio
++TOPG = 512                 # indexer budget 2048 tokens / 4
+ KV_BLOCK = 64
+ 
+-# --- the launch (persistent CTAs; filled when the step kernel lands) --------
+-# gfx1250: wave32, one resident CTA cluster a set of CUs; tuned against MI455X
+-# (256 CUs). CTAS/THREADS/WAVES/CL are set by the step build once kernels/step.py
+-# exists; placeholders here keep the module importable for the config gate.
+-CTAS, THREADS, WAVES = 256, 256, 2
+-CL = 16                    # CTAs a hardware cluster (handoff clustering)
++# PLE
++PLE_K = 4
++PLE_DIL = 3
++PLE_L = (PLE_K - 1) * PLE_DIL        # 9
++
++# --- launch ----------------------------------------------------------------
++THREADS = 256
++WAVES = THREADS // 32
++RMAX = 16                  # rows a step (one WMMA token tile)
++SMAX = 8                   # rows a request (GDN conv state window, the recurrence's per-row waves)
++MAX_REQ = 2
++CHUNK = 64                 # sparse-attention tokens a work unit
++NCH = (TOPG * CRATIO + CRATIO + CHUNK - 1) // CHUNK + 1   # 34 chunk slots a row
++MAXG = 65536               # compressed groups a request (262144 tokens)
++UMAX = RMAX * TOPK + 1     # unique experts a step (+ the shared expert)
+ 
+-assert len(LAYER_TYPES) == LAYERS
+ assert len(QSA_LAYERS) == 12 and len(GDN_LAYERS) == 36
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/gdn.py b/atom/models/qwen38/mono/gfx1250/kernels/gdn.py
+new file mode 100644
+index 000000000..68264a34f
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/gdn.py
+@@ -0,0 +1,187 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""The gated delta net (classic MTP verify: fused_recurrent with a state snapshot after every row), per rank 4 key
++heads / 12 value heads:
++
++  E   in_proj partials: [q | k | v | z | a | b] (4120 rows) . xm
++  F1  thread (request, channel): bf16 projections; q/k/v through the causal conv (window: the conv pool slot read at
++      accepted - 1, each tap product bf16, silu, bf16), the window rewritten to the out slot; z, a, b kept
++  F2  CTA (request, value head, 16 value columns): L2-normed q (x 128^-0.5) / k, g = -exp(A_log) softplus(a + dt_bias),
++      beta = sigmoid(b), the delta rule over the request's rows, every row's state stored to its slot
++  F3  wave (row, value head): the gated RMS norm bf16(bf16(bf16(o rstd) w) sigmoid(z))
++  G   out_proj (CTA a 16-column tile, K split over the waves) + the TP all-reduce -> yb
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import gpu, range_constexpr
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.gfx1250.kernels.common import (BF16, F32, I32, expf, gemv_partials, gp, i64, ksplit_tile,
++                                                            lp, meta, psum, rb, reduce_to_payload, rsq, sigmoid, silu,
++                                                            softplus20, sqrtf, tp_allreduce, wave_partial_store, wsum)
++
++H = D.HID
++NP_E = D.GIN_NT * 16           # 4128
++KC_E = 8
++SCALE = D.GD ** -0.5
++QN_OFF = LY.LDS_X              # f32 [8][128] normed q (x scale)
++KN_OFF = QN_OFF + 8 * 128 * 4  # f32 [8][128] normed k
++RD_OFF = KN_OFF + 8 * 128 * 4  # f32 [2][8 waves][16]
++
++
++def phase_e(fp, Ly, R, gw, nw, l):
++    gemv_partials(lp(fp, Ly, "gwi"), gp(fp, "xm"), H, gp(fp, "pp"), D.GIN_NT, H // 32, 10, NP_E, R, gw, nw, l)
++
++
++@ASTRewriter.transform
++def phase_f1(fp, Ly, B, S, GL, gt):
++    if gt < B * D.GIN_N:
++        bq = gt // D.GIN_N
++        c = gt % D.GIN_N
++        x = [rb(psum(gp(fp, "pp"), KC_E, B * S, NP_E, bq * S + j, c)) for j in range_constexpr(S)]
++        if c < D.GCONV:
++            valid = meta(fp, bq, LY.MV_VALID) != 0
++            cin = fx.max(meta(fp, bq, LY.MV_CIN), I32(0))
++            cout = meta(fp, bq, LY.MV_COUT)
++            off = meta(fp, bq, LY.MV_OFF)
++            pool = lp(fp, Ly, "gcp")
++            css = lp(fp, Ly, "gcs")
++            src = pool + (i64(cin) * css + i64(off) * D.GCONV + i64(c)) * 2
++            old = [hx.gload(src + i64(j * D.GCONV) * 2, BF16).to(F32) for j in range_constexpr(D.GCONV_K - 1)]
++            cw = lp(fp, Ly, "gcw")
++            wv = [hx.gload(cw + i64(c * 4 + k) * 4, F32) for k in range_constexpr(D.GCONV_K)]
++            win = old + x
++            for tq in range_constexpr(S):
++                acc = F32(0.0)
++                for k in range_constexpr(D.GCONV_K):
++                    acc = acc + rb(win[tq + k] * wv[k])
++                hx.gstore(gp(fp, "gq") + (i64(bq * S + tq) * D.GCONV + i64(c)) * 2, silu(acc).to(BF16))
++            if valid & (cout >= 0):
++                dst = pool + (i64(cout) * css + i64(c)) * 2
++                for j in range_constexpr(GL):
++                    v = win[j + 1] if j < GL - S else x[j - (GL - S)]
++                    hx.gstore(dst + i64(j * D.GCONV) * 2, v.to(BF16))
++        else:
++            if c < D.GCONV + D.GZ:
++                for j in range_constexpr(S):
++                    hx.gstore(gp(fp, "gz") + (i64(bq * S + j) * D.GZ + i64(c - D.GCONV)) * 2, x[j].to(BF16))
++            else:
++                for j in range_constexpr(S):
++                    hx.gstore(gp(fp, "gab") + i64((bq * S + j) * 2 * D.GV + c - D.GCONV - D.GZ) * 4, x[j])
++
++
++@ASTRewriter.transform
++def phase_f2(fp, Ly, sm, B, S, t, b, nctas):
++    w = t // 32
++    l = t % 32
++    for u in range(b, B * D.GV * 8, nctas):
++        bq = u // (D.GV * 8)
++        hv = (u // 8) % D.GV
++        vc = u % 8
++        kh = hv // 3
++        gpu.barrier()
++        if w < S:
++            r = bq * S + w
++            qa = gp(fp, "gq") + (i64(r) * D.GCONV + i64(kh * D.GD + l * 4)) * 2
++            qv = hx.gload(qa, BF16, 4)
++            kv = hx.gload(qa + i64(D.GQ * 2), BF16, 4)
++            q = [qv[e].to(F32) for e in range(4)]
++            k = [kv[e].to(F32) for e in range(4)]
++            sq = wsum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
++            sk = wsum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3])
++            iq = F32(1.0) / sqrtf(sq + F32(1e-6))
++            ik = F32(1.0) / sqrtf(sk + F32(1e-6))
++            for e in range_constexpr(4):
++                hx.lstore(sm + QN_OFF + (w * 128 + l * 4 + e) * 4, q[e] * iq * F32(SCALE))
++                hx.lstore(sm + KN_OFF + (w * 128 + l * 4 + e) * 4, k[e] * ik)
++        valid = meta(fp, bq, LY.MV_VALID) != 0
++        sread = meta(fp, bq, LY.MV_SREAD)
++        rd = valid & (sread >= 0)
++        sp = lp(fp, Ly, "gsp")
++        sss = lp(fp, Ly, "gss")
++        ssk = lp(fp, Ly, "gsk")
++        ssv = lp(fp, Ly, "gsv")
++        v = vc * 16 + t % 16
++        kg = t // 16
++        hbase = i64(hv) * (D.GD * D.GD) + i64(kg * 8) * ssk + i64(v) * ssv
++        rbase = sp + (i64(fx.max(sread, I32(0))) * sss + hbase) * 4
++        h = [rd.select(hx.gload(rbase + i64(j) * ssk * 4, F32), F32(0.0)) for j in range_constexpr(8)]
++        alog = hx.gload(lp(fp, Ly, "gal") + i64(hv) * 4, F32)
++        dtb = hx.gload(lp(fp, Ly, "gdt") + i64(hv) * 4, F32)
++        gpu.barrier()
++        for tq in range_constexpr(S):
++            r = bq * S + tq
++            av = hx.gload(gp(fp, "gab") + i64(r * 2 * D.GV + hv) * 4, F32)
++            bv = hx.gload(gp(fp, "gab") + i64(r * 2 * D.GV + D.GV + hv) * 4, F32)
++            vv = hx.gload(gp(fp, "gq") + (i64(r) * D.GCONV + i64(2 * D.GQ + hv * D.GD) + i64(v)) * 2, BF16).to(F32)
++            eg = expf(alog * softplus20(av + dtb))
++            beta = sigmoid(bv)
++            kk = hx.lload(sm + KN_OFF + (tq * 128 + kg * 8) * 4, F32, 8)
++            qq = hx.lload(sm + QN_OFF + (tq * 128 + kg * 8) * 4, F32, 8)
++            h = [h[j] * eg for j in range(8)]
++            p = F32(0.0)
++            for j in range_constexpr(8):
++                p = p + h[j] * kk[j]
++            p = p + p.shuffle_xor(16, 32)
++            if l < 16:
++                hx.lstore(sm + RD_OFF + (w * 16 + l) * 4, p)
++            gpu.barrier()
++            hk = hx.lload(sm + RD_OFF + (t % 16) * 4, F32)
++            for k in range_constexpr(1, 8):
++                hk = hk + hx.lload(sm + RD_OFF + (k * 16 + t % 16) * 4, F32)
++            dv = (vv - hk) * beta
++            h = [h[j] + kk[j] * dv for j in range(8)]
++            o = F32(0.0)
++            for j in range_constexpr(8):
++                o = o + h[j] * qq[j]
++            o = o + o.shuffle_xor(16, 32)
++            if l < 16:
++                hx.lstore(sm + RD_OFF + (128 + w * 16 + l) * 4, o)
++            gpu.barrier()
++            if t < 16:
++                ot = hx.lload(sm + RD_OFF + (128 + t) * 4, F32)
++                for k in range_constexpr(1, 8):
++                    ot = ot + hx.lload(sm + RD_OFF + (128 + k * 16 + t) * 4, F32)
++                hx.gstore(gp(fp, "go") + i64(r * D.GZ + hv * D.GD + v) * 4, ot)
++            ws = meta(fp, bq, LY.MV_SW + tq)
++            if valid & (ws >= 0):
++                wb = sp + (i64(ws) * sss + hbase) * 4
++                for j in range_constexpr(8):
++                    hx.gstore(wb + i64(j) * ssk * 4, h[j])
++
++
++@ASTRewriter.transform
++def phase_f3(fp, Ly, R, gw, l):
++    if gw < R * D.GV:
++        r = gw // D.GV
++        hv = gw % D.GV
++        c0 = hv * D.GD + l * 4
++        ov = hx.gload(gp(fp, "go") + i64(r * D.GZ + c0) * 4, F32, 4)
++        o = [rb(ov[e]) for e in range(4)]
++        ss = wsum(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3])
++        rstd = rsq(ss / F32(D.GD) + F32(D.RMS_EPS))
++        zv = hx.gload(gp(fp, "gz") + i64(r * D.GZ + c0) * 2, BF16, 4)
++        nwv = hx.gload(lp(fp, Ly, "gnw") + i64(l * 4) * 4, F32, 4)
++        out = []
++        for e in range_constexpr(4):
++            a = rb(rb(o[e] * rstd) * nwv[e])
++            out.append((a * sigmoid(zv[e].to(F32))).to(BF16))
++        hx.gstore(gp(fp, "xo") + i64(r * D.GZ + c0) * 2, fx.Vector.from_elements(out, BF16))
++
++
++@ASTRewriter.transform
++def out_proj_tp(fp, W, KS, sm, t, b, R, rank, region, tag, nctas):
++    """yb = all-reduce(W . xo): CTA a 16-column tile."""
++    w = t // 32
++    l = t % 32
++    for tile in range(b, H // 16, nctas):
++        acc = ksplit_tile(W, gp(fp, "xo"), KS * 32, tile, KS, R, w, l)
++        wave_partial_store(sm, w, l, acc)
++        reduce_to_payload(sm, t, R)
++        tp_allreduce(fp, sm, t, tile, R, rank, region, tag, gp(fp, "yb"))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/hc.py b/atom/models/qwen38/mono/gfx1250/kernels/hc.py
+new file mode 100644
+index 000000000..85fd8d8ec
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/hc.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""The hyper-connection (Qwen4ExpHyperConnection.mix_fused) as four device-wide phases, ATOM's rounding points kept:
++
++  A  CTA (row, stream): the pending combine h = bf16(h + y * 2 sigmoid(bf16(raw / 4))) (written back to the streams),
++     the per-stream RMS norm xn = bf16(h * rsqrt(mean h^2 + eps) * (1 + w))
++  B  d partials: [W_down | W_inject] (324 x 10240) . xn, wave units (tile, 80 k-chunks)
++  C  d = bf16(sum); gate = bf16(d2 * sigmoid(d2)), d2 = bf16(d / 4) (320); raw = d[320:324]
++  D  wave per 16 hidden columns: up_s = bf16(W_up[s] . gate) for the 4 streams, mixed = bf16(sum_s sigmoid(up_s) xn_s / 4)
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import range_constexpr
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.gfx1250.kernels.common import (BF16, F32, I32, csum, gemv_partials, gp, i64, lp, psum,
++                                                            rb, rsq, sigmoid)
++
++H, HCD = D.HID, D.HCD
++KC_B = 80                      # B: 320 k steps in chunks of 4
++NP_B = D.HC_NT * 16            # 336
++
++
++def inject(raw):
++    return F32(2.0) * sigmoid(rb(raw / F32(4.0)))
++
++
++@ASTRewriter.transform
++def phase_a(fp, sm, t, b, R, nw, pend, raw_in, dbg_layer, dump):
++    """CTA b < 4R: row b // 4, stream b % 4. pend (traced bool): combine the pending (yb, raw_in) first. dump (traced
++    bool): the combined streams are layer dbg_layer's output -> dbg."""
++    if b < R * 4:
++        r = b // 4
++        s = b % 4
++        hsr = gp(fp, "hs") + (i64(r) * HCD + i64(s * H)) * 2
++        inj = inject(hx.gload(gp(fp, raw_in) + i64(r * 4 + s) * 4, F32))
++        yr = gp(fp, "yb") + i64(r) * (H * 2)
++        hv = []
++        ss = F32(0.0)
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            h = hx.gload(hsr + i64(c) * 2, BF16).to(F32)
++            y = hx.gload(yr + i64(c) * 2, BF16).to(F32)
++            h = pend.select(rb(h + y * inj), h)
++            hv.append(h)
++            ss = ss + h * h
++        tot = csum(ss, t, sm)
++        rstd = rsq(tot / F32(H) + F32(D.RMS_EPS))
++        xr = gp(fp, "xn") + (i64(r) * HCD + i64(s * H)) * 2
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            g = hx.gload(nw + i64(s * H + c) * 4, F32)
++            hx.gstore(xr + i64(c) * 2, (hv[j] * rstd * g).to(BF16))
++        if pend:
++            for j in range_constexpr(10):
++                hx.gstore(hsr + i64(t + 256 * j) * 2, hv[j].to(BF16))
++        if dump:
++            dr = gp(fp, "dbg") + ((i64(dbg_layer) * D.RMAX + i64(r)) * HCD + i64(s * H)) * 2
++            for j in range_constexpr(10):
++                hx.gstore(dr + i64(t + 256 * j) * 2, hv[j].to(BF16))
++
++
++def phase_b(fp, wc, R, gw, nw, l):
++    gemv_partials(wc, gp(fp, "xn"), HCD, gp(fp, "pp"), D.HC_NT, HCD // 32, 4, NP_B, R, gw, nw, l)
++
++
++@ASTRewriter.transform
++def phase_c(fp, R, gt, raw_out):
++    if gt < R * D.HC_N:
++        r = gt // D.HC_N
++        n = gt % D.HC_N
++        d = rb(psum(gp(fp, "pp"), KC_B, R, NP_B, r, n))
++        if n < D.HC_RANK:
++            d2 = rb(d / F32(4.0))
++            hx.gstore(gp(fp, "hg") + i64(r * D.HC_RANK + n) * 2, (d2 * sigmoid(d2)).to(BF16))
++        else:
++            hx.gstore(gp(fp, raw_out) + i64(r * 4 + n - D.HC_RANK) * 4, d)
++
++
++@ASTRewriter.transform
++def phase_d(fp, wu, R, gw, nw, l):
++    tr = fx.min(l % 16, I32(R - 1))
++    gb = gp(fp, "hg") + i64(tr) * (D.HC_RANK * 2) + i64((l // 16) * 32)
++    for ht in range(gw, H // 16, nw):
++        Bv = [hx.gload(gb + i64(k * 64), BF16, 16) for k in range_constexpr(10)]
++        ups = []
++        for s in range_constexpr(4):
++            wb = wu + i64((s * (H // 16) + ht) * 10) * 1024 + i64(l * 32)
++            A = [hx.gload(wb + i64(k * 1024), BF16, 16, nt=True) for k in range_constexpr(10)]
++            acc = fx.Vector.filled(8, 0.0, F32)
++            for k in range_constexpr(10):
++                acc = hx.wmma_bf16(A[k], Bv[k], acc)
++            ups.append(acc)
++        if l % 16 < R:
++            h0 = ht * 16 + (l // 16) * 8
++            xr = gp(fp, "xn") + (i64(l % 16) * HCD + i64(h0)) * 2
++            xs = [hx.gload(xr + i64(s * H * 2), BF16, 8) for s in range_constexpr(4)]
++            out = []
++            for e in range_constexpr(8):
++                tot = F32(0.0)
++                for s in range_constexpr(4):
++                    tot = tot + sigmoid(rb(ups[s][e])) * xs[s][e].to(F32)
++                out.append((tot / F32(4.0)).to(BF16))
++            hx.gstore(gp(fp, "xm") + (i64(l % 16) * H + i64(h0)) * 2, fx.Vector.from_elements(out, BF16))
++
++
++@ASTRewriter.transform
++def apply_pending(fp, R, gt, nthreads, raw_in):
++    """streams = bf16(streams + yb * inject(raw_in)), 8 elements a thread."""
++    for i in range(gt, R * (HCD // 8), nthreads):
++        r = i // (HCD // 8)
++        c8 = (i % (HCD // 8)) * 8
++        s = c8 // H
++        inj = inject(hx.gload(gp(fp, raw_in) + i64(r * 4 + s) * 4, F32))
++        ha = gp(fp, "hs") + (i64(r) * HCD + i64(c8)) * 2
++        h = hx.gload(ha, BF16, 8)
++        y = hx.gload(gp(fp, "yb") + (i64(r) * H + i64(c8 - s * H)) * 2, BF16, 8)
++        hx.gstore(ha, fx.Vector.from_elements([rb(h[e].to(F32) + y[e].to(F32) * inj).to(BF16) for e in range(8)], BF16))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/layout.py b/atom/models/qwen38/mono/gfx1250/kernels/layout.py
+index 2ccb6f689..bf566f830 100644
+--- a/atom/models/qwen38/mono/gfx1250/kernels/layout.py
++++ b/atom/models/qwen38/mono/gfx1250/kernels/layout.py
+@@ -1,89 +1,93 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+-"""The gfx1250 Qwen3.8 step kernel's device-wide counters + fixed LDS regions.
++"""The step kernel's ABI: the pointer table (kernel arg ``fp``), the scratch buffers, the step metadata words, the
++handoff counter slots and the LDS regions.
+ 
+-Mirrors deepseek_v41/mono/gfx1250/kernels/layout.py. Counters live in the ``cnt``
+-buffer (host-zeroed each step): one LAYER_BYTES block per layer (48 target, then
+-the MTP draft layer), then the tail block. Every handoff/group counter has one
+-named slot; the CPU test checks no two overlap. Offsets are the fused step's
+-stage-completion protocol -- step.py and the stage kernels must reference them.
+-
+-Qwen has two layer kinds sharing the block (unused slots idle for that kind):
+-  GDN  (linear): in_proj(QKVZBA) -> conv -> GDN recurrence(ReplaySSM) -> out_proj
+-  QSA  (full)  : qkv -> qk_rmsnorm+group_quant -> indexer(index_qk -> score ->
+-                 top-k select) -> sparse paged GQA -> out_proj
+-Both then: hyper-connection -> TP all-reduce(y1) -> FFN front -> MoE(router ->
+-routed+shared experts UG -> down -> combine) -> TP all-reduce(y2) -> next front.
++``fp`` is int64 [len(GPTRS) + LAYERS * len(LKEYS)]: the step-wide pointers, then one row a layer. Every entry is read
++with a scalar load at its use (``common.gp`` / ``common.lp``), not held across stages.
+ """
+ 
+-from __future__ import annotations
+-
+-# --- per-layer counters: cnt + layer * LAYER_BYTES + slot -----------------
+-LAYER_BYTES = 320   # holds all slots below (max end TP2_GROUPS 224+64=288)
+-
+-# shared block-state / front / layer-boundary (both layer kinds)
+-BLOCK_STATE = 0    # block state ready (R hyper-connection copies) -> attn front
+-ATTN_FRONT = 4     # this layer's attention front done
+-OUT_PROJ = 8       # attention out_proj done -> hyper-connection
+-HC_ATTN = 12       # attention hyper-connection mix done -> TP1
+-TP1_DONE = 16      # TP all-reduce y1 done -> FFN front
+-FRONT = 20         # FFN front done -> MoE router
+-MOE_ROUTER = 24    # router ids/weights done -> routed + shared UG
+-MOE_UG = 28        # MoE gate/up (UG) done -> down
+-MOE_DOWN = 32      # MoE down done -> combine
+-MOE_COMBINE = 36   # routed+shared combine done -> TP2
+-HC_MLP = 40        # MLP hyper-connection mix done
+-TP2_DONE = 44      # TP all-reduce y2 done -> next layer's front
+-LAYER_END = 48     # next layer's attention front may start
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
+ 
+-# GDN-layer stages
+-GDN_INPROJ = 64    # in_proj (qkv/z/b/a) done
+-GDN_CONV = 68      # short causal conv done
+-GDN_RECUR = 72     # gated-delta recurrence (ReplaySSM window) done
++R, CHUNKS = D.RMAX, D.NCH
+ 
+-# QSA-layer stages
+-QSA_QKV = 96       # qkv proj done
+-QSA_QKNORM = 100   # qk_rmsnorm + group-quant done
+-IDX_QK = 104       # indexer index_qk proj done
+-IDX_SCORE = 108    # indexer MQA-logits score done
+-IDX_SELECT0 = 112  # top-k selection pass p done: IDX_SELECT0 + 4*p
+-IDX_SELECT_PASSES = 4
+-QSA_ATTN = 132     # sparse paged GQA done -> out_proj
++# scratch: name -> bytes (allocated once, zeroed once; the kernel overwrites what it reads each step)
++SCRATCH = {
++    "hs": R * D.HCD * 2,               # bf16 [R][4][2560] streams (in: embedding x4, out: the final streams)
++    "yb": R * D.HID * 2,               # bf16 [R][2560] the sub-layer output (after the TP all-reduce)
++    "rawa": R * 4 * 4,                 # f32 [R][4] attention hyper-connection inject logits (bf16-rounded)
++    "rawm": R * 4 * 4,                 # f32 [R][4] MLP hyper-connection inject logits
++    "xn": R * D.HCD * 2,               # bf16 [R][10240] normed streams
++    "pp": 8 * R * D.QIN_N * 4,         # f32 [KC][R][N] GEMV partials (largest: 8 x 16 x 4224; HC: 80 x 16 x 336)
++    "hg": R * D.HC_RANK * 2,           # bf16 [R][320] HC gate
++    "xm": R * D.HID * 2,               # bf16 [R][2560] mixed sub-layer input
++    "x8": R * D.HID,                   # fp8 [R][2560] MXFP8 MoE input
++    "xs": R * (D.HID // 32),           # e8m0 [R][80]
++    "gq": R * D.GCONV * 2,             # bf16 [R][2560] GDN conv output q | k | v
++    "gz": R * D.GZ * 2,                # bf16 [R][1536]
++    "gab": R * 2 * D.GV * 4,           # f32 [R][24] GDN a | b (bf16-rounded)
++    "go": R * D.GZ * 4,                # f32 [R][1536] recurrence output
++    "xo": R * D.QIN_Q * 2,             # bf16 [R][1536] out_proj / o_proj input
++    "qb": R * D.QIN_Q * 2,             # bf16 [R][6][256] roped query
++    "gt": R * D.QIN_Q * 2,             # bf16 [R][1536] attention output gate
++    "iq": R * D.IH * D.ID * 2,         # bf16 [R][4][128] roped index query
++    "sc": R * D.MAXG * 4,              # f32 [R][65536] index scores
++    "sel": R * D.TOPG * 4,             # int32 [R][512] selected groups
++    "ap": R * CHUNKS * D.QH * D.QD * 4,  # f32 [R][chunk][6][256] attention partials
++    "aml": R * CHUNKS * D.QH * 2 * 4,  # f32 [R][chunk][6][2] (max, sum)
++    "mids": 256 * 4,                   # int32 [UMAX] the step's experts (unique, ascending; the shared expert last)
++    "mnum": 64,                        # int32 the count
++    "mw": 256 * R * 4,                 # f32 [UMAX][R] route weights (0: row not routed there)
++    "a8": 256 * R * 256,               # fp8 [UMAX][R][256] MXFP8 activations for the down projection (k >= 160 zero)
++    "as": 256 * R * 8 * 4,             # int32 [UMAX][R][8] e8m0 codes
++    "pk": R * D.HCD * 2,               # bf16 [R][10240] PLE normed key (host, before the launch)
++    "pv": R * D.HID * 2,               # bf16 [R][2560] PLE value (host)
++    "pg": R * D.HCD * 2,               # bf16 [R][10240] PLE gated value
++    "pn": R * D.HCD * 2,               # bf16 [R][10240] PLE normed gated value
++    "meta": D.MAX_REQ * 32 * 4,        # int32 [B][32] step metadata (MV_*)
++    "btab": D.MAX_REQ * 4608 * 4,      # int32 [B][BTW] block table
++    "cyc": 64,                         # int32 [0] poll timeouts, [1] last site
++    "ep": 64,                          # int32 [0] the step epoch (TP tags)
++    "dbg": D.LAYERS * R * D.HCD * 2,   # bf16 [layer][R][10240] materialized streams after each layer (ATOM_MONO_CHECK)
++}
++BTW = 4608                             # block-table width (262144 / 64 + slack)
+ 
+-# TP column groups (16 groups x 4 B each) for the two all-reduces
+-GROUPS = 16
+-TP1_GROUPS = 160   # 160 .. 224
+-TP2_GROUPS = 224   # 224 .. 288? -> capped; see LAYER_BYTES note below
++# the step metadata words, a request
++MV_VALID, MV_CTX, MV_ROPE, MV_CIN, MV_COUT, MV_OFF, MV_SREAD, MV_PIN, MV_POUT, MV_PHAS, MV_PACC = range(11)
++MV_SW = 12                             # [12, 12 + SMAX): the recurrence's per-row state slots (-1: none)
++MV_SLOT0 = 20                          # [20, 20 + SMAX): the rows' KV cache slots (slot_mapping)
++MV_DBG = 31                            # request 0's word 31: dump the per-layer streams
+ 
+-# --- tail counters: cnt + (LAYERS + DRAFT_LAYERS) * LAYER_BYTES + slot ------
+-HEAD = 0           # target head start
+-HEAD_DONE = 16     # head done -> sampling
+-SAMPLE = 32        # sampling / MTP verify counters (32 .. 128)
+-VERIFY_DONE = 128
+-DRAFT_STATE = 144  # MTP draft entry: block state done
+-DRAFT_FRONT = 160  # MTP draft entry: attention front done
+-DRAFT_HEAD_DONE = 176
+-TARGET_STATE = 192 # next-step target entry: block state done
+-TARGET_FRONT = 208 # next-step target entry: attention front done
++GPTRS = tuple(SCRATCH) + (
++    "rcos", "rsin",                    # f32 [pos][32] bf16-rounded RoPE tables
++    "recv0", "recv1", "recv2", "recv3",
++    "pnq", "pnc", "pcw",               # PLE norm_query (1 + w, f32), norm_conv (1 + w, f32), conv weight f32 [10240][4]
++    "pcs", "pss", "pcap",              # PLE conv pool, its slot stride (elements), capacity (int)
++)
+ 
+-# --- fixed LDS regions (byte offsets) --------------------------------------
+-TP_PAYLOAD = 0       # [T_MAX][HC] f32 TP-reduction payload, kept across front
+-FRONT_LDS = 4096     # fronts' / MoE's LDS scratch (after TP payload)
+-RKEEP = 294912       # residual (hyper-connection) streams kept between fronts
++LKEYS = (
++    # attention / MLP hyper-connections: hc_norm (1 + w, f32 [10240]), W_cat tiles [21][320 ksteps], W_up tiles [640][10]
++    "anw", "awc", "awu", "mnw", "mwc", "mwu",
++    # MoE: router tiles [33][80]; experts MXFP4 (gate/up [E][20 tiles][20 ksteps][1024 B] + scales [..][64 B],
++    # down [E][160 tiles][1280 B] + scales [..][128 B])
++    "rw", "e13", "s13", "e2", "s2",
++    # GDN: in_proj tiles [258][80], conv weight f32 [2560][4], -exp(A_log) f32 [12], dt_bias f32 [12], norm f32 [128],
++    # out_proj tiles [160][48], conv pool / slot stride, SSM pool / slot stride / k stride / v stride (elements)
++    "gwi", "gcw", "gal", "gdt", "gnw", "gwo", "gcp", "gcs", "gsp", "gss", "gsk", "gsv",
++    # QSA: in tiles [264][80], q_norm / k_norm (1 + w, f32 [256]), index q / k norm (1 + w, f32 [128]), o_proj tiles,
++    # K / V / raw index key / compressed index key caches and their block strides (elements)
++    "qwi", "qqn", "qkn", "qiq", "qik", "qwo", "kc", "vc", "rk", "ck", "kbs", "vbs", "rbs", "cbs",
++)
+ 
++# handoff counters: int32 [LAYERS + 1][CNT_LAYER]
++CNT_LAYER = 32
++TP_WORDS = 64                          # 16-byte words a tile's TP payload (16 cols x R rows f32, 3 a word)
++TP_REGION = 4 * 160 * TP_WORDS * 16    # one exchange: 4 sources x 160 tiles
++RECV_BYTES = (2 * TP_REGION + (2 << 20) - 1) // (2 << 20) * (2 << 20)
+ 
+-def layer_slots() -> dict:
+-    """Every per-layer slot: name -> (offset, bytes). CPU overlap test uses this."""
+-    s = {
+-        "BLOCK_STATE": (BLOCK_STATE, 4), "ATTN_FRONT": (ATTN_FRONT, 4),
+-        "OUT_PROJ": (OUT_PROJ, 4), "HC_ATTN": (HC_ATTN, 4), "TP1_DONE": (TP1_DONE, 4),
+-        "FRONT": (FRONT, 4), "MOE_ROUTER": (MOE_ROUTER, 4), "MOE_UG": (MOE_UG, 4),
+-        "MOE_DOWN": (MOE_DOWN, 4), "MOE_COMBINE": (MOE_COMBINE, 4),
+-        "HC_MLP": (HC_MLP, 4), "TP2_DONE": (TP2_DONE, 4), "LAYER_END": (LAYER_END, 4),
+-        "GDN_INPROJ": (GDN_INPROJ, 4), "GDN_CONV": (GDN_CONV, 4), "GDN_RECUR": (GDN_RECUR, 4),
+-        "QSA_QKV": (QSA_QKV, 4), "QSA_QKNORM": (QSA_QKNORM, 4),
+-        "IDX_QK": (IDX_QK, 4), "IDX_SCORE": (IDX_SCORE, 4),
+-        "IDX_SELECT": (IDX_SELECT0, 4 * IDX_SELECT_PASSES), "QSA_ATTN": (QSA_ATTN, 4),
+-        "TP1_GROUPS": (TP1_GROUPS, 4 * GROUPS), "TP2_GROUPS": (TP2_GROUPS, 4 * GROUPS),
+-    }
+-    return s
++# LDS (bytes)
++LDS_RED = 0                            # f32 [64] CTA reduction scratch
++LDS_TP = 256                           # f32 [R][16] TP payload
++LDS_W = LDS_TP + R * 16 * 4            # f32 [8 waves][32 lanes][8] K-split partials
++LDS_X = LDS_W + 8 * 32 * 8 * 4         # stage scratch
++SMEM = 64 * 1024
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/moe.py b/atom/models/qwen38/mono/gfx1250/kernels/moe.py
+new file mode 100644
+index 000000000..e937bb83e
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/moe.py
+@@ -0,0 +1,292 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""The MoE block (512 MXFP4 experts top-10 renormalized + the sigmoid-gated MXFP4 shared expert), per rank 160 of
++every expert's 640 intermediate columns, FP4 x MXFP8 WMMA (v_wmma_scale_f32_16x16x128_f8f6f4):
++
++  M1  router partials ([512 experts | shared gate] . xm, BF16 WMMA); xm -> MXFP8 (x8 / xs, e8m0 a 32-k group)
++  M2  CTA 0: softmax over 512, top 10 (ties to the lower id), renormalized; the step's experts (unique, ascending)
++      with per-row weights, the shared expert last with sigmoid(shared gate)
++  M3  wave (expert, 32-column group): gate / up tiles over K 2560 (x8 staged in LDS), bf16(silu(g) u) -> MXFP8 a8 / as
++  M4  CTA a 16-column output tile, the experts over the waves (4 at a time), route-weighted, the waves' partials
++      summed in a fixed order, then the TP all-reduce -> yb
++
++Expert operands (weights.pack_experts): a (tile, 128-k step) unit is two 512-byte blocks [k half][16 rows][16 B]
++(lane l: row l % 16, k [32 (l // 16), +32) of each 64-k block) and 16 rows x 4 e8m0 codes; the down projection's
++second k step holds only k [128, 160): 256 bytes (lanes 0..15) and its codes padded with 127.
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import gpu, range_constexpr, rocdl
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.gfx1250.kernels.common import (BF16, F32, I32, e8m0_of, expf, gemv_partials, gp, i64,
++                                                            inv_pow2, lp, psum, q8words, rb, reduce_to_payload,
++                                                            sigmoid, silu, tp_allreduce, wave_partial_store, wmax,
++                                                            wsum)
++from atom.models.qwen38.mono.gfx1250.kernels.qsa import ballot, mbcnt, popc
++
++H = D.HID
++NP_R = D.ROUTER_N
++KC_R = 8
++KS13 = H // 128                # 20 k steps (gate / up)
++NT13 = 2 * D.MOE_I // 16       # 20 tiles: 10 gate, 10 up
++U13 = 1024                     # bytes a (tile, k step) unit
++S13 = 64
++U2 = 1280                      # bytes a down tile (1024 + 256)
++S2 = 128
++
++
++def wmma_fp4(a, sa, b, sb, c):
++    """A FP4 (8 dwords used of 16), B FP8, E8M0 scales (4 codes a lane: its row's / token's 4 k groups)."""
++    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(hx.vty(8, F32.ir_type), hx._v(a), hx._v(b), hx._v(c), hx._v(I32(sa)),
++                                              hx._v(I32(sb)), fmtA=4, fmtB=0)
++    return fx.Vector(r, (8,), F32)
++
++
++def avec(lo, hi):
++    z = I32(0)
++    return fx.Vector.from_elements([lo[e] for e in range(4)] + [hi[e] for e in range(4)] + [z] * 8, I32)
++
++
++def bvec(parts):
++    return fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32)
++
++
++def phase_m1(fp, Ly, R, gw, nw, gt, l):
++    gemv_partials(lp(fp, Ly, "rw"), gp(fp, "xm"), H, gp(fp, "pp"), NP_R // 16, H // 32, 10, NP_R, R, gw, nw, l)
++    quant_x8(fp, R, gt)
++
++
++@ASTRewriter.transform
++def quant_x8(fp, R, gt):
++    """thread (row, 128 columns): 4 MXFP8 groups."""
++    if gt < R * (H // 128):
++        r = gt // (H // 128)
++        q = gt % (H // 128)
++        src = gp(fp, "xm") + i64(r * H + q * 128) * 2
++        code = I32(0)
++        for gi in range_constexpr(4):
++            xv = [hx.gload(src + i64(gi * 64 + c * 16), BF16, 8) for c in range_constexpr(4)]
++            v = [xv[c][e].to(F32) for c in range(4) for e in range(8)]
++            am = F32(0.0)
++            for e in range_constexpr(32):
++                am = fx.max(am, abs(v[e]))
++            cd = e8m0_of(am)
++            wds = q8words(v, inv_pow2(cd))
++            dst = gp(fp, "x8") + i64(r * H + q * 128 + gi * 32)
++            hx.gstore(dst, fx.Vector.from_elements(wds[0:4], I32))
++            hx.gstore(dst + i64(16), fx.Vector.from_elements(wds[4:8], I32))
++            code = code | (cd << (8 * gi))
++        hx.gstore(gp(fp, "xs") + i64(r * (H // 32) + q * 4), code)
++
++
++TK_OFF = LY.LDS_X              # int [16][10]
++TW_OFF = TK_OFF + 16 * 10 * 4  # f32 [16][10]
++SG_OFF = TW_OFF + 16 * 10 * 4  # f32 [16]
++WC_OFF = SG_OFF + 16 * 4       # int [2][8] experts a (pass, wave)
++EW_OFF = WC_OFF + 16 * 4       # f32 [512][16] route weight of (expert, row), 0: not routed
++EF_OFF = EW_OFF + D.EXPERTS * D.RMAX * 4   # int [512] routed by any row (zeroed with EW: contiguous)
++
++
++@ASTRewriter.transform
++def route_row(fp, sm, R, r, l):
++    x = [rb(psum(gp(fp, "pp"), KC_R, R, NP_R, r, l * 16 + j)) for j in range(16)]
++    mx = x[0]
++    for j in range_constexpr(1, 16):
++        mx = fx.max(mx, x[j])
++    m = wmax(mx)
++    ex = [expf(x[j] - m) for j in range(16)]
++    se = F32(0.0)
++    for j in range_constexpr(16):
++        se = se + ex[j]
++    ssum = wsum(se)
++    p = [ex[j] / ssum for j in range(16)]
++    tv = []
++    ti = []
++    for k in range_constexpr(D.TOPK):
++        best = p[0]
++        bi = l * 16
++        for j in range_constexpr(1, 16):
++            bt = p[j] > best
++            best = bt.select(p[j], best)
++            bi = bt.select(l * 16 + j, bi)
++        for o in range_constexpr(5):
++            ov = best.shuffle_xor(16 >> o, 32)
++            oi = bi.shuffle_xor(16 >> o, 32)
++            take = (ov > best) | ((ov == best) & (oi < bi))
++            best = take.select(ov, best)
++            bi = take.select(oi, bi)
++        tv.append(best)
++        ti.append(bi)
++        p = [((l * 16 + j) == bi).select(F32(-1.0), p[j]) for j in range(16)]
++    tot = tv[0]
++    for k in range_constexpr(1, D.TOPK):
++        tot = tot + tv[k]
++    if l == 0:
++        for k in range_constexpr(D.TOPK):
++            hx.lstore(sm + TK_OFF + (r * D.TOPK + k) * 4, ti[k])
++            hx.lstore(sm + TW_OFF + (r * D.TOPK + k) * 4, tv[k] / tot)
++        sg = rb(psum(gp(fp, "pp"), KC_R, R, NP_R, r, D.EXPERTS))
++        hx.lstore(sm + SG_OFF + r * 4, sigmoid(sg))
++
++
++@ASTRewriter.transform
++def phase_m2(fp, sm, R, t, b):
++    if b == 0:
++        w = t // 32
++        l = t % 32
++        for e in range(t, D.EXPERTS * (D.RMAX + 1), 256):
++            hx.lstore(sm + EW_OFF + e * 4, I32(0))
++        for rr in range_constexpr((R + 7) // 8):
++            if w + 8 * rr < R:
++                route_row(fp, sm, R, w + 8 * rr, l)
++        gpu.barrier()
++        if t < R * D.TOPK:
++            r = t // D.TOPK
++            e = hx.lload(sm + TK_OFF + t * 4, I32)
++            hx.lstore(sm + EW_OFF + (e * D.RMAX + r) * 4, hx.lload(sm + TW_OFF + t * 4, F32))
++            hx.lstore(sm + EF_OFF + e * 4, I32(1))
++        gpu.barrier()
++        flags = []
++        for k in range_constexpr(2):
++            hit = hx.lload(sm + EF_OFF + (k * 256 + t) * 4, I32) != 0
++            flags.append(hit)
++            if l == 0:
++                hx.lstore(sm + WC_OFF + (k * 8 + w) * 4, popc(ballot(hit)))
++        gpu.barrier()
++        total = I32(0)
++        for i in range_constexpr(16):
++            total = total + hx.lload(sm + WC_OFF + i * 4, I32)
++        for k in range_constexpr(2):
++            base = I32(0)
++            for i in range_constexpr(16):
++                before = I32(i) < I32(k * 8) + w
++                base = base + before.select(hx.lload(sm + WC_OFF + i * 4, I32), I32(0))
++            u = base + mbcnt(ballot(flags[k]))
++            if flags[k]:
++                e = k * 256 + t
++                hx.gstore(gp(fp, "mids") + i64(u) * 4, e)
++                for r in range_constexpr(R):
++                    hx.gstore(gp(fp, "mw") + i64(u * D.RMAX + r) * 4, hx.lload(sm + EW_OFF + (e * D.RMAX + r) * 4, F32))
++        if t == 0:
++            hx.gstore(gp(fp, "mids") + i64(total) * 4, I32(D.SHARED))
++            hx.gstore(gp(fp, "mnum"), total + 1)
++        if t < R:
++            hx.gstore(gp(fp, "mw") + i64(total * D.RMAX + t) * 4, hx.lload(sm + SG_OFF + t * 4, F32))
++
++
++X8_OFF = LY.LDS_X              # fp8 [R][2560] then e8m0 [R][80]
++
++
++@ASTRewriter.transform
++def phase_m3(fp, Ly, sm, R, t, b, nctas, l):
++    w = t // 32
++    for i in range_constexpr((R * (H + H // 32) // 16 + 255) // 256):
++        j = i * 256 + t
++        if j < R * (H + H // 32) // 16:
++            r = j // ((H + H // 32) // 16)
++            c = j % ((H + H // 32) // 16)
++            if c < H // 16:
++                hx.lstore(sm + X8_OFF + r * H + c * 16, hx.gload(gp(fp, "x8") + i64(r * H + c * 16), I32, 4))
++            else:
++                hx.lstore(sm + X8_OFF + R * H + r * (H // 32) + (c - H // 16) * 16,
++                          hx.gload(gp(fp, "xs") + i64(r * (H // 32) + (c - H // 16) * 16), I32, 4))
++    gpu.barrier()
++    mnum = hx.gload(gp(fp, "mnum"), I32)
++    tr = fx.min(l % 16, I32(R - 1))
++    xr = sm + X8_OFF + tr * H + (l // 16) * 16
++    xsr = sm + X8_OFF + R * H + tr * (H // 32)
++    e13 = lp(fp, Ly, "e13")
++    s13 = lp(fp, Ly, "s13")
++    for q in range(b * 8 + w, mnum * 5, nctas * 8):
++        u = q // 5
++        g = q % 5
++        e = hx.gload(gp(fp, "mids") + i64(u) * 4, I32)
++        tiles = [2 * g, 2 * g + 1, 10 + 2 * g, 11 + 2 * g]
++        a0 = fx.Vector.filled(8, 0.0, F32)
++        a1 = fx.Vector.filled(8, 0.0, F32)
++        a2 = fx.Vector.filled(8, 0.0, F32)
++        a3 = fx.Vector.filled(8, 0.0, F32)
++        for kq in range(0, 4):
++            A = []
++            SA = []
++            for kk in range_constexpr(5):
++                ks = kq * 5 + kk
++                for tj in range_constexpr(4):
++                    un = (i64(e) * NT13 + i64(tiles[tj])) * KS13 + i64(ks)
++                    wb = e13 + un * U13 + i64(l * 16)
++                    A.append((hx.gload(wb, I32, 4, nt=True), hx.gload(wb + i64(512), I32, 4, nt=True)))
++                    SA.append(hx.gload(s13 + un * S13 + i64((l % 16) * 4), I32, nt=True))
++            for kk in range_constexpr(5):
++                ks = kq * 5 + kk
++                bv = bvec([hx.lload(xr + ks * 128 + c * 32, I32, 4) for c in range(4)])
++                sb = hx.lload(xsr + ks * 4, I32)
++                a0 = wmma_fp4(avec(*A[kk * 4 + 0]), SA[kk * 4 + 0], bv, sb, a0)
++                a1 = wmma_fp4(avec(*A[kk * 4 + 1]), SA[kk * 4 + 1], bv, sb, a1)
++                a2 = wmma_fp4(avec(*A[kk * 4 + 2]), SA[kk * 4 + 2], bv, sb, a2)
++                a3 = wmma_fp4(avec(*A[kk * 4 + 3]), SA[kk * 4 + 3], bv, sb, a3)
++        act0 = [rb(silu(a0[e_]) * a2[e_]) for e_ in range(8)]
++        act1 = [rb(silu(a1[e_]) * a3[e_]) for e_ in range(8)]
++        am = F32(0.0)
++        for e_ in range_constexpr(8):
++            am = fx.max(am, fx.max(abs(act0[e_]), abs(act1[e_])))
++        am = fx.max(am, am.shuffle_xor(16, 32))
++        cd = e8m0_of(am)
++        inv = inv_pow2(cd)
++        w0 = q8words(act0, inv)
++        w1 = q8words(act1, inv)
++        if l % 16 < R:
++            row = gp(fp, "a8") + (i64(u) * D.RMAX + i64(l % 16)) * 256 + i64(g * 32 + (l // 16) * 8)
++            hx.gstore(row, fx.Vector.from_elements(w0, I32))
++            hx.gstore(row + i64(16), fx.Vector.from_elements(w1, I32))
++            if l < 16:
++                hx.gstore(gp(fp, "as") + ((i64(u) * D.RMAX + i64(l)) * 8 + i64(g)) * 4, cd)
++
++
++@ASTRewriter.transform
++def phase_m4(fp, Ly, sm, R, t, b, nctas, rank, tag):
++    w = t // 32
++    l = t % 32
++    mnum = hx.gload(gp(fp, "mnum"), I32)
++    e2 = lp(fp, Ly, "e2")
++    s2 = lp(fp, Ly, "s2")
++    tok = l % 16
++    tr = fx.min(tok, I32(R - 1))
++    for tile in range(b, H // 16, nctas):
++        acc = fx.Vector.filled(8, 0.0, F32)
++        for ug in range(w * 4, mnum, 32):
++            for jj in range_constexpr(4):
++                u = ug + jj
++                ok = u < mnum
++                uc = fx.min(u, mnum - 1)
++                e = hx.gload(gp(fp, "mids") + i64(uc) * 4, I32)
++                wt = ok.select(hx.gload(gp(fp, "mw") + i64(uc * D.RMAX + tr) * 4, F32), F32(0.0))
++                un = i64(e) * (H // 16) + i64(tile)
++                wb = e2 + un * U2
++                lo0 = hx.gload(wb + i64(l * 16), I32, 4, nt=True)
++                hi0 = hx.gload(wb + i64(512 + l * 16), I32, 4, nt=True)
++                lo1 = hx.gload(wb + i64(1024 + (l % 16) * 16), I32, 4, nt=True)
++                sa0 = hx.gload(s2 + un * S2 + i64((l % 16) * 4), I32, nt=True)
++                sa1 = hx.gload(s2 + un * S2 + i64(64 + (l % 16) * 4), I32, nt=True)
++                ar = gp(fp, "a8") + (i64(uc) * D.RMAX + i64(tr)) * 256 + i64((l // 16) * 16)
++                b0 = bvec([hx.gload(ar + i64(c * 32), I32, 4) for c in range(4)])
++                b1 = bvec([hx.gload(ar + i64(128 + c * 32), I32, 4) for c in range(4)])
++                cs = gp(fp, "as") + (i64(uc) * D.RMAX + i64(tr)) * 32
++                cv = hx.gload(cs, I32, 4)
++                c4 = hx.gload(cs + i64(16), I32)
++                sb0 = cv[0] | (cv[1] << 8) | (cv[2] << 16) | (cv[3] << 24)
++                sb1 = c4 | I32(127 << 8) | I32(127 << 16) | I32(127 << 24)
++                z4 = fx.Vector.from_elements([I32(0)] * 4, I32)
++                lo1 = fx.Vector.from_elements([(l < 16).select(lo1[e_], I32(0)) for e_ in range(4)], I32)
++                y = wmma_fp4(avec(lo0, hi0), sa0, b0, sb0, fx.Vector.filled(8, 0.0, F32))
++                y = wmma_fp4(avec(lo1, z4), sa1, b1, sb1, y)
++                acc = acc + y * fx.Vector.from_elements([wt] * 8, F32)
++        wave_partial_store(sm, w, l, acc)
++        reduce_to_payload(sm, t, R)
++        tp_allreduce(fp, sm, t, tile, R, rank, 1, tag, gp(fp, "yb"))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/ple.py b/atom/models/qwen38/mono/gfx1250/kernels/ple.py
+new file mode 100644
+index 000000000..1397de96c
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/ple.py
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""layers.1's PLE (Qwen4ExpPLELayer.forward_with_state) after the n-gram projections, which depend only on the token
++ids and run before the launch (runner: the normed key ``pk`` [R][4 x 2560], the value ``pv`` [R][2560]).
++
++  PA  CTA (row, stream): the pending combine (as the attention hyper-connection's apply_pending), the query norm,
++      the gate (ple_gate: bf16 at every eager rounding point), gv = bf16(gate * value), the conv input
++      gemma_norm(gv, norm_conv)
++  PB  thread (request, channel): the dilated causal conv (K 4, dilation 3, history 9) over the window kept in the PLE
++      conv pool (spec: read at accepted - 1), bf16(silu(bf16(sum))), the window update, then
++      h = bf16(h + bf16(gv + conv))
++"""
++from __future__ import annotations
++
++import math
++
++import flydsl.expr as fx
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import range_constexpr
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.gfx1250.kernels.common import (BF16, F32, I32, csum, gp, i64, meta, rb, rsq, sigmoid,
++                                                            silu, sqrtf)
++from atom.models.qwen38.mono.gfx1250.kernels.hc import inject
++
++H, HCD = D.HID, D.HCD
++
++
++@ASTRewriter.transform
++def phase_pa(fp, sm, t, b, R, dump):
++    if b < R * 4:
++        r = b // 4
++        s = b % 4
++        hsr = gp(fp, "hs") + (i64(r) * HCD + i64(s * H)) * 2
++        inj = inject(hx.gload(gp(fp, "rawm") + i64(r * 4 + s) * 4, F32))
++        yr = gp(fp, "yb") + i64(r) * (H * 2)
++        hv = []
++        ss = F32(0.0)
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            h = rb(hx.gload(hsr + i64(c) * 2, BF16).to(F32) + hx.gload(yr + i64(c) * 2, BF16).to(F32) * inj)
++            hv.append(h)
++            ss = ss + h * h
++        for j in range_constexpr(10):
++            hx.gstore(hsr + i64(t + 256 * j) * 2, hv[j].to(BF16))
++        if dump:
++            dr = gp(fp, "dbg") + (i64(r) * HCD + i64(s * H)) * 2
++            for j in range_constexpr(10):
++                hx.gstore(dr + i64(t + 256 * j) * 2, hv[j].to(BF16))
++        rstd = rsq(csum(ss, t, sm) / F32(H) + F32(D.RMS_EPS))
++        kr = gp(fp, "pk") + (i64(r) * HCD + i64(s * H)) * 2
++        sc = F32(0.0)
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            q = rb(hv[j] * rstd * hx.gload(gp(fp, "pnq") + i64(s * H + c) * 4, F32))
++            sc = sc + rb(hx.gload(kr + i64(c) * 2, BF16).to(F32) * q)
++        score = rb(csum(sc, t, sm))
++        score = rb(score / F32(math.sqrt(H)))
++        mag = rb(fx.max(abs(score), F32(1e-6)))
++        root = rb(sqrtf(mag))
++        sgn = (score > F32(0.0)).select(F32(1.0), (score < F32(0.0)).select(F32(-1.0), F32(0.0)))
++        gate = rb(sigmoid(sgn * root))
++        vr = gp(fp, "pv") + i64(r) * (H * 2)
++        gv = []
++        ss2 = F32(0.0)
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            g = rb(gate * hx.gload(vr + i64(c) * 2, BF16).to(F32))
++            gv.append(g)
++            ss2 = ss2 + g * g
++        rstd2 = rsq(csum(ss2, t, sm) / F32(H) + F32(D.RMS_EPS))
++        gr = gp(fp, "pg") + (i64(r) * HCD + i64(s * H)) * 2
++        nr = gp(fp, "pn") + (i64(r) * HCD + i64(s * H)) * 2
++        for j in range_constexpr(10):
++            c = t + 256 * j
++            hx.gstore(gr + i64(c) * 2, gv[j].to(BF16))
++            hx.gstore(nr + i64(c) * 2, (gv[j] * rstd2 * hx.gload(gp(fp, "pnc") + i64(s * H + c) * 4, F32)).to(BF16))
++
++
++@ASTRewriter.transform
++def phase_pb(fp, B, S, gt):
++    """thread (b, c), c < 10240."""
++    if gt < B * HCD:
++        bq = gt // HCD
++        c = gt % HCD
++        valid = meta(fp, bq, LY.MV_VALID) != 0
++        src = meta(fp, bq, LY.MV_PIN)
++        dst = meta(fp, bq, LY.MV_POUT)
++        off = meta(fp, bq, LY.MV_PACC)
++        has = (meta(fp, bq, LY.MV_PHAS) != 0) & (src >= 0)
++        ok = valid & (dst >= 0)
++        cap = gp(fp, "pcap")
++        pss = gp(fp, "pss")
++        pool = gp(fp, "pcs")
++        srow = pool + (i64(fx.max(src, I32(0))) * pss + i64(c) * cap + i64(off)) * 2
++        old = [has.select(hx.gload(srow + i64(j) * 2, BF16).to(F32), F32(0.0)) for j in range_constexpr(D.PLE_L)]
++        x = [hx.gload(gp(fp, "pn") + (i64(bq * S + j) * HCD + i64(c)) * 2, BF16).to(F32) for j in range_constexpr(S)]
++        wv = [hx.gload(gp(fp, "pcw") + i64(c * 4 + k) * 4, F32) for k in range_constexpr(D.PLE_K)]
++        for tq in range_constexpr(S):
++            acc = F32(0.0)
++            for tap in range_constexpr(D.PLE_K):
++                p = tq - (D.PLE_K - 1 - tap) * D.PLE_DIL
++                v = x[p] if p >= 0 else old[D.PLE_L + p]
++                acc = acc + v * wv[tap]
++            acc = rb(acc)
++            y = rb(silu(acc))
++            y = ok.select(y, F32(0.0))
++            r = bq * S + tq
++            gvv = hx.gload(gp(fp, "pg") + (i64(r) * HCD + i64(c)) * 2, BF16).to(F32)
++            o = rb(gvv + y)
++            ha = gp(fp, "hs") + (i64(r) * HCD + i64(c)) * 2
++            hx.gstore(ha, (hx.gload(ha, BF16).to(F32) + o).to(BF16))
++        if ok:
++            drow = pool + (i64(dst) * pss + i64(c) * cap) * 2
++            for j in range_constexpr(D.PLE_L - 1 + S):
++                v = old[j + 1] if j < D.PLE_L - 1 else x[j - (D.PLE_L - 1)]
++                hx.gstore(drow + i64(j) * 2, v.to(BF16))
++            for j in range(D.PLE_L - 1 + S, cap):
++                hx.gstore(drow + i64(j) * 2, BF16(0.0))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/qsa.py b/atom/models/qwen38/mono/gfx1250/kernels/qsa.py
+new file mode 100644
+index 000000000..ce81de9dc
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/kernels/qsa.py
+@@ -0,0 +1,400 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++# ruff: noqa
++# fmt: off
++"""QSA (the sparse full-attention layers, every 4th) with its indexer, per rank 6 query heads on KV head rank // 2,
++BF16 K / V / index caches, block size 64:
++
++  Q1  partials of [q | gate | k | v | index q | index k] (4224 rows) . xm
++  Q2  wave items: q heads (Gemma norm, neox RoPE on the first 64 dims), the gate, k (norm, RoPE) -> K cache, v ->
++      V cache, index q heads (norm, RoPE), the raw index key -> its cache; every row at its slot_mapping slot
++  Q3  wave a row closing a compress group ((pos + 1) % 4 == 0): bf16 mean of the group's 4 raw keys, k_layernorm,
++      RoPE at the group's first position -> the compressed cache at slot // 4
++  Q4  rows seeing > 512 groups: score[g] = sum_h relu(q_h . k_g) (thread a group; the request's index q in LDS)
++  Q5  CTA a row: the top 512 groups (radix select on the f32 bits, ties to the lower index)
++  Q6  CTA (row, 64-token chunk) over the selected groups' tokens then the uncompressed tail (all tokens when <= 512
++      groups): exp2 softmax partials of the 6 heads
++  Q7  combine, bf16, x sigmoid(gate) -> xo; then o_proj + TP (gdn.out_proj_tp)
++"""
++from __future__ import annotations
++
++import flydsl.expr as fx
++from flydsl._mlir.dialects import llvm
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import gpu, range_constexpr
++
++from atom.models.qwen38.mono.gfx1250.kernels import device as hx
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.gfx1250.kernels.common import (BF16, F32, I32, LOG2E, exp2f, gemv_partials, gp, i64, lp,
++                                                            meta, psum, rb, rsq, sigmoid, wmax, wsum)
++
++H = D.HID
++NP_Q = D.QIN_N
++KC_Q = 8
++O_GATE = D.QIN_Q
++O_K = 2 * D.QIN_Q
++O_V = O_K + D.QD
++O_IQ = O_V + D.QD
++O_IK = O_IQ + D.IH * D.ID
++ITEMS = 19                     # Q2 wave items a row: 6 q heads, 6 gate chunks, k, v, 4 index q heads, index k
++NEG = -3.0e38
++
++
++def i32(x):
++    return fx.Int32(x)
++
++
++def ballot(p):
++    return I32(hx.intrin(hx.i32(), "llvm.amdgcn.ballot.i32", [p]))
++
++
++def mbcnt(m):
++    return I32(hx.intrin(hx.i32(), "llvm.amdgcn.mbcnt.lo", [m, I32(0)]))
++
++
++def popc(m):
++    return I32(hx.intrin(hx.i32(), "llvm.ctpop.i32", [m]))
++
++
++def sched_barrier():
++    """__builtin_amdgcn_sched_barrier(0): nothing is scheduled across (bounds an unrolled loop's live loads)."""
++    hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
++
++
++def latomic_add(off, val):
++    return I32(llvm.AtomicRMWOp(llvm.AtomicBinOp.add, hx.lptr(off), hx._v(I32(val)), llvm.AtomicOrdering.monotonic,
++                                syncscope="workgroup", alignment=4).result)
++
++
++def row_geom(fp, r, S):
++    """(request, its valid flag, the row's cache position, its RoPE position, its cache slot)."""
++    bq = r // S
++    ctx = meta(fp, bq, LY.MV_CTX)
++    pos = ctx - S + r % S
++    rpos = pos + meta(fp, bq, LY.MV_ROPE)
++    slot = meta(fp, bq, LY.MV_SLOT0 + r % S)
++    valid = (meta(fp, bq, LY.MV_VALID) != 0) & (slot >= 0)
++    return bq, valid, pos, rpos, slot
++
++
++def phase_q1(fp, Ly, R, gw, nw, l):
++    gemv_partials(lp(fp, Ly, "qwi"), gp(fp, "xm"), H, gp(fp, "pp"), D.QIN_NT, H // 32, 10, NP_Q, R, gw, nw, l)
++
++
++def gemma(x, n, nw, l, NE):
++    """x (this lane's NE of a head of n dims) RMS-normed x (1 + w) (nw: f32 1 + w), bf16-rounded."""
++    ss = F32(0.0)
++    for e in range(NE):
++        ss = ss + x[e] * x[e]
++    rstd = rsq(wsum(ss) / F32(n) + F32(D.RMS_EPS))
++    wv = hx.gload(nw + i64(l * NE) * 4, F32, NE)
++    return [rb(x[e] * rstd * wv[e]) for e in range(NE)]
++
++
++def rope(x, l, NE, half_lanes, rpos, fp):
++    """neox RoPE on the head's first 64 dims (lanes [0, 2 * half_lanes) hold them, NE a lane): out = bf16(bf16(x cos)
++    + bf16(+-y sin)), cos / sin bf16-rounded tables [pos][32]."""
++    rot = l < 2 * half_lanes
++    lo = l < half_lanes
++    out = []
++    for e in range(NE):
++        y = x[e].shuffle_xor(half_lanes, 32)
++        f = (l % half_lanes) * NE + e
++        ta = i64(fx.max(rpos, I32(0))) * 32 + i64(f)
++        cs = hx.gload(gp(fp, "rcos") + ta * 4, F32)
++        sn = hx.gload(gp(fp, "rsin") + ta * 4, F32)
++        ys = lo.select(F32(0.0) - y, y)
++        out.append(rot.select(rb(rb(x[e] * cs) + rb(ys * sn)), x[e]))
++    return out
++
++
++def vals(fp, R, r, n0, NE):
++    return [rb(psum(gp(fp, "pp"), KC_Q, R, NP_Q, r, n0 + e)) for e in range(NE)]
++
++
++def st_bf16(addr, v):
++    hx.gstore(addr, fx.Vector.from_elements([F32(x).to(BF16) for x in v], BF16))
++
++
++@ASTRewriter.transform
++def phase_q2(fp, Ly, R, S, gw, l):
++    if gw < R * ITEMS:
++        r = gw // ITEMS
++        kind = gw % ITEMS
++        bq, valid, pos, rpos, slot = row_geom(fp, r, S)
++        blk = fx.max(slot, I32(0)) // D.KV_BLOCK
++        so = fx.max(slot, I32(0)) % D.KV_BLOCK
++        if kind < 6:
++            x = vals(fp, R, r, kind * D.QD + l * 8, 8)
++            x = gemma(x, D.QD, lp(fp, Ly, "qqn"), l, 8)
++            x = rope(x, l, 8, 4, rpos, fp)
++            st_bf16(gp(fp, "qb") + i64(r * D.QIN_Q + kind * D.QD + l * 8) * 2, x)
++        if (kind >= 6) & (kind < 12):
++            x = vals(fp, R, r, O_GATE + (kind - 6) * 256 + l * 8, 8)
++            st_bf16(gp(fp, "gt") + i64(r * D.QIN_Q + (kind - 6) * 256 + l * 8) * 2, x)
++        if kind == 12:
++            x = vals(fp, R, r, O_K + l * 8, 8)
++            x = gemma(x, D.QD, lp(fp, Ly, "qkn"), l, 8)
++            x = rope(x, l, 8, 4, rpos, fp)
++            if valid:
++                st_bf16(lp(fp, Ly, "kc") + (i64(blk) * lp(fp, Ly, "kbs") + i64(so * D.QD + l * 8)) * 2, x)
++        if kind == 13:
++            x = vals(fp, R, r, O_V + l * 8, 8)
++            if valid:
++                st_bf16(lp(fp, Ly, "vc") + (i64(blk) * lp(fp, Ly, "vbs") + i64(so * D.QD + l * 8)) * 2, x)
++        if (kind >= 14) & (kind < 18):
++            x = vals(fp, R, r, O_IQ + (kind - 14) * D.ID + l * 4, 4)
++            x = gemma(x, D.ID, lp(fp, Ly, "qiq"), l, 4)
++            x = rope(x, l, 4, 8, rpos, fp)
++            st_bf16(gp(fp, "iq") + i64(r * D.IH * D.ID + (kind - 14) * D.ID + l * 4) * 2, x)
++        if kind == 18:
++            x = vals(fp, R, r, O_IK + l * 4, 4)
++            if valid:
++                st_bf16(lp(fp, Ly, "rk") + (i64(blk) * lp(fp, Ly, "rbs") + i64(so * D.ID + l * 4)) * 2, x)
++
++
++def page(fp, bq, p):
++    """The cache block of request bq's token p."""
++    return fx.max(hx.gload(gp(fp, "btab") + (i64(bq) * LY.BTW + i64(p // D.KV_BLOCK)) * 4, I32), I32(0))
++
++
++@ASTRewriter.transform
++def phase_q3(fp, Ly, R, S, gw, l):
++    if gw < R:
++        r = gw
++        bq, valid, pos, rpos, slot = row_geom(fp, r, S)
++        if valid & ((pos + 1) % D.CRATIO == 0):
++            acc = [F32(0.0)] * 4
++            for c in range_constexpr(D.CRATIO):
++                p = pos - (D.CRATIO - 1) + c
++                ka = lp(fp, Ly, "rk") + (i64(page(fp, bq, p)) * lp(fp, Ly, "rbs") + i64((p % D.KV_BLOCK) * D.ID + l * 4)) * 2
++                kv = hx.gload(ka, BF16, 4)
++                acc = [acc[e] + kv[e].to(F32) for e in range(4)]
++            x = [rb(acc[e] / F32(D.CRATIO)) for e in range(4)]
++            x = gemma(x, D.ID, lp(fp, Ly, "qik"), l, 4)
++            x = rope(x, l, 4, 8, rpos - (D.CRATIO - 1), fp)
++            cs = slot // D.CRATIO
++            cb = cs // (D.KV_BLOCK // D.CRATIO)
++            co = cs % (D.KV_BLOCK // D.CRATIO)
++            st_bf16(lp(fp, Ly, "ck") + (i64(cb) * lp(fp, Ly, "cbs") + i64(co * D.ID + l * 4)) * 2, x)
++
++
++def ngroups(pos):
++    return (pos + 1) // D.CRATIO
++
++
++def ckey_addr(fp, Ly, bq, g):
++    """The compressed key of request bq's group g."""
++    p = g * D.CRATIO
++    return lp(fp, Ly, "ck") + (i64(page(fp, bq, p)) * lp(fp, Ly, "cbs") + i64(((p % D.KV_BLOCK) // D.CRATIO) * D.ID)) * 2
++
++
++IQ_OFF = LY.LDS_X              # f32 [S][4][128]
++
++
++@ASTRewriter.transform
++def phase_q4(fp, Ly, sm, B, S, t, b, nctas):
++    for bq in range_constexpr(B):
++        gmax = ngroups(meta(fp, bq, LY.MV_CTX) - 1)
++        if gmax > D.TOPG:
++            gpu.barrier()
++            for i in range_constexpr(S * D.IH * D.ID // 256):
++                e = i * 256 + t
++                hx.lstore(sm + IQ_OFF + e * 4, hx.gload(gp(fp, "iq") + i64(bq * S * D.IH * D.ID + e) * 2, BF16).to(F32))
++            gpu.barrier()
++            for g in range(b * 256 + t, gmax, nctas * 256):
++                ka = ckey_addr(fp, Ly, bq, g)
++                kv = [hx.gload(ka + i64(c * 16), BF16, 8) for c in range_constexpr(D.ID // 8)]
++                ctx = meta(fp, bq, LY.MV_CTX)
++                tot = F32(0.0)
++                for sh in range(0, S * D.IH):
++                    s = sh // D.IH
++                    h = sh % D.IH
++                    d = F32(0.0)
++                    for c in range_constexpr(D.ID // 8):
++                        q0 = hx.lload(sm + IQ_OFF + (sh * D.ID + c * 8) * 4, F32, 4)
++                        q1 = hx.lload(sm + IQ_OFF + (sh * D.ID + c * 8 + 4) * 4, F32, 4)
++                        for e in range_constexpr(4):
++                            d = d + q0[e] * kv[c][e].to(F32)
++                        for e in range_constexpr(4):
++                            d = d + q1[e] * kv[c][4 + e].to(F32)
++                    tot = (h == 0).select(F32(0.0), tot) + fx.max(d, F32(0.0))
++                    pos = ctx - S + s
++                    if (h == D.IH - 1) & (g < ngroups(pos)) & (ngroups(pos) > D.TOPG):
++                        hx.gstore(gp(fp, "sc") + (i64(bq * S + s) * D.MAXG + i64(g)) * 4, tot)
++
++
++SEL_HIST = LY.LDS_X            # int [256]
++SEL_CNT = SEL_HIST + 1024      # int [256] greater-than counts a thread chunk
++SEL_EQ = SEL_CNT + 1024        # int [256] equal counts
++SEL_RES = SEL_EQ + 1024        # int [4]: digit, count above
++
++
++@ASTRewriter.transform
++def phase_q5(fp, sm, R, S, t, b, nctas):
++    for r in range(b, R, nctas):
++        bq, valid, pos, rpos, slot = row_geom(fp, r, S)
++        G = ngroups(pos)
++        if G > D.TOPG:
++            scr = gp(fp, "sc") + i64(r) * (D.MAXG * 4)
++            prefix = I32(0)
++            mask = I32(0)
++            krem = I32(D.TOPG)
++            for ps in range_constexpr(4):
++                shift = 24 - 8 * ps
++                gpu.barrier()
++                hx.lstore(sm + SEL_HIST + t * 4, I32(0))
++                gpu.barrier()
++                for g in range(t, G, 256):
++                    key = hx.gload(scr + i64(g) * 4, I32)
++                    if (key & mask) == prefix:
++                        latomic_add(sm + SEL_HIST + ((key >> shift) & 255) * 4, 1)
++                gpu.barrier()
++                above = I32(0)
++                for d in range(t + 1, 256):
++                    above = above + hx.lload(sm + SEL_HIST + d * 4, I32)
++                mine = hx.lload(sm + SEL_HIST + t * 4, I32)
++                if (above < krem) & (above + mine >= krem):
++                    hx.lstore(sm + SEL_RES, t)
++                    hx.lstore(sm + SEL_RES + 4, above)
++                gpu.barrier()
++                dg = hx.lload(sm + SEL_RES, I32)
++                prefix = prefix | (dg << shift)
++                mask = mask | (I32(255) << shift)
++                krem = krem - hx.lload(sm + SEL_RES + 4, I32)
++            CH = (G + 255) // 256
++            lo = fx.min(t * CH, G)
++            hi = fx.min(lo + CH, G)
++            ngt = I32(0)
++            neq = I32(0)
++            for g in range(lo, hi):
++                key = hx.gload(scr + i64(g) * 4, I32)
++                ngt = ngt + (key > prefix).select(I32(1), I32(0))
++                neq = neq + (key == prefix).select(I32(1), I32(0))
++            hx.lstore(sm + SEL_CNT + t * 4, ngt)
++            hx.lstore(sm + SEL_EQ + t * 4, neq)
++            gpu.barrier()
++            bgt = I32(0)
++            beq = I32(0)
++            for u in range(0, t):
++                bgt = bgt + hx.lload(sm + SEL_CNT + u * 4, I32)
++                beq = beq + hx.lload(sm + SEL_EQ + u * 4, I32)
++            tgt = D.TOPG - krem
++            sel = gp(fp, "sel") + i64(r) * (D.TOPG * 4)
++            for g in range(lo, hi):
++                key = hx.gload(scr + i64(g) * 4, I32)
++                if key > prefix:
++                    hx.gstore(sel + i64(bgt) * 4, g)
++                if (key == prefix) & (beq < krem):
++                    hx.gstore(sel + i64(tgt + beq) * 4, g)
++                bgt = bgt + (key > prefix).select(I32(1), I32(0))
++                beq = beq + (key == prefix).select(I32(1), I32(0))
++
++
++def ntok(pos, valid):
++    G = ngroups(pos)
++    NS = fx.min(G, I32(D.TOPG))
++    return valid.select(NS * D.CRATIO + pos + 1 - G * D.CRATIO, I32(0)), G, NS
++
++
++AQ_OFF = LY.LDS_X                      # f32 [6][256] q * scale * log2e (bf16-rounded)
++AT_OFF = AQ_OFF + D.QH * D.QD * 4      # int [64] token block, [64] in-block row (-1: none)
++AS_OFF = AT_OFF + 2 * 64 * 4           # f32 [6][64] scores, then bf16-rounded probabilities
++AP_OFF = AS_OFF + D.QH * 64 * 4        # f32 [64][8] bf16-rounded probabilities, token-major (heads 6, 7 unused)
++AM_OFF = AP_OFF + 64 * 8 * 4           # f32 [6][2] max, sum
++
++
++@ASTRewriter.transform
++def phase_q6(fp, Ly, sm, R, S, t, b, nctas, qscale):
++    for u in range(b, R * D.NCH, nctas):
++        r = u // D.NCH
++        ch = u % D.NCH
++        bq, valid, pos, rpos, slot = row_geom(fp, r, S)
++        n, G, NS = ntok(pos, valid)
++        if ch * D.CHUNK < n:
++            gpu.barrier()
++            for h in range_constexpr(D.QH):
++                q = hx.gload(gp(fp, "qb") + i64(r * D.QIN_Q + h * D.QD + t) * 2, BF16).to(F32)
++                hx.lstore(sm + AQ_OFF + (h * D.QD + t) * 4, rb(q * F32(qscale * LOG2E)))
++            if t < D.CHUNK:
++                i = ch * D.CHUNK + t
++                j = fx.min(i // D.CRATIO, I32(D.TOPG - 1))
++                sg = hx.gload(gp(fp, "sel") + (i64(r) * D.TOPG + i64(j)) * 4, I32)
++                grp = (G > D.TOPG).select(sg, j)
++                tok = (i < NS * D.CRATIO).select(grp * D.CRATIO + i % D.CRATIO, G * D.CRATIO + i - NS * D.CRATIO)
++                tok = fx.max(fx.min(tok, pos), I32(0))
++                hx.lstore(sm + AT_OFF + t * 4, page(fp, bq, tok))
++                hx.lstore(sm + AT_OFF + (64 + t) * 4, (i < n).select(tok % D.KV_BLOCK, I32(-1)))
++            gpu.barrier()
++            tt = t // 4
++            pp = t % 4
++            kblk = hx.lload(sm + AT_OFF + tt * 4, I32)
++            krow = hx.lload(sm + AT_OFF + (64 + tt) * 4, I32)
++            ka = lp(fp, Ly, "kc") + (i64(kblk) * lp(fp, Ly, "kbs") + i64(fx.max(krow, I32(0)) * D.QD + pp * 64)) * 2
++            kv = [hx.gload(ka + i64(c * 16), BF16, 8) for c in range_constexpr(8)]
++            k = [kv[c][e].to(F32) for c in range(8) for e in range(8)]
++            for h in range_constexpr(D.QH):
++                d = F32(0.0)
++                for c in range_constexpr(16):
++                    qv = hx.lload(sm + AQ_OFF + (h * D.QD + pp * 64 + c * 4) * 4, F32, 4)
++                    for e in range_constexpr(4):
++                        d = d + qv[e] * k[c * 4 + e]
++                d = d + d.shuffle_xor(1, 32)
++                d = d + d.shuffle_xor(2, 32)
++                if pp == 0:
++                    hx.lstore(sm + AS_OFF + (h * 64 + tt) * 4, (krow >= 0).select(d, F32(NEG)))
++            gpu.barrier()
++            w = t // 32
++            l = t % 32
++            if w < D.QH:
++                s0 = hx.lload(sm + AS_OFF + (w * 64 + l) * 4, F32)
++                s1 = hx.lload(sm + AS_OFF + (w * 64 + 32 + l) * 4, F32)
++                m = wmax(fx.max(s0, s1))
++                p0 = (s0 > F32(NEG)).select(exp2f(s0 - m), F32(0.0))
++                p1 = (s1 > F32(NEG)).select(exp2f(s1 - m), F32(0.0))
++                ls = wsum(p0 + p1)
++                hx.lstore(sm + AP_OFF + (l * 8 + w) * 4, rb(p0))
++                hx.lstore(sm + AP_OFF + ((32 + l) * 8 + w) * 4, rb(p1))
++                if l == 0:
++                    hx.lstore(sm + AM_OFF + w * 8, m)
++                    hx.lstore(sm + AM_OFF + w * 8 + 4, ls)
++            gpu.barrier()
++            acc = fx.Vector.filled(8, 0.0, F32)
++            for tq in range(0, D.CHUNK):
++                vrow = hx.lload(sm + AT_OFF + (64 + tq) * 4, I32)
++                vb = hx.lload(sm + AT_OFF + tq * 4, I32)
++                va = lp(fp, Ly, "vc") + (i64(vb) * lp(fp, Ly, "vbs") + i64(fx.max(vrow, I32(0)) * D.QD + t)) * 2
++                v = (vrow >= 0).select(hx.gload(va, BF16).to(F32), F32(0.0))
++                acc = acc + hx.lload(sm + AP_OFF + tq * 32, F32, 8) * fx.Vector.from_elements([v] * 8, F32)
++            ab = gp(fp, "ap") + ((i64(r) * D.NCH + i64(ch)) * D.QH) * (D.QD * 4)
++            for h in range_constexpr(D.QH):
++                hx.gstore(ab + i64(h * D.QD + t) * 4, acc[h])
++            if t < D.QH:
++                ml = hx.lload(sm + AM_OFF + t * 8, F32, 2)
++                hx.gstore(gp(fp, "aml") + (((i64(r) * D.NCH + i64(ch)) * D.QH) + i64(t)) * 8, ml)
++
++
++@ASTRewriter.transform
++def phase_q7(fp, R, S, gt, nthreads):
++    for i in range(gt, R * D.QH * D.QD, nthreads):
++        r = i // (D.QH * D.QD)
++        h = (i // D.QD) % D.QH
++        d = i % D.QD
++        bq, valid, pos, rpos, slot = row_geom(fp, r, S)
++        n, G, NS = ntok(pos, valid)
++        nch = (n + D.CHUNK - 1) // D.CHUNK
++        mb = gp(fp, "aml") + (i64(r) * D.NCH * D.QH + i64(h)) * 8
++        M = F32(NEG)
++        for c in range(0, nch):
++            M = fx.max(M, hx.gload(mb + i64(c) * (D.QH * 8), F32))
++        L = F32(0.0)
++        acc = F32(0.0)
++        for c in range(0, nch):
++            ml = hx.gload(mb + i64(c) * (D.QH * 8), F32, 2)
++            sc = exp2f(ml[0] - M)
++            L = L + ml[1] * sc
++            acc = acc + hx.gload(gp(fp, "ap") + (((i64(r) * D.NCH + i64(c)) * D.QH + i64(h)) * D.QD + i64(d)) * 4, F32) * sc
++        o = rb((L > F32(0.0)).select(acc / L, F32(0.0)))
++        g = hx.gload(gp(fp, "gt") + i64(r * D.QIN_Q + h * D.QD + d) * 2, BF16).to(F32)
++        hx.gstore(gp(fp, "xo") + i64(r * D.QIN_Q + h * D.QD + d) * 2, (o * sigmoid(g)).to(BF16))
+diff --git a/atom/models/qwen38/mono/gfx1250/kernels/step.py b/atom/models/qwen38/mono/gfx1250/kernels/step.py
+index 044dafb3d..80f79ee0a 100644
+--- a/atom/models/qwen38/mono/gfx1250/kernels/step.py
++++ b/atom/models/qwen38/mono/gfx1250/kernels/step.py
+@@ -1,109 +1,173 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ # ruff: noqa
+-"""The Qwen3.8-Flash-Next decode step as one persistent FlyDSL kernel (gfx1250, TP4).
+-
+-WIP ORCHESTRATION SKELETON. ``READY = False`` keeps the deployment on the portable
+-qwen4_exp path (config._step_kernel_ready gates on this flag, not file existence).
+-Flip ``READY = True`` only once every stage passes ATOM_MONO_CHECK vs the portable
+-forward. The per-stage WMMA device math (the ``stage_*`` calls below) is the
+-remaining kernel work; this module fixes the *orchestration*: CTA roles, the
+-48-layer walk with per-layer-kind dispatch, the fence-free handoff sequence
+-(layout.py slots), the tail, and the MTP draft -- mirroring
+-deepseek_v41/mono/gfx1250/kernels/step.py.
+-
+-Step outline (one persistent launch of D.CTAS CTAs, per rank, double-buffered by
+-step parity):
+-  target entry  input-id embedding -> block state (R=HC hyper-connection copies) ->
+-                layer 0 attention front
+-  48 layers     by LAYER_TYPES[Ly]:
+-                  GDN  : stage_gdn_inproj -> stage_gdn_conv -> stage_gdn_recur ->
+-                         stage_out_proj
+-                  QSA  : stage_qsa_qkv -> stage_qk_rmsnorm_quant ->
+-                         stage_index_qk -> stage_index_score -> stage_select ->
+-                         stage_sparse_gqa -> stage_out_proj
+-                then shared: stage_hc_attn -> tp_allreduce(y1) -> stage_front ->
+-                         stage_moe_router -> stage_moe_ug -> stage_moe_down ->
+-                         stage_moe_combine -> stage_hc_mlp -> tp_allreduce(y2) ->
+-                         next layer front
+-  target tail   stage_head -> sampling -> MTP verify (tail)
+-  draft         MTP (NEXTN) layer with the draft shape -> draft head
++# fmt: off
++"""The Qwen3.8-Flash-Next verify step as ONE persistent FlyDSL launch: every CTA runs the 48 decoder layers (36 GDN +
++12 QSA, layers.1 with the PLE) and the final pending combine, the phases separated by device-wide handoffs, the two
++TP all-reduces a layer exchanged directly between the ranks' kernels.
++
++In:  ``hs`` the embedding rows x 4 streams, ``meta`` / ``btab`` the step metadata, ``pk`` / ``pv`` the PLE n-gram
++projections (runner). Out: ``hs`` the final streams [R][4][2560] (Qwen4ExpModel.forward with return_hc_state).
++ATOM's caches and pools are read and written in place: the GDN conv / SSM pools, the QSA K / V / index caches, the PLE
++conv pool.
++
++Per layer (counter slots): the attention hyper-connection (A B C D), the sub-layer (GDN: E F1 F2 F3 G, QSA: Q1 .. Q8),
++the MLP hyper-connection (A B C D), the MoE (M1 M2 M3 M4). The TP tag of an exchange is epoch * 256 + 2 * layer +
++which + 1: every step's words differ from the previous step's (the epoch, ``ep``, advances once a step).
+ """
+-
+ from __future__ import annotations
+ 
+-READY = False  # flip True only after per-stage ATOM_MONO_CHECK passes
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl.expr.typing import Int64
+ 
+ from atom.models.qwen38.mono.gfx1250.kernels import device as hx
+ from atom.models.qwen38.mono.gfx1250.kernels import dims as D
+ from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
+-
+-
+-def _not_impl(name):
+-    raise NotImplementedError(
+-        f"gfx1250 Qwen mono stage '{name}' not implemented; see FUSED_DECODE_GFX1250_DESIGN.md"
+-    )
+-
+-
+-# --- stage device functions (WMMA math TODO; interfaces are the contract) ---
+-# GDN (linear-attention) layer stages
+-def stage_gdn_inproj(ctx, Ly):  _not_impl("gdn_inproj")   # in_proj qkv/z/b/a -> LY.GDN_INPROJ
+-def stage_gdn_conv(ctx, Ly):    _not_impl("gdn_conv")     # short causal conv  -> LY.GDN_CONV
+-def stage_gdn_recur(ctx, Ly):   _not_impl("gdn_recur")    # gated-delta recurrence (ReplaySSM) -> LY.GDN_RECUR
+-
+-# QSA (sparse full-attention) layer stages
+-def stage_qsa_qkv(ctx, Ly):            _not_impl("qsa_qkv")            # -> LY.QSA_QKV
+-def stage_qk_rmsnorm_quant(ctx, Ly):   _not_impl("qk_rmsnorm_quant")  # -> LY.QSA_QKNORM (reuse aiter fused_qk_rmsnorm_group_quant layout)
+-def stage_index_qk(ctx, Ly):           _not_impl("index_qk")          # -> LY.IDX_QK
+-def stage_index_score(ctx, Ly):        _not_impl("index_score")       # OPUS mqa_logits -> LY.IDX_SCORE
+-def stage_select(ctx, Ly, p):          _not_impl("select")            # top-k pass p -> LY.IDX_SELECT0 + 4*p
+-def stage_sparse_gqa(ctx, Ly):         _not_impl("sparse_gqa")        # adapt qsa_gfx1250 WMMA -> LY.QSA_ATTN
+-
+-# shared stages (both layer kinds)
+-def stage_out_proj(ctx, Ly):      _not_impl("out_proj")       # -> LY.OUT_PROJ
+-def stage_hc_attn(ctx, Ly):       _not_impl("hc_attn")        # attn hyper-connection -> LY.HC_ATTN
+-def tp_allreduce(ctx, Ly, which): _not_impl("tp_allreduce")   # TP4 cross-rank reduce (fence-free exchange) -> LY.TP1_DONE / TP2_DONE
+-def stage_front(ctx, Ly):         _not_impl("front")          # FFN front -> LY.FRONT
+-def stage_moe_router(ctx, Ly):    _not_impl("moe_router")     # top-10 router -> LY.MOE_ROUTER
+-def stage_moe_ug(ctx, Ly):        _not_impl("moe_ug")         # routed+shared gate/up (grouped_gemm_a8w4_tdm_gfx1250) -> LY.MOE_UG
+-def stage_moe_down(ctx, Ly):      _not_impl("moe_down")       # down proj -> LY.MOE_DOWN
+-def stage_moe_combine(ctx, Ly):   _not_impl("moe_combine")    # weighted combine -> LY.MOE_COMBINE
+-def stage_hc_mlp(ctx, Ly):        _not_impl("hc_mlp")         # mlp hyper-connection -> LY.HC_MLP
+-def stage_ple(ctx):               _not_impl("ple")            # PLE n-gram embedding (layer D.PLE_LAYER_IDS)
+-
+-# tail + draft
+-def stage_head(ctx):              _not_impl("head")           # logits over VR vocab rows
+-def stage_sample_verify(ctx):     _not_impl("sample_verify")  # 4-row MTP verify + sampling
+-def stage_mtp_draft(ctx):         _not_impl("mtp_draft")      # NEXTN draft layer (DRAFT_LAYERS)
+-
+-
+-def _layer_body(ctx, Ly):
+-    """One target layer's stage sequence, dispatched by layer kind (GDN vs QSA)."""
+-    if D.LAYER_TYPES[Ly] == "gdn":
+-        stage_gdn_inproj(ctx, Ly); stage_gdn_conv(ctx, Ly); stage_gdn_recur(ctx, Ly)
+-    else:  # QSA
+-        stage_qsa_qkv(ctx, Ly); stage_qk_rmsnorm_quant(ctx, Ly)
+-        stage_index_qk(ctx, Ly); stage_index_score(ctx, Ly)
+-        for p in range(LY.IDX_SELECT_PASSES):
+-            stage_select(ctx, Ly, p)
+-        stage_sparse_gqa(ctx, Ly)
+-    stage_out_proj(ctx, Ly); stage_hc_attn(ctx, Ly)
+-    tp_allreduce(ctx, Ly, which=1)
+-    stage_front(ctx, Ly); stage_moe_router(ctx, Ly); stage_moe_ug(ctx, Ly)
+-    stage_moe_down(ctx, Ly); stage_moe_combine(ctx, Ly); stage_hc_mlp(ctx, Ly)
+-    tp_allreduce(ctx, Ly, which=2)
+-
+-
+-def step_program(ctx):
+-    """The persistent step: target entry -> 48 layers -> tail -> MTP draft.
+-
+-    ``ctx`` carries the kernel args (weight/kv/handoff/table pointers), the CTA's
+-    role (front / TP / tail), and the step-parity epoch. Handoffs between stages
+-    use hx.handoff/hx.wait_count on the layout.py counters (fence-free, device
+-    scope); the 48 layers reuse one copy of _layer_body (host-filled per-layer
+-    weight tables select the layer).
+-    """
+-    _not_impl("step_program (orchestration body)")
+-    for Ly in range(D.LAYERS):
+-        _layer_body(ctx, Ly)
+-    stage_head(ctx); stage_sample_verify(ctx); stage_mtp_draft(ctx)
++from atom.models.qwen38.mono.gfx1250.kernels import gdn as GD
++from atom.models.qwen38.mono.gfx1250.kernels import hc as HC
++from atom.models.qwen38.mono.gfx1250.kernels import moe as MO
++from atom.models.qwen38.mono.gfx1250.kernels import ple as PL
++from atom.models.qwen38.mono.gfx1250.kernels import qsa as QS
++from atom.models.qwen38.mono.gfx1250.kernels.common import gp, handoff, i64, lp, meta
++from flydsl.compiler.ast_rewriter import ASTRewriter
++
++READY = True
++
++
++# Each phase call reads the thread / CTA index afresh through opaque asm (the call's own values): an index-derived value
++# is otherwise loop-invariant, hoisted out of the layer loop and held across every phase.
++def T():
++    return hx.opaque_v(fx.thread_idx.x)
++
++
++def C():
++    return hx.opaque_s(fx.block_idx.x)
++
++
++def L():
++    return T() % 32
++
++
++def GW():
++    return C() * 8 + T() // 32
++
++
++def GT():
++    return C() * 256 + T()
++
++
++@ASTRewriter.transform
++def epoch_end(fp, ep, t, b):
++    if (b == 0) & (t == 0):
++        hx.gstore(gp(fp, "ep"), ep + 1)
++
++
++@ASTRewriter.transform
++def dump_final(fp, R, gt, nthreads, dump):
++    if dump:
++        for i in range(gt, R * D.HCD // 8, nthreads):
++            v = hx.gload(gp(fp, "hs") + i64(i) * 16, fx.Int32, 4)
++            hx.gstore(gp(fp, "dbg") + (i64(D.LAYERS - 1) * (D.RMAX * D.HCD) + i64(i) * 8) * 2, v)
++
++
++def min_ctas(B, S):
++    """The fewest CTAs a step of B requests x S rows runs on: the phases with one thread / wave / CTA an item."""
++    R = B * S
++    return max(R * 4, -(-B * D.HCD // 256), -(-B * D.GIN_N // 256), -(-R * D.HC_N // 256), -(-R * QS.ITEMS // 8),
++               -(-R * D.GV // 8), -(-R * (D.HID // 128) // 256))
++
++
++def build(B, S, rank, CTAS, GL, NL=D.LAYERS, sources=""):
++    """The step launcher for B requests of S rows (R = B S <= 16) on TP rank ``rank`` with CTAS persistent CTAs; GL the
++    GDN conv pool's state rows (S + 2). NL < 48: a bring-up build of the first NL layers. Every parameter reaches the
++    FlyDSL JIT key through ``keyed``."""
++    R = B * S
++    assert 0 < R <= D.RMAX and S <= D.SMAX and GL == S + 2 and B <= D.MAX_REQ and min_ctas(B, S) <= CTAS <= 256
++    keyed = (("B", B), ("S", S), ("rank", rank), ("CTAS", CTAS), ("GL", GL), ("NL", NL), ("sources", sources))
++    NW = CTAS * 8
++    NT = CTAS * 256
++    QSCALE = D.QD ** -0.5
++
++    @flyc.kernel(known_block_size=[D.THREADS, 1, 1])
++    def body(fp: Int64, cnt: Int64):
++        _ = keyed
++        sm = hx.lds_base()
++        hx.timeout_counter(gp(fp, "cyc"))
++        ep = hx.gload(gp(fp, "ep"), fx.Int32)
++        dump = meta(fp, 0, LY.MV_DBG) != 0
++        for Ly in range(0, NL):
++            isq = (Ly + 1) % 4 == 0
++            # the attention hyper-connection (layers.1: the PLE first, the pending combined there)
++            if Ly == D.PLE_LAYER:
++                PL.phase_pa(fp, sm, T(), C(), R, dump)
++                handoff(fp, cnt, Ly, 28, T(), CTAS)
++                PL.phase_pb(fp, B, S, GT())
++                handoff(fp, cnt, Ly, 29, T(), CTAS)
++                HC.phase_a(fp, sm, T(), C(), R, lp(fp, Ly, "anw"), Ly < 0, "rawm", Ly - 1, Ly < 0)
++            else:
++                HC.phase_a(fp, sm, T(), C(), R, lp(fp, Ly, "anw"), Ly > 0, "rawm", Ly - 1, dump & (Ly > 0))
++            handoff(fp, cnt, Ly, 0, T(), CTAS)
++            HC.phase_b(fp, lp(fp, Ly, "awc"), R, GW(), NW, L())
++            handoff(fp, cnt, Ly, 1, T(), CTAS)
++            HC.phase_c(fp, R, GT(), "rawa")
++            handoff(fp, cnt, Ly, 2, T(), CTAS)
++            HC.phase_d(fp, lp(fp, Ly, "awu"), R, GW(), NW, L())
++            handoff(fp, cnt, Ly, 3, T(), CTAS)
++            tag1 = ep * 256 + Ly * 2 + 1
++            if isq:
++                QS.phase_q1(fp, Ly, R, GW(), NW, L())
++                handoff(fp, cnt, Ly, 4, T(), CTAS)
++                QS.phase_q2(fp, Ly, R, S, GW(), L())
++                handoff(fp, cnt, Ly, 5, T(), CTAS)
++                QS.phase_q3(fp, Ly, R, S, GW(), L())
++                handoff(fp, cnt, Ly, 6, T(), CTAS)
++                QS.phase_q4(fp, Ly, sm, B, S, T(), C(), CTAS)
++                handoff(fp, cnt, Ly, 7, T(), CTAS)
++                QS.phase_q5(fp, sm, R, S, T(), C(), CTAS)
++                handoff(fp, cnt, Ly, 8, T(), CTAS)
++                QS.phase_q6(fp, Ly, sm, R, S, T(), C(), CTAS, QSCALE)
++                handoff(fp, cnt, Ly, 9, T(), CTAS)
++                QS.phase_q7(fp, R, S, GT(), NT)
++                handoff(fp, cnt, Ly, 10, T(), CTAS)
++                GD.out_proj_tp(fp, lp(fp, Ly, "qwo"), D.QIN_Q // 32, sm, T(), C(), R, rank, 0, tag1, CTAS)
++            else:
++                GD.phase_e(fp, Ly, R, GW(), NW, L())
++                handoff(fp, cnt, Ly, 4, T(), CTAS)
++                GD.phase_f1(fp, Ly, B, S, GL, GT())
++                handoff(fp, cnt, Ly, 5, T(), CTAS)
++                GD.phase_f2(fp, Ly, sm, B, S, T(), C(), CTAS)
++                handoff(fp, cnt, Ly, 6, T(), CTAS)
++                GD.phase_f3(fp, Ly, R, GW(), L())
++                handoff(fp, cnt, Ly, 7, T(), CTAS)
++                GD.out_proj_tp(fp, lp(fp, Ly, "gwo"), D.GZ // 32, sm, T(), C(), R, rank, 0, tag1, CTAS)
++            handoff(fp, cnt, Ly, 11, T(), CTAS)
++            # the MLP hyper-connection on (attention output, its inject logits)
++            HC.phase_a(fp, sm, T(), C(), R, lp(fp, Ly, "mnw"), Ly >= 0, "rawa", Ly, Ly < 0)
++            handoff(fp, cnt, Ly, 12, T(), CTAS)
++            HC.phase_b(fp, lp(fp, Ly, "mwc"), R, GW(), NW, L())
++            handoff(fp, cnt, Ly, 13, T(), CTAS)
++            HC.phase_c(fp, R, GT(), "rawm")
++            handoff(fp, cnt, Ly, 14, T(), CTAS)
++            HC.phase_d(fp, lp(fp, Ly, "mwu"), R, GW(), NW, L())
++            handoff(fp, cnt, Ly, 15, T(), CTAS)
++            MO.phase_m1(fp, Ly, R, GW(), NW, GT(), L())
++            handoff(fp, cnt, Ly, 16, T(), CTAS)
++            MO.phase_m2(fp, sm, R, T(), C())
++            handoff(fp, cnt, Ly, 17, T(), CTAS)
++            MO.phase_m3(fp, Ly, sm, R, T(), C(), CTAS, L())
++            handoff(fp, cnt, Ly, 18, T(), CTAS)
++            MO.phase_m4(fp, Ly, sm, R, T(), C(), CTAS, rank, ep * 256 + Ly * 2 + 2)
++            handoff(fp, cnt, Ly, 19, T(), CTAS)
++        HC.apply_pending(fp, R, GT(), NT, "rawm")
++        handoff(fp, cnt, D.LAYERS, 0, T(), CTAS)
++        dump_final(fp, R, GT(), NT, dump)
++        epoch_end(fp, ep, T(), C())
++        hx.timeout_counter(None)
++
++    @flyc.jit
++    def launch(fp: Int64, cnt: Int64, stream: fx.Stream = fx.Stream(None)):
++        _ = keyed
++        body(fp, cnt).launch(grid=(CTAS,), block=(D.THREADS,), smem=LY.SMEM, stream=stream)
++
++    return launch
+diff --git a/atom/models/qwen38/mono/gfx1250/runner.py b/atom/models/qwen38/mono/gfx1250/runner.py
+new file mode 100644
+index 000000000..e3ed832e6
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/runner.py
+@@ -0,0 +1,357 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""The gfx1250 Qwen3.8 single-launch step's runner: the target's 48 decoder layers of a served MTP verify step as one
++persistent FlyDSL launch (``kernels.step``), every other step on ATOM's model.
++
++Construction (collective over the TP group): this rank's packed weights (``weights.load_rank``), the scratch
++(``layout.SCRATCH``), the handoff counters, the peer receive buffers (``SymmetricPeerBuffer``) and one build a served
++batch, compiled now (``compile_only``), admitted on this device and agreed by every rank. The pointer table's ATOM
++pools (GDN conv / state pools, QSA caches, the PLE conv pool) are bound on the first step that sees them; a graph
++capture binds through a pinned staging copy.
++
++A served step (``step_meta``: a verify step of B in ``config.batches`` requests x S rows, the classic GDN verify, PLE
++metadata without checkpoints): the step metadata words and block table into the scratch, the embedding rows x 4
++streams into ``hs``, layers.1's PLE prelude (ATOM's n-gram state advance, embedding, key / value projections, key norm)
++into ``pk`` / ``pv``, the counters zeroed, the launch; it returns the final streams [rows, 4, 2560] (the model's output
++under MTP). Every op is graph-capturable.
++
++``ATOM_MONO_CHECK=1`` (eager only): each served step also runs ATOM's model on the same inputs from the same state (the
++slots the step writes are restored between), logs the streams' difference and serves ATOM's result.
++"""
++
++import logging
++import time
++
++import torch
++from aiter.dist.parallel_state import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    get_tp_group,
++)
++
++from atom.distributed.group_agreement import group_agree
++from atom.model_loader.weight_utils import local_model_dir
++from atom.models.qwen38.mono.gfx1250 import weights as W
++from atom.models.qwen38.mono.gfx1250.config import batches, spec_rows
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++from atom.models.qwen38.mono.gfx1250.kernels import layout as LY
++from atom.models.qwen38.mono.kernels.rope import rope_cos_sin
++from atom.mono.plan.build_key import source_digest
++from atom.mono.runtime.code_objects import launcher_code_objects
++from atom.mono.runtime.compile import compile_only
++from atom.mono.runtime.consensus import MonoUnsupported
++from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
++from atom.utils import envs
++from atom.utils.forward_context import get_forward_context
++
++logger = logging.getLogger("atom")
++
++SOURCES = source_digest("models/qwen38/mono/gfx1250/kernels")
++ROPE_ROWS = 262144 + 64
++
++
++def _qsa_module(layer):
++    return next(m for m in layer.self_attn.modules() if hasattr(m, "bind_caches") and hasattr(m, "k_cache"))
++
++
++def _need(ok: bool, why: str) -> None:
++    if not ok:
++        raise MonoUnsupported(why)
++
++
++class Gfx1250Runner:
++    def __init__(self, model, atom_config, checkpoint: str, metadata_builder=None):
++        _need(get_tensor_model_parallel_world_size() == D.TP, f"TP {get_tensor_model_parallel_world_size()}")
++        _need(not getattr(metadata_builder, "replayssm", False), "ReplaySSM GDN verify")
++        self.model, self.inner = model, model.model
++        self.rank = get_tensor_model_parallel_rank()
++        self.device = torch.device("cuda", torch.cuda.current_device())
++        self.S = spec_rows(atom_config)
++        self.batches = batches(atom_config)
++        _need(self.S is not None and self.batches, f"MTP verify rows {self.S}")
++        props = torch.cuda.get_device_properties(self.device)
++        self.ctas = min(256, int(props.multi_processor_count))
++        from atom.models.qwen38.mono.gfx1250.kernels import step as ST
++
++        self.ST = ST
++        need = max(ST.min_ctas(b, self.S) for b in self.batches)
++        _need(self.ctas >= need, f"{props.multi_processor_count} CUs, the step needs {need} resident CTAs")
++        self.check = bool(envs.ATOM_MONO_CHECK)
++
++        t0 = time.perf_counter()
++        self.w, ple = W.load_rank(local_model_dir(checkpoint), self.rank, self.device,
++                                  log=lambda i: logger.debug("Qwen gfx1250 mono: layer %d packed", i))  # fmt: skip
++        logger.info("Qwen gfx1250 mono: weights packed in %.0f s (rank %d, %.1f GB)", time.perf_counter() - t0,
++                    self.rank, sum(t.numel() * t.element_size() for l in self.w for t in l.values()) / 2**30)  # fmt: skip
++        self.scratch = {n: torch.zeros(b, dtype=torch.uint8, device=self.device) for n, b in LY.SCRATCH.items()}
++        self.cnt = torch.zeros((D.LAYERS + 1) * LY.CNT_LAYER, dtype=torch.int32, device=self.device)
++        self.peer = SymmetricPeerBuffer(
++            LY.RECV_BYTES, rank=self.rank, npes=D.TP, group=get_tp_group().cpu_group, fine_grained=True
++        )
++        self.recv = [int(a) for a in self.peer.addresses.tolist()]
++        # f32 copies of ATOM's bf16 cos / sin cache (its first half: neox, the 64 rotary dims of both head kinds)
++        cos, sin = rope_cos_sin(torch.arange(ROPE_ROWS, device=self.device), D.QROT, self._rope_theta())
++        self.rope = tuple(t[:, : D.QROT // 2].float().contiguous() for t in (cos, sin))
++        self.static = dict(ple)
++        self.meta = self.scratch["meta"].view(torch.int32).view(D.MAX_REQ, 32)
++        self.btab = self.scratch["btab"].view(torch.int32).view(D.MAX_REQ, LY.BTW)
++        self.hs = self.scratch["hs"].view(torch.bfloat16).view(D.RMAX, D.HCD)
++        self.pk = self.scratch["pk"].view(torch.bfloat16).view(D.RMAX, D.HCD)
++        self.pv = self.scratch["pv"].view(torch.bfloat16).view(D.RMAX, D.HID)
++        self.fp = torch.zeros(len(LY.GPTRS) + D.LAYERS * len(LY.LKEYS), dtype=torch.int64, device=self.device)
++        self._fp_host = torch.zeros(self.fp.numel(), dtype=torch.int64, pin_memory=True)
++        self._fp_key = None
++        self._cyc_host = torch.zeros(2, dtype=torch.int32, pin_memory=True)
++        self._cyc_ev = None
++        self._gdn, self._qsa = {}, {}
++        for i, layer in enumerate(self.inner.layers):
++            la = getattr(layer, "linear_attn", None)
++            if la is not None:
++                self._gdn[i] = int(la.attn.layer_num)
++            elif getattr(layer, "self_attn", None) is not None:
++                self._qsa[i] = _qsa_module(layer)
++        _need(sorted(self._qsa) == list(D.QSA_LAYERS), f"QSA layers {sorted(self._qsa)}")
++        self.ple_mod = self.inner.layers[D.PLE_LAYER].ple
++        _need(self.ple_mod is not None, "no PLE module on layers.1")
++        self._fill_static()
++
++        self.launchers = {}
++        t0 = time.perf_counter()
++        for b in self.batches:
++            self._build(b)
++        logger.info("Qwen gfx1250 mono: S %d, batches %s on %d CTAs, built in %.1f s (rank %d)", self.S,
++                    self.batches, self.ctas, time.perf_counter() - t0, self.rank)  # fmt: skip
++
++    # ------------------------------------------------------------------ construction
++    def _rope_theta(self) -> float:
++        rp = getattr(self.inner.config, "rope_parameters", None) or {}
++        return float(rp.get("rope_theta", 10000.0))
++
++    def _build(self, b: int) -> None:
++        ln = self.ST.build(b, self.S, self.rank, self.ctas, self.S + 2, sources=SOURCES)
++        # compiled (JIT or disk cache) before any launch, then every rank waits: the kernel's cross-rank polls give up
++        # after ~2 s, and a rank still compiling would make its peers' first launch time out
++        with compile_only():
++            ln(self.fp.data_ptr(), self.cnt.data_ptr(), stream=torch.cuda.current_stream())
++        why = self._admission(ln)
++        if not group_agree(why is None, get_tp_group().cpu_group):
++            raise MonoUnsupported(why or "another rank's device cannot run the step")
++        torch.distributed.barrier(group=get_tp_group().cpu_group)
++        self.launchers[b] = ln
++
++    def _admission(self, ln) -> str | None:
++        from atom.models.deepseek_v41.mono.gfx1250.config import admission_refusal
++        from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
++
++        props = torch.cuda.get_device_properties(self.device)
++        binaries = [(elf, entry_symbol(elf), self.ctas, D.THREADS, LY.SMEM, 1) for elf in launcher_code_objects(ln)]
++        return admission_refusal(binaries, props)
++
++    def _fill_static(self) -> None:
++        """The table entries that never move: scratch, RoPE, receive buffers, packed weights."""
++        h = self._fp_host
++        g = {n: t.data_ptr() for n, t in self.scratch.items()}
++        g["rcos"], g["rsin"] = self.rope[0].data_ptr(), self.rope[1].data_ptr()
++        for o in range(D.TP):
++            g[f"recv{o}"] = self.recv[o]
++        g.update({n: t.data_ptr() for n, t in self.static.items()})
++        unset = set(LY.GPTRS) - set(g) - {"pcs", "pss", "pcap"}
++        assert not unset, f"no table entry for {sorted(unset)}"
++        for n, v in g.items():
++            h[LY.GPTRS.index(n)] = v
++        base = len(LY.GPTRS)
++        for i, lw in enumerate(self.w):
++            for n, t in lw.items():
++                h[base + i * len(LY.LKEYS) + LY.LKEYS.index(n)] = t.data_ptr()
++
++    def _pools(self):
++        """The step's ATOM pools: (key, {(layer | None, name): value})."""
++        caches = get_forward_context().kv_cache_data
++        vals = {}
++        for i, g in self._gdn.items():
++            c = caches[f"layer_{g}"]
++            conv, ssm = c.k_cache, c.v_cache
++            _need(conv.dim() == 3 and conv.shape[1] == self.S + 2 and conv.shape[2] == D.GCONV
++                  and conv.stride(2) == 1 and conv.stride(1) == D.GCONV and conv.dtype == torch.bfloat16,
++                  f"GDN conv pool {tuple(conv.shape)} {conv.stride()} {conv.dtype}")  # fmt: skip
++            _need(tuple(ssm.shape[1:]) == (D.GV, D.GD, D.GD) and ssm.dtype == torch.float32
++                  and ssm.stride(1) == D.GD * D.GD, f"GDN state pool {tuple(ssm.shape)} {ssm.stride()} {ssm.dtype}")  # fmt: skip
++            vals.update({(i, "gcp"): conv.data_ptr(), (i, "gcs"): conv.stride(0), (i, "gsp"): ssm.data_ptr(),
++                         (i, "gss"): ssm.stride(0), (i, "gsk"): ssm.stride(2), (i, "gsv"): ssm.stride(3)})  # fmt: skip
++        for i, q in self._qsa.items():
++            for name, t, dim in (("kc", q.k_cache, D.QD), ("vc", q.v_cache, D.QD), ("rk", q.raw_key_cache, D.ID),
++                                 ("ck", q.compressed_key_cache, D.ID)):  # fmt: skip
++                rows = D.KV_BLOCK // D.CRATIO if name == "ck" else D.KV_BLOCK
++                _need(t.dtype == torch.bfloat16 and t.is_contiguous() and tuple(t.shape[1:]) == (rows, 1, dim),
++                      f"QSA layer {i} {name} cache {tuple(t.shape)} {t.dtype}")  # fmt: skip
++                vals[(i, name)] = t.data_ptr()
++                vals[(i, {"kc": "kbs", "vc": "vbs", "rk": "rbs", "ck": "cbs"}[name])] = t.stride(0)
++            _need(q.k_scale_cache is None, "fp8 QSA caches")
++        conv = get_forward_context().attn_metadata.ple_metadata.conv_state
++        _need(conv.dtype == torch.bfloat16 and conv.shape[1] == D.HCD and conv.stride(2) == 1
++              and conv.stride(1) == conv.shape[2] and conv.shape[2] >= D.PLE_L - 1 + self.S,
++              f"PLE conv pool {tuple(conv.shape)} {conv.stride()} {conv.dtype}")  # fmt: skip
++        vals.update({(None, "pcs"): conv.data_ptr(), (None, "pss"): conv.stride(0), (None, "pcap"): conv.shape[2]})
++        return tuple(sorted(vals.items(), key=lambda kv: (kv[0][0] is not None, kv[0][0] or 0, kv[0][1]))), vals
++
++    def _bind(self) -> None:
++        key, vals = self._pools()
++        if key == self._fp_key:
++            return
++        capturing = torch.cuda.is_current_stream_capturing()
++        if not capturing:
++            torch.cuda.current_stream().synchronize()
++        h = self._fp_host
++        base = len(LY.GPTRS)
++        for (i, name), v in vals.items():
++            h[LY.GPTRS.index(name) if i is None else base + i * len(LY.LKEYS) + LY.LKEYS.index(name)] = v
++        # (a graph capture records the copy from the pinned table, which then stays as bound)
++        self.fp.copy_(h, non_blocking=capturing)
++        self._fp_key = key
++        logger.info("Qwen gfx1250 mono: pointer table bound (rank %d)", self.rank)
++
++    # ------------------------------------------------------------------ a step
++    def step_meta(self, input_ids, positions, intermediate_tensors, inputs_embeds):
++        """The step's request count if the single launch serves it, else None."""
++        if intermediate_tensors is not None or inputs_embeds is not None:
++            return None
++        if not isinstance(input_ids, torch.Tensor) or input_ids.dim() != 1:
++            return None
++        rows, S = input_ids.numel(), self.S
++        if rows % S or rows // S not in self.batches:
++            return None
++        b = rows // S
++        fwd = get_forward_context()
++        if fwd.context is None or fwd.context.is_prefill or fwd.ubatch_slices is not None:
++            return None
++        md = getattr(fwd, "attn_metadata", None)
++        if md is None or getattr(md, "image_mask", None) is not None:
++            return None
++        gdn, ple = getattr(md, "gdn_metadata", None), getattr(md, "ple_metadata", None)
++        if gdn is None or ple is None or bool(getattr(gdn, "replayssm", False)):
++            return None
++        if gdn.num_prefills != 0 or gdn.num_decodes != 0 or not 0 < gdn.num_spec_decodes <= b:
++            return None
++        if getattr(gdn, "ssm_checkpoints", None) is not None or ple.checkpoint_targets is not None:
++            return None
++        idx = gdn.spec_state_indices_tensor
++        if idx is None or idx.dim() != 2 or idx.shape[1] != S or idx.shape[0] < b:
++            return None
++        if ple.num_accepted_tokens is None or gdn.num_accepted_tokens is None:
++            return None
++        if md.block_tables is None or md.block_tables.shape[1] > LY.BTW:
++            return None
++        return b
++
++    def _write_meta(self, b, input_ids, positions, md):
++        S, i32 = self.S, torch.int32
++        gdn, ple = md.gdn_metadata, md.ple_metadata
++        idx = gdn.spec_state_indices_tensor[:b, :S].to(i32)
++        idx_in = gdn.spec_state_indices_in_tensor
++        idx_in = idx if idx_in is None else idx_in[:b, :S].to(i32)
++        prev = (gdn.num_accepted_tokens[:b].to(torch.int64) - 1).clamp(min=0)
++        sm = md.slot_mapping[: b * S].view(b, S).to(i32)
++        valid = (idx[:, 0] >= 0) & (sm[:, 0] >= 0)
++        ctx = md.context_lens[:b].to(i32)
++        pos = positions[0] if positions.dim() == 2 else positions
++        p0 = pos[: b * S].view(b, S)[:, 0].to(i32)
++        neg = torch.full_like(ctx, -1)
++        cols = {
++            LY.MV_VALID: valid.to(i32),
++            LY.MV_CTX: torch.where(valid, ctx, 0),
++            LY.MV_ROPE: torch.where(valid, p0 - (ctx - S), 0),
++            LY.MV_CIN: torch.where(valid, idx_in[:, 0], neg),
++            LY.MV_COUT: torch.where(valid, idx[:, 0], neg),
++            LY.MV_OFF: prev.to(i32),
++            LY.MV_SREAD: torch.where(valid, idx_in.gather(1, prev[:, None]).squeeze(1), neg),
++            LY.MV_PIN: ple.state_indices_in[:b].to(i32),
++            LY.MV_POUT: torch.where(valid, ple.state_indices_out[:b].to(i32), neg),
++            LY.MV_PHAS: ple.has_initial_state[:b].to(i32),
++            LY.MV_PACC: (ple.num_accepted_tokens[:b].to(i32) - 1).clamp(min=0),
++        }
++        m = self.meta[:b]
++        for c, v in cols.items():
++            m[:, c] = v
++        m[:, LY.MV_SW:LY.MV_SW + S] = torch.where(valid[:, None], idx, -1)
++        m[:, LY.MV_SLOT0:LY.MV_SLOT0 + S] = torch.where(valid[:, None], sm, -1)
++        m[0, LY.MV_DBG] = 0
++        w = md.block_tables.shape[1]
++        self.btab[:b, :w] = md.block_tables[:b].to(i32)
++
++    def _ple_prelude(self, input_ids, md):
++        from atom.model_ops.qwen4_exp.ple_layer import advance_ngram_state
++
++        p, pm = self.ple_mod, md.ple_metadata
++        ids = input_ids.reshape(-1)
++        rows = ids.numel()
++        ctx = advance_ngram_state(
++            ids, pm.query_start_loc, pm.ngram_state, pm.state_indices_in, pm.state_indices_out, pm.has_initial_state,
++            p.ple_embedding.eos_token_id, history_width=p.ple_embedding.ngram_size - 1,
++            num_accepted_tokens=pm.num_accepted_tokens,
++        )  # fmt: skip
++        emb = p.ple_embedding(ids, pm.query_start_loc, ctx)
++        key = p.key_proj(emb, otype=emb.dtype).reshape(rows, D.HC, D.HID)
++        self.pk[:rows] = p._apply_norm(p.norm_key, key).reshape(rows, D.HCD)
++        self.pv[:rows] = p.value_proj(emb, otype=emb.dtype)
++
++    def _timeouts(self) -> None:
++        """The kernel's poll-timeout count, read one launch late (no sync on the step's own launch)."""
++        if torch.cuda.is_current_stream_capturing():
++            return
++        if self._cyc_ev is not None and self._cyc_ev.query() and int(self._cyc_host[0]):
++            raise RuntimeError(f"Qwen gfx1250 mono: {int(self._cyc_host[0])} poll timeouts (last site "
++                               f"{int(self._cyc_host[1])}, rank {self.rank}): the step ran on stale peer data")  # fmt: skip
++        self._cyc_host.copy_(self.scratch["cyc"][:8].view(torch.int32), non_blocking=True)
++        self._cyc_ev = torch.cuda.Event()
++        self._cyc_ev.record()
++
++    def forward(self, input_ids, positions, b: int):
++        md = get_forward_context().attn_metadata
++        rows = input_ids.numel()
++        self._bind()
++        self._write_meta(b, input_ids, positions, md)
++        self.hs[:rows] = self.inner.get_input_embeddings(input_ids).repeat(1, D.HC)
++        self._ple_prelude(input_ids, md)
++        self.cnt.zero_()
++        self.launchers[b](self.fp.data_ptr(), self.cnt.data_ptr(), stream=torch.cuda.current_stream())
++        self._timeouts()
++        return self.hs[:rows].view(rows, D.HC, D.HID).clone()
++
++
++class MonoTargetModel(torch.nn.Module):
++    """``Qwen4ExpForConditionalGeneration`` with its served verify steps on the single launch."""
++
++    def __init__(self, model, runner: Gfx1250Runner) -> None:
++        super().__init__()
++        self.model = model
++        self.runner = runner
++
++    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
++        r = self.runner
++        b = r.step_meta(input_ids, positions, intermediate_tensors, inputs_embeds)
++        if b is None:
++            return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
++        if not r.check or torch.cuda.is_current_stream_capturing():
++            return r.forward(input_ids, positions, b)
++        from atom.models.qwen38.mono.gfx1250.check import checked_step
++
++        return checked_step(self, input_ids, positions, b)
++
++    def compute_logits(self, hidden_states: torch.Tensor):
++        return self.model.compute_logits(hidden_states)
++
++    def __getattr__(self, name: str):
++        try:
++            return super().__getattr__(name)
++        except AttributeError:
++            return getattr(self.model, name)
++
++
++def install_gfx1250_mono_decode(model, atom_config, drafter, *, metadata_builder=None):
++    """``model`` wrapped for the single-launch verify step, or ``model`` itself when the step cannot be built."""
++    try:
++        runner = Gfx1250Runner(model, atom_config, atom_config.model, metadata_builder=metadata_builder)
++    except MonoUnsupported as why:
++        logger.warning("Qwen gfx1250 mono off: %s", why)
++        return model
++    return MonoTargetModel(model, runner)
+diff --git a/atom/models/qwen38/mono/gfx1250/weights.py b/atom/models/qwen38/mono/gfx1250/weights.py
+new file mode 100644
+index 000000000..9426b592d
+--- /dev/null
++++ b/atom/models/qwen38/mono/gfx1250/weights.py
+@@ -0,0 +1,210 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""The step kernel's weights, packed once from the Quark MXFP4 checkpoint for one TP rank (layout.LKEYS).
++
++- BF16 linears (``bf16_tiles``): W [N][K] (N padded to 16) as [N/16][K/32][2][16][16]: one 1 KB unit a (16-row tile, 32-k
++  step), lane l reading row l % 16, k half l // 16 (the A operand of v_wmma_f32_16x16x32_bf16).
++- MXFP4 experts (``expert_units``): gate / up [E][20 tiles][20 k steps][4 x 16 rows x 16 B] + e8m0 [..][16 rows][4], down
++  [E][160 tiles][1024 + 256 B] + [..][128 B] (the second k step only k 128..159, its codes padded with 127); the shared
++  expert is expert ``dims.SHARED``.
++- Norm weights f32 (Gemma norms as 1 + w), conv weights f32 [C][4].
++
++Per rank r (dims): GDN q / k / v / z / a / b rows of heads [4r, 4r + 4) / [12r, 12r + 12), out_proj columns [1536r, +1536);
++QSA q / gate of heads [6r, 6r + 6), the KV head r // 2, the replicated indexer, o_proj columns [1536r, +1536); expert
++intermediate columns [160r, +160). The hyper-connections, router and PLE are replicated.
++
++The attention / GDN projections are kept BF16 as stored (ATOM's ``--online_quant_config ptpc_fp8`` serves them FP8): the
++step's sub-layer outputs follow the checkpoint, not ATOM's online quantization, within its rounding.
++"""
++
++from pathlib import Path
++
++import torch
++from safetensors import safe_open
++
++from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
++from atom.models.qwen38.mono.gfx1250.kernels import dims as D
++
++PREFIX = "model.language_model."
++F32, BF16, U8 = torch.float32, torch.bfloat16, torch.uint8
++
++
++class Checkpoint:
++    """Tensors (or row / column slices) of the checkpoint's shards, read through safetensors."""
++
++    def __init__(self, checkpoint: str):
++        self.map = safetensors_weight_map(checkpoint)
++        self.dir = Path(local_model_dir(checkpoint))
++        self._files = {}
++
++    def _f(self, key):
++        name = self.map[key]
++        f = self._files.get(name)
++        if f is None:
++            f = self._files[name] = safe_open(str(self.dir / name), framework="pt", device="cpu")
++        return f
++
++    def get(self, key) -> torch.Tensor:
++        return self._f(key).get_tensor(key)
++
++    def rows(self, key, a, b) -> torch.Tensor:
++        return self._f(key).get_slice(key)[a:b]
++
++    def cols(self, key, a, b) -> torch.Tensor:
++        return self._f(key).get_slice(key)[:, a:b]
++
++    def close(self):
++        self._files.clear()
++
++
++def bf16_tiles(w: torch.Tensor, device) -> torch.Tensor:
++    w = w.to(device=device, dtype=BF16)
++    n, k = w.shape
++    if k % 32:
++        raise ValueError(f"packed BF16 linear K {k} is not a multiple of 32")
++    pad = -n % 16
++    if pad:
++        w = torch.cat((w, w.new_zeros(pad, k)))
++    return w.view((n + pad) // 16, 16, k // 32, 2, 16).permute(0, 2, 3, 1, 4).contiguous()
++
++
++def gemma(w: torch.Tensor, device) -> torch.Tensor:
++    return (w.to(device=device, dtype=F32) + 1.0).contiguous()
++
++
++def plain(w: torch.Tensor, device) -> torch.Tensor:
++    return w.to(device=device, dtype=F32).contiguous()
++
++
++def expert_units(gu, gus, dn, dns, device):
++    """(e13, s13, e2, s2) of stacked experts: gu [E][320][1280] u8 (this rank's gate rows then up rows), gus [E][320][80],
++    dn [E][2560][80] (this rank's 160 k), dns [E][2560][5]."""
++    e = gu.shape[0]
++    gu, gus, dn, dns = (t.to(device) for t in (gu, gus, dn, dns))
++    e13 = gu.view(e, D.MOE_I * 2 // 16, 16, D.HID // 128, 4, 16).permute(0, 1, 3, 4, 2, 5).contiguous()
++    s13 = gus.view(e, D.MOE_I * 2 // 16, 16, D.HID // 128, 4).permute(0, 1, 3, 2, 4).contiguous()
++    d = dn.view(e, D.HID // 16, 16, 80)
++    k0 = d[..., :64].reshape(e, D.HID // 16, 16, 4, 16).permute(0, 1, 3, 2, 4).reshape(e, D.HID // 16, 1024)
++    k1 = d[..., 64:].reshape(e, D.HID // 16, 256)
++    e2 = torch.cat((k0, k1), -1).contiguous()
++    s = dns.view(e, D.HID // 16, 16, 5)
++    pad = torch.full((e, D.HID // 16, 16, 3), 127, dtype=U8, device=device)
++    s2 = torch.cat((s[..., :4].reshape(e, D.HID // 16, 64), torch.cat((s[..., 4:], pad), -1).reshape(e, D.HID // 16, 64)), -1)
++    return e13, s13, e2, s2.contiguous()
++
++
++def _experts(ck: Checkpoint, p: str, rank: int, device):
++    a, b = rank * D.MOE_I, (rank + 1) * D.MOE_I
++    kb = D.MOE_I // 2                       # packed bytes of this rank's k (2 fp4 a byte)
++    ks = D.MOE_I // 32                      # e8m0 groups of this rank's k
++    names = [f"{p}mlp.experts.{e}." for e in range(D.EXPERTS)] + [f"{p}mlp.shared_expert."]
++    gu, gus, dn, dns = [], [], [], []
++    for n in names:
++        gu.append(torch.cat((ck.rows(n + "gate_proj.weight", a, b), ck.rows(n + "up_proj.weight", a, b))))
++        gus.append(torch.cat((ck.rows(n + "gate_proj.weight_scale", a, b), ck.rows(n + "up_proj.weight_scale", a, b))))
++        dn.append(ck.cols(n + "down_proj.weight", rank * kb, (rank + 1) * kb))
++        dns.append(ck.cols(n + "down_proj.weight_scale", rank * ks, (rank + 1) * ks))
++    stk = [torch.stack(x) for x in (gu, gus, dn, dns)]
++    for t, want in zip(stk, ((D.NEXP, 320, 1280), (D.NEXP, 320, 80), (D.NEXP, 2560, 80), (D.NEXP, 2560, 5))):
++        if tuple(t.shape) != want or t.dtype != U8:
++            raise ValueError(f"{p}: expert tensor {tuple(t.shape)} {t.dtype}, want {want} uint8 (MXFP4)")
++    return expert_units(*stk, device)
++
++
++def _hc(ck: Checkpoint, p: str, which: str, device):
++    q = f"{p}{which}_hyper_connection."
++    cat = torch.cat((ck.get(q + "input_mix_weight_down.weight"), ck.get(q + "block_inject_weight.weight")))
++    return (
++        gemma(ck.get(q + "hc_norm.weight"), device),
++        bf16_tiles(cat, device),
++        bf16_tiles(ck.get(q + "input_mix_weight_up.weight"), device),
++    )
++
++
++def _gdn(ck: Checkpoint, p: str, rank: int, device) -> dict:
++    q = f"{p}linear_attn."
++    kd, vd, vh = D.GQ, D.GZ, D.GV
++    qkv = q + "in_proj_qkv.weight"
++    w = torch.cat((
++        ck.rows(qkv, rank * kd, (rank + 1) * kd),
++        ck.rows(qkv, 4 * kd + rank * kd, 4 * kd + (rank + 1) * kd),
++        ck.rows(qkv, 8 * kd + rank * vd, 8 * kd + (rank + 1) * vd),
++        ck.rows(q + "in_proj_z.weight", rank * vd, (rank + 1) * vd),
++        ck.rows(q + "in_proj_a.weight", rank * vh, (rank + 1) * vh),
++        ck.rows(q + "in_proj_b.weight", rank * vh, (rank + 1) * vh),
++    ))
++    conv = ck.get(q + "conv1d.weight").reshape(4 * kd * 2 + 4 * vd, D.GCONV_K)
++    conv = torch.cat((
++        conv[rank * kd:(rank + 1) * kd],
++        conv[4 * kd + rank * kd:4 * kd + (rank + 1) * kd],
++        conv[8 * kd + rank * vd:8 * kd + (rank + 1) * vd],
++    ))
++    alog = ck.get(q + "A_log")[rank * vh:(rank + 1) * vh].to(F32)
++    return {
++        "gwi": bf16_tiles(w, device),
++        "gcw": plain(conv, device),
++        "gal": (-torch.exp(alog)).to(device).contiguous(),
++        "gdt": plain(ck.get(q + "dt_bias")[rank * vh:(rank + 1) * vh], device),
++        "gnw": plain(ck.get(q + "norm.weight"), device),
++        "gwo": bf16_tiles(ck.cols(q + "out_proj.weight", rank * vd, (rank + 1) * vd), device),
++    }
++
++
++def _qsa(ck: Checkpoint, p: str, rank: int, device) -> dict:
++    q = f"{p}self_attn."
++    qp = ck.rows(q + "q_proj.weight", rank * D.QH * 2 * D.QD, (rank + 1) * D.QH * 2 * D.QD).view(D.QH, 2, D.QD, D.HID)
++    kv = rank // 2
++    w = torch.cat((
++        qp[:, 0].reshape(D.QIN_Q, D.HID),
++        qp[:, 1].reshape(D.QIN_Q, D.HID),
++        ck.rows(q + "k_proj.weight", kv * D.QD, (kv + 1) * D.QD),
++        ck.rows(q + "v_proj.weight", kv * D.QD, (kv + 1) * D.QD),
++        ck.get(q + "indexer.index_qk_proj.weight"),
++    ))
++    if w.shape[0] != D.QIN_N:
++        raise ValueError(f"{p}: QSA input rows {w.shape[0]}, want {D.QIN_N}")
++    return {
++        "qwi": bf16_tiles(w, device),
++        "qqn": gemma(ck.get(q + "q_norm.weight"), device),
++        "qkn": gemma(ck.get(q + "k_norm.weight"), device),
++        "qiq": gemma(ck.get(q + "indexer.q_layernorm.weight"), device),
++        "qik": gemma(ck.get(q + "indexer.k_layernorm.weight"), device),
++        "qwo": bf16_tiles(ck.cols(q + "o_proj.weight", rank * D.QIN_Q, (rank + 1) * D.QIN_Q), device),
++    }
++
++
++def load_layer(ck: Checkpoint, layer: int, rank: int, device) -> dict:
++    """Layer ``layer``'s packed weights under their LKEYS names."""
++    p = f"{PREFIX}layers.{layer}."
++    out = {}
++    out["anw"], out["awc"], out["awu"] = _hc(ck, p, "attn", device)
++    out["mnw"], out["mwc"], out["mwu"] = _hc(ck, p, "mlp", device)
++    router = torch.cat((ck.get(p + "mlp.gate.weight"), ck.get(p + "mlp.shared_expert_gate.weight")))
++    out["rw"] = bf16_tiles(router, device)
++    out["e13"], out["s13"], out["e2"], out["s2"] = _experts(ck, p, rank, device)
++    out.update(_qsa(ck, p, rank, device) if D.LAYER_TYPES[layer] == "qsa" else _gdn(ck, p, rank, device))
++    return out
++
++
++def load_ple(ck: Checkpoint, device) -> dict:
++    """layers.1's PLE norms / conv weight (the n-gram projections stay ATOM's: the runner's PLE prelude)."""
++    p = f"{PREFIX}layers.{D.PLE_LAYER}.ple."
++    return {
++        "pnq": gemma(ck.get(p + "norm_query.weight"), device),
++        "pnc": gemma(ck.get(p + "norm_conv.weight"), device),
++        "pcw": plain(ck.get(p + "conv1d.weight").reshape(D.HCD, D.PLE_K), device),
++    }
++
++
++def load_rank(checkpoint: str, rank: int, device, log=None) -> tuple[list[dict], dict]:
++    """Every layer's packed weights and the PLE's, for TP rank ``rank``."""
++    ck = Checkpoint(checkpoint)
++    try:
++        layers = []
++        for i in range(D.LAYERS):
++            layers.append(load_layer(ck, i, rank, device))
++            if log is not None:
++                log(i)
++        return layers, load_ple(ck, device)
++    finally:
++        ck.close()
+-- 
+2.43.0
+
