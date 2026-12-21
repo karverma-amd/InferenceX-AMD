@@ -148,7 +148,19 @@ happened with MXFP4 keys).
    `STAGES='wqkv ifront1 ifront2 front_profile' ./tp8_next_queue.sh`
 1. **A repeat of the one-hour run** (67 minutes on both hosts): one run is 1,595, and two runs of one build differ
    by about 10 tok/s: `tmux new -d -s mi455x_test "FAST=0 STAGES=front ./tp8_next_queue.sh"`
-2. **The first served step.** In the two profile slices of 12-19 (44 requests) its excess follows the GPU work still
+2a. **First-round drafts on the kernel's draft launch (the fix for the slow first step).** Measured on B09-1 (TP4,
+   two 8-minute slices, 12-20): the first served target launch is 2.28 ms against 2.00 ms steady, and HIP's streams on
+   one hardware queue halve the excess (first-three-step cost per request 0.25 to 0.13 ms) — confirming the slowdown
+   is the DSpark proposal's ~2.5 ms of regular-path GPU work beside the kernel's first launch. SGLang's `prime_draft`
+   removes it by running the kernel's own draft launch for a request's first round. The runner half is ported
+   (`StepRunner.prime_draft` and `_prime_aux`, branch `gfx1250-mono-tp8-prime`, no new flag; compiles, not run on a
+   GPU). Remaining, all GPU-gated: the DSpark proposer plumbing (build the first round's pages, verify window and
+   positions; pass the anchor aux and the bonus token) and validation of the two contract points (the anchor-token
+   slot, and the `_prime_aux` feed against `draft_ctx.stage_tap`) with recall and GSM8K before it serves. Expected
+   gain: the first-step cost is about 0.6 ms a request at p90, worth roughly +15-20 tok/s P90 by the decode-time fit.
+
+2. **The first served step (diagnosis, now confirmed).** In the two profile slices of 12-19 (44 requests) its excess
+   follows the GPU work still
    queued in front of it when it is issued: none queued (2 requests): no excess; a few ms (short prefills): about
    +0.3 ms; 30 to 135 ms (long prefills): about +0.6 ms. So the launch is slow when it runs behind, or beside, the
    regular path's leftover work (the end of prefill, the first round's drafts), not because caches are cold. Not
