@@ -1,0 +1,225 @@
+From 648149da5c2fdd4228a709a5e028e53469c2b690 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:34:27 +0000
+Subject: [PATCH 27/27] gfx1250 step: x8_row (VLLM_DSV41_MONO_X8_ROW) - the c1
+ target's x8_self issues iteration 0's loads with the rstd partials, one round
+ trip past the owners' flags
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../amd/test_gfx1250_step_build.py            |  6 +++--
+ .../amd/test_gfx1250_step_runner.py           |  9 +++----
+ .../amd/mono/gfx1250/kernels/front.py         | 24 +++++++++++++++----
+ .../amd/mono/gfx1250/kernels/step.py          | 15 +++++++++---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 19 ++++++++++-----
+ 5 files changed, 54 insertions(+), 19 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 1dee6ae..754af0d 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -182,12 +182,14 @@ def test_the_two_layer_orderings_are_builds_of_their_launches():
+     target, draft = elf("target"), elf("draft")
+     early = {"target": elf("target", wqkv_early=True), "draft": elf("draft", wqkv_early=True)}
+     fronts = [elf("target", index_front=mode) for mode in (1, 2)]
+-    assert len({target, early["target"], *fronts}) == 4 and early["draft"] != draft
+-    for code in (early["target"], *fronts):
++    x8 = elf("target", x8_row=True)   # the one-request target's shared CTAs' x8_self load order
++    assert len({target, early["target"], *fronts, x8}) == 5 and early["draft"] != draft
++    for code in (early["target"], *fronts, x8):
+         assert Q.code_object_target(code) == (C.ARCH, 32)
+         assert Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
+     assert Q.scratch_bytes(early["draft"]) <= SCRATCH_BOUND["draft"]
+     assert elf("draft", index_front=2) == draft
++    assert elf("draft", x8_row=True) == draft   # the draft launch is unchanged
+     assert elf("target") == target
+     with pytest.raises(AssertionError):
+         step.build(C.ROWS_PER_REQ, 0, part="target", sources="test", kv_rec="fp8", index_front=3)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 47d638b..87fba05 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -316,10 +316,11 @@ class FakeHip:
+ 
+ 
+ def test_the_layer_orderings_are_read_from_the_environment():
+-    assert R.layer_orderings({}) == (False, 0)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1)
+-    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"}):
++    assert R.layer_orderings({}) == (False, 0, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1, False)
++    assert R.layer_orderings({R.X8_ROW_ENV: "1"}) == (False, 0, True)
++    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"}, {R.X8_ROW_ENV: "2"}):
+         with pytest.raises(R.MonoUnsupported):
+             R.layer_orderings(bad)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
+index 73fad9f..6483864 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
+@@ -1263,10 +1263,24 @@ X8LO, X8LS = 220000, 250720   # (fx-v3) LDS (past the MoE / router / Sinkhorn ar
+ def x8_self(c, TR):
+     """(fx-v3, TileRT mega_afm F0) every CTA normalizes and quantizes the FFN input itself into its LDS (no c2 hop):
+     waits for the 160 owners' flags, rstd of each row from their partials (ffn_c2's sum order), then bf(x1 rs nw) and
+-    the MXFP8 block of each 32 cols (front_C's arithmetic). c: t w l sm x1g part2 pflag ptag nw norm_eps."""
++    the MXFP8 block of each 32 cols (front_C's arithmetic). c: t w l sm x1g part2 pflag ptag nw norm_eps.
++
++    (x8_row, c["x8row"]) iteration 0's x1 / nw loads are issued with the rstd partials -- one load round trip past the
++    owners' flags instead of the rstd round trip and then the first block's -- and held across the rstd barrier; the
++    quantize (which needs rstd) still runs in the loop below. Same addresses, same values, same stores: bit-identical,
++    only the issue order of those loads moves. Off by default (the loads stay in the loop)."""
+     t, w, l, sm = c["t"], c["w"], c["l"], c["sm"]
++    X8ROW = c.get("x8row", False)
++    NBK = TR * (H // 32)
+     hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
+     hx.bar()
++    if fx.const_expr(X8ROW):   # (x8_row) pre-issue iteration 0's loads (lane t's block); the address is clamped in range
++        # for lanes past NBK (they are used only under the loop's own blk < NBK guard, where rr0 < TR already, so the
++        # clamp changes nothing that is read: bit-identical). Defined unconditionally so the loop below sees them.
++        rr0 = fx.min(t // (H // 32), I32(TR - 1))
++        bc0 = t % (H // 32)
++        xv0 = [hx.gload(c["x1g"] + i64(rr0 * H + bc0 * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
++        nv0 = [hx.gload(c["nw"] + i64(bc0 * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
+     wr = fx.min(w, I32(TR - 1))
+     pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
+     if w < TR:
+@@ -1278,15 +1292,17 @@ def x8_self(c, TR):
+         if l == 0:
+             hx.lstore(sm + X8LS + 1024 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+     hx.bar()
+-    NBK = TR * (H // 32)
+     for it in range_constexpr((NBK + 255) // 256):
+         blk = t + it * 256
+         if blk < NBK:
+             rr = blk // (H // 32)
+             bc = blk % (H // 32)
+             rs = hx.lload(sm + X8LS + 1024 + rr * 4, F32)
+-            xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
+-            nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
++            if fx.const_expr(X8ROW and it == 0):   # (x8_row) the loads issued with the rstd partials above
++                xv, nv = xv0, nv0
++            else:
++                xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
++                nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
+             vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
+             am = F32(0.0)
+             for e in range_constexpr(32):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 91faa07..db5d007 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -307,7 +307,7 @@ def index_front_lds(TR, mode):
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+           index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
+-          wqkv_early=False, index_front=0):
++          wqkv_early=False, index_front=0, x8_row=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -356,6 +356,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+     if index_front:
+         index_front_lds(TR, index_front)   # (build-time check only: no device code)
+         keyed = keyed + (("index_front", index_front),)
++    # x8_row: the one-request target's shared CTAs' x8_self issues iteration 0's x1 / nw loads with the rstd partials
++    # (one load round trip past the owners' flags). Same loads / values / stores; off by default. The draft launch and
++    # wider widths keep the loop as is (SGLang's gate: one pass, not sgs / x8g / b6, which a c1 target satisfies).
++    x8_row = bool(x8_row)
++    if part == "draft" or TR != D.ROWS_PER_REQ:
++        x8_row = False
++    if x8_row:
++        keyed = keyed + (("x8_row", True),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -502,7 +510,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
+-                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front), Ly)
++                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front, x8r=x8_row), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -1389,10 +1397,11 @@ def layer_part(E, Ly, part):
+               NP=TR * RTOPK, topk=RTOPK, wts=fptr(fp, "wts"), wts_lds=True, x8=fptr(fp, "fx8"), xs=fptr(fp, "fxs"),
+               xflag=plog(V3F0 + F_X[0]) + i64(par) * 4096, xtag=hx.epoch32(tep, Ly, F_X[1]), **fpf)
+     S.iprefetch(16, nl=31)
++    X8R = bool(E.get("x8r", False)) if (not DRS and Lx["MT"] == 1) else False   # (x8_row) the one-request target only
+     shc, rr_, ss_ = MS.rslot(b)
+     if shc:   # the shared expert's UG (all rows), then (6 of them) the FFN mix sums + Sinkhorn
+         FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
+-                        norm_eps=D.RMS_EPS, **fpf), TR)
++                        norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
+         jsh = b - MS.SC0
+         MS.shared_ug(cr, b - MS.SC0, TR)
+         if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 006f6a6..db21c54 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -99,6 +99,9 @@ WQKV_EARLY_ENV = "VLLM_DSV41_MONO_WQKV_EARLY"
+ # before the attention's stage C, and C while those stores drain (`step.build(index_front=...)`); "1" keeps the
+ # compressor GEMM in the front, "2" runs it past C.
+ INDEX_FRONT_ENV = "VLLM_DSV41_MONO_INDEX_FRONT"
++# "1": the one-request target's shared CTAs' x8_self issues iteration 0's x1 / nw loads with the rstd partials, one
++# load round trip past the owners' flags (`step.build(x8_row=True)`); the same loads / values / stores.
++X8_ROW_ENV = "VLLM_DSV41_MONO_X8_ROW"
+ # A file prefix: every CTA stamps up to eight points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -220,15 +223,18 @@ def rotation_mode(value: str | None) -> str | int | None:
+     raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+ 
+ 
+-def layer_orderings(environ=os.environ) -> tuple[bool, int]:
+-    """`WQKV_EARLY_ENV` and `INDEX_FRONT_ENV`: (wqkv_early, index_front) of `step.build`."""
++def layer_orderings(environ=os.environ) -> tuple[bool, int, bool]:
++    """`WQKV_EARLY_ENV`, `INDEX_FRONT_ENV`, `X8_ROW_ENV`: (wqkv_early, index_front, x8_row) of `step.build`."""
+     early = environ.get(WQKV_EARLY_ENV) or "0"
+     if early not in ("0", "1"):
+         raise MonoUnsupported(f"{WQKV_EARLY_ENV}={early!r}: 0 or 1")
+     front = environ.get(INDEX_FRONT_ENV) or "0"
+     if front not in ("0", "1", "2"):
+         raise MonoUnsupported(f"{INDEX_FRONT_ENV}={front!r}: 0, 1 or 2")
+-    return early == "1", int(front)
++    x8 = environ.get(X8_ROW_ENV) or "0"
++    if x8 not in ("0", "1"):
++        raise MonoUnsupported(f"{X8_ROW_ENV}={x8!r}: 0 or 1")
++    return early == "1", int(front), x8 == "1"
+ 
+ 
+ def rotation_class(stamps: np.ndarray) -> int | None:
+@@ -511,7 +517,7 @@ class StepRunner:
+             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+         self._ug_fp4 = ug_act == "fp4"
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
+-        self._wqkv_early, self._index_front = layer_orderings()
++        self._wqkv_early, self._index_front, self._x8_row = layer_orderings()
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -587,7 +593,8 @@ class StepRunner:
+             + (", draft launch stamps (a measurement build)" if self._gap else "")
+             + (", layer stamps (a measurement build)" if self._layer_stamps else "")
+             + (", the next layer's stage-A weights prefetched early" if self._wqkv_early else "")
+-            + (f", index front before stage C (mode {self._index_front})" if self._index_front else ""), self.rank,
++            + (f", index front before stage C (mode {self._index_front})" if self._index_front else "")
++            + (", x8 rows one round trip past the flags" if self._x8_row else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -604,7 +611,7 @@ class StepRunner:
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+                     sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
+                     draft_stamps=self._gap, layer_stamps=self._layer_stamps, wqkv_early=self._wqkv_early,
+-                    index_front=self._index_front if part == "target" else 0)
++                    index_front=self._index_front if part == "target" else 0, x8_row=self._x8_row)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+-- 
+2.43.0
+

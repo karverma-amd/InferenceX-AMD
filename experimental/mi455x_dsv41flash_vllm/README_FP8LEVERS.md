@@ -23,7 +23,7 @@ straight from SGLang's `plan/width_plan.py` / `kernels/step.py`.
 |---|---|---|---|---|---|---|
 | **prime_draft** | — (ours) | **yes** | `ROUND=2` (reuses the existing flag) | a request's first round runs the kernel's draft launch, not the eager DSpark proposal (~2.5 ms GPU that contends with the first target step) | +15–20 | runner **done** (patch 0026); proposer hook + aux contract **TODO (needs GPU recall)** |
 | **router_fast** | `YF_ROUTER_FAST` | **yes** | one pass (TR≤8), rtk top-k, `not sgs/x8g/b6` — no KV-dtype gate | the c1 FFN Sinkhorn CTA sums the NL1 `mix_l1` blocks itself (no shared-UG wait); the 15 shared CTAs prefetch weights before their x8 wait | part of +10–15 | **spec'd, port TODO** |
-| **x8_row** (shug_split) | `YF_X8_ROW` | **yes** | one pass (TR≤8), `not sgs/x8g/b6` — no KV-dtype gate | every x8 row one load round-trip past the owners' flags; publisher rows first; `f0_row`'s x1 with its rstd partials | part of +10–15 | **spec'd, port TODO** |
+| **x8_row** (shug_split) | `YF_X8_ROW` | **yes** | one pass (TR≤8), `not sgs/x8g/b6` — no KV-dtype gate | the c1 `x8_self` issues iteration 0's `x1`/`nw` loads with the rstd partials, one round-trip past the owners' flags (the load-overlap core). The publisher-row-first reorder is deferred — our publish-CTA layout differs from SGLang's | part of +10–15 | **coded (patch 0027, `VLLM_DSV41_MONO_X8_ROW`), host tests 242 pass TP4 + TP8 (B09-2); GPU recall pending** |
 | **idx_sel** (index trim) | `YF_IDX_SEL` (1/2) | **yes** | `MT==1`, no index rank split, `TRI≤8` — no KV-dtype gate | the selection's score-independent reads moved before the SCORE handoff; (2) group counts read from the counted data | +15–25 | **spec'd, port TODO** |
 | ~~d_early~~ | `YF_D_EARLY` | **no** | `_d_early`: `kv_fp4_of(c)` — **FP4 KV only** | staged-key D path (ids under the kv poll) | 0 on fp8 | **excluded** — no-op on our fp8 cache; only pays off if KV moves to fp4 |
 
@@ -104,6 +104,10 @@ The per-lever switch / stage once ported (reuse the same pattern as `front`):
 - `patches_tp8_fp8levers/0026-*.patch` — `StepRunner.prime_draft`: the kernel's draft launch for a request's first
   round (the runner half). It does nothing until the proposer hook calls it (see TODO below); the default build is
   unchanged, so the baseline above is byte-identical.
+- `patches_tp8_fp8levers/0027-*.patch` — `x8_row` (`VLLM_DSV41_MONO_X8_ROW`, default off): the c1 shared CTAs' `x8_self`
+  issues iteration 0's `x1`/`nw` loads with the rstd partials. Host tests: 242 pass at TP4 **and** TP8 on B09-2 (the
+  default build is byte-identical; the `x8_row` build is valid, within scratch). **GPU recall still pending** — run the
+  §2 recall + GSM8K before any perf. Load-overlap core only; the publisher-row-first reorder is deferred.
 - Baseline patches unchanged: `patches_tp8/` (0001–0021), `patches_tp8_next/` (0022–0024), `patches_tp8_front/`
   (0025 orderings, the stamp build).
 
