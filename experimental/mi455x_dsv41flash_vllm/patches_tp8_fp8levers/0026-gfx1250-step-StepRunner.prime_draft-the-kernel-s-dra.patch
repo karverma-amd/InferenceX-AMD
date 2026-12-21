@@ -1,0 +1,98 @@
+From e25f92178f5cb890b165e5169fff82d63f399801 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:00:29 +0000
+Subject: [PATCH] gfx1250 step: StepRunner.prime_draft (the kernel's draft
+ launch for a request's first round)
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 73 +++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 3078f08..006f6a6 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -1135,6 +1135,79 @@ class StepRunner:
+         self._launch(DRAFT, args)
+         self.sampling.launched()
+ 
++    def _prime_aux(self, aux: torch.Tensor) -> None:
++        """Write the anchor's draft context taps into the draft launch's input
++        (`aux8` the MXFP8 values, `auxs` the UE8M0 codes), the layout
++        `draft_ctx.stage_tap` writes on a served step. `aux` is `[rows, 3 * HID]`
++        fp32: the three tap layers' (NL-4 .. NL-2) input residual, mean-pooled
++        over the four hc streams, as the target launch would have tapped it.
++        The grouping is tap-major then hidden column, 32 a group (HID = 160 * 32).
++
++        TODO(gpu): confirmed only by construction against `stage_tap`
++        (`records.code_of` / `records.e4m3_encode` are the same codec); the
++        orientation and the hc-mean must be checked on a device before this is
++        relied on for accuracy.
++        """
++        import numpy as np
++
++        from . import records as REC
++
++        rows = aux.shape[0]
++        g = (D.HID * 3) // 32  # 480 groups a row
++        v = aux.detach().to(torch.float32).cpu().numpy().reshape(rows, g, 32)
++        amax = np.abs(v).max(axis=2)
++        code = REC.code_of(amax)  # UE8M0, as e8m0_of
++        scaled = v * (2.0 ** (127 - code.astype(np.float32)))[:, :, None]
++        self.scratch["aux8"].view(torch.uint8)[: rows * g * 32].copy_(
++            torch.from_numpy(REC.e4m3_encode(scaled).reshape(-1))
++        )
++        self.scratch["auxs"].view(torch.uint8)[: rows * g].copy_(
++            torch.from_numpy(code.astype(np.uint8).reshape(-1))
++        )
++
++    def prime_draft(
++        self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
++        lookback, req_ids, temperatures, top_ps, aux, bonus, seeds=None,
++    ) -> None:
++        """A request's first round after the regular path's prefill: the draft
++        launch alone, with no target launch before it, so the first drafts come
++        from the kernel (`draft_ids`) instead of the DSpark proposal that runs
++        ~2.5 ms of GPU work beside the kernel's first target step (the slow
++        first step, see `first_steps_line`).
++
++        Row 0 is the anchor (the last prefilled position, whose draft context the
++        prefill produced in `aux`); the draft launch runs as if a target launch
++        had accepted no draft there and sampled `bonus`. Binds the same tensors
++        as the round's `step` (one prep binding) and issues the preparation and
++        draft launches on the current stream; the caller mapped the round's
++        block-row pages first and its `step` then passes the drafts as the
++        kernel's own. SGLang's `StepRunner.prime_draft` is the model for this.
++
++        TODO(gpu): not run on a device yet. The anchor-token slot (where the
++        draft launch reads `bonus`) and the `aux` feed (`_prime_aux`) are the
++        two contract points to validate with recall / GSM8K before this serves.
++        """
++        from .weights import MonoUnsupported
++
++        rows = input_ids.numel()
++        if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
++            raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
++        self.launch_draft()  # any previously held draft, in stream order first
++        self.sampling.stage(req_ids, temperatures, top_ps, seeds)
++        self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
++        self.sampling.publish()
++        self.tables.bind_step(window_tables, compressed_tables)
++        self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
++        self._prepare(rows)
++        # what a target launch leaves for its draft launch: no accepted draft, the bonus token at the anchor row
++        self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ].zero_()
++        self.scratch["outtok"].view(torch.int32)[:ROWS_PER_REQ].fill_(-1)
++        self.scratch["outtok"].view(torch.int32)[:1].copy_(bonus.view(-1)[:1].to(torch.int32))
++        self._prime_aux(aux)
++        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
++        self.sampling.launched()
++        self._steps += 1
++
+     def forget_drafts(self, req_ids=None) -> None:
+         """Another path drew these requests' next drafts."""
+         self.launch_draft()
+-- 
+2.43.0
+
