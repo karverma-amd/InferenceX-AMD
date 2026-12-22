@@ -1,0 +1,117 @@
+From 9a70428a19d73625df66675e3fc8cfbe7823a694 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:02:13 +0000
+Subject: [PATCH 29/29] gfx1250 step: prime_draft proposer hook (ROUND=2) -
+ DSpark calls seam.prime_entry on a request's first round, hard fallback to
+ the eager proposal; the aux/anchor contract points delegated to runner
+ helpers for the GPU pass
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 53 ++++++++++++++++++-
+ .../gpu/spec_decode/dspark/speculator.py      | 11 ++++
+ 2 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index f4437dd..fc5fe02 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -165,7 +165,11 @@ class StepSeam:
+         self.masked = bool(vllm_config.model_config.masked_token_ids)
+         self.check = os.environ.get(CHECK_ENV, "0") == "1"
+         self.reuse_tables = os.environ.get(TABLE_REUSE_ENV, "0") == "1" and not self.check
+-        self.round = os.environ.get(ROUND_ENV, "0") == "1" and not self.check
++        # ROUND: "1" the preparation launch fills the step's inputs from the request states; "2" also primes a request's
++        # first round on the kernel (prime_draft) instead of the eager DSpark proposal. Both off in check mode.
++        _round = os.environ.get(ROUND_ENV, "0")
++        self.round = _round in ("1", "2") and not self.check
++        self.prime = _round == "2" and not self.check
+         self.hold_output = os.environ.get(HOLD_OUTPUT_ENV, "0") == "1"
+         self._mapped: tuple | None = None  # (the runner's tables, vLLM's groups) -> the step's kernel tables (`_inputs`)
+         # (ROUND) vLLM's request states of the step being prepared, and whether vLLM left the step's positions, input
+@@ -268,6 +272,8 @@ class StepSeam:
+             logger.warning("gfx1250 step: off, vLLM's regular path serves decode: %s", err)
+             return self.off
+         draft.step_drafts = self.drafts
++        if self.prime:   # (ROUND 2) the DSpark proposer calls this for a request's first round instead of its eager proposal
++            draft.step_prime = self.prime_entry
+         base = self.model.model
+         dev = self.runner.device
+         self._aux = [
+@@ -528,6 +534,51 @@ class StepSeam:
+         self.marks["drafts"] = time.perf_counter()
+         return self.runner.draft_ids(input_batch.num_reqs)
+ 
++    def prime_entry(self, input_batch, block_tables, attn_groups, aux_hidden_states, last_sampled):
++        """(ROUND 2) A request's first decode round, in place of the eager DSpark proposal: the kernel's draft launch
++        (`runner.prime_draft`) draws the first drafts, so the ~2.5 ms eager proposal does not run beside the first
++        target step (the slow first step). Returns the drafts `[reqs, SPEC]` (int32) when it primed, else None -- then
++        the caller runs its eager proposal, so a fallback here never breaks correctness.
++
++        UNVALIDATED (ROUND=2 only; the default ROUND=1 never calls this). Two contract points need a GPU recall /
++        GSM8K pass before this is trusted (see `runner.prime_draft`):
++          1. the first decode round's kernel tables, mapped from the proposer's `block_tables` (the first-decode pages
++             do not exist yet at this call; the proposer gathered them);
++          2. the aux feed: `aux_hidden_states` (the target aux layers, mean-pooled) -> `runner._prime_aux`'s 3-tap form.
++        Any exception -> None (the eager path serves)."""
++        if self.runner is None or not self.prime or input_batch is None or self.off is not None:
++            return None
++        try:
++            num_reqs = input_batch.num_reqs
++            if num_reqs != self.C.MAX_REQUESTS or input_batch.num_tokens < 1:
++                return None   # one request's rows, a batch the kernel will serve decode for
++            idx = input_batch.idx_mapping_np
++            if not self.req_ok[idx].all():
++                return None
++            got = self._inputs(input_batch, block_tables, slot_mappings=None, attn_groups=attn_groups)
++            if isinstance(got, str) or got is None:
++                return None   # the first-decode tables are not what the kernel addresses yet
++            windows, compressed, states, table_rows = got
++            states_np = self.sampler.sampling_states
++            # the anchor's draft context from the prefill's aux hidden states (row 0 = the request's last position)
++            # TODO(gpu): confirm the aux orientation / hc-mean and the anchor row / bonus slot against recall.
++            aux = self.runner.prime_aux_from(aux_hidden_states, input_batch) if hasattr(self.runner, "prime_aux_from") else None
++            if aux is None:
++                return None
++            bonus = last_sampled[idx]
++            input_ids, positions, lookback = self.runner.prime_anchor(input_batch) if hasattr(self.runner, "prime_anchor") else (None, None, None)
++            if input_ids is None:
++                return None
++            self.runner.prime_draft(
++                input_ids, positions, table_rows, windows, compressed, states, lookback,
++                input_batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx], aux, bonus,
++                seeds=[int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
++            )
++            return self.runner.draft_ids(num_reqs)
++        except Exception as err:   # never break the eager path
++            logger.warning("gfx1250 step: prime_draft fell back to the eager DSpark proposal: %s", err)
++            return None
++
+ 
+ def step_sampler(base, seam: StepSeam):
+     """`base` (vLLM's sampler or rejection sampler) as an object of a subclass
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+index 3857b22..3440503 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -95,6 +95,17 @@ class DSparkSpeculator(DFlashSpeculator):
+         # kernel of DeepSeek-V4.1 on gfx1250) hands them over.
+         step_drafts = getattr(self.model, "step_drafts", None)
+         drafts = step_drafts(input_batch) if step_drafts is not None else None
++        if drafts is None:
++            # (DeepSeek-V4.1 gfx1250, ROUND=2) a request's first round: the step kernel's draft launch draws the first
++            # drafts instead of this eager proposal (prime_draft). Returns None unless it primed -> the eager path below.
++            step_prime = getattr(self.model, "step_prime", None)
++            if step_prime is not None:
++                aux_hidden_states = args[3] if len(args) > 3 else kwargs.get("aux_hidden_states")
++                last_sampled = args[6] if len(args) > 6 else kwargs.get("last_sampled")
++                drafts = step_prime(
++                    input_batch, getattr(self, "block_tables", None), getattr(self, "attn_groups", None),
++                    aux_hidden_states, last_sampled,
++                )
+         if drafts is None:
+             return super().propose(input_batch, *args, **kwargs)
+         num_reqs = input_batch.num_reqs
+-- 
+2.43.0
+

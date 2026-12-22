@@ -62,8 +62,24 @@ monitor() {
 for arm in $ARMS; do
   pdir="$PATCHES_DIR"
   case $arm in
-    front)   index=mxfp4; sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2"
+    front|wqkv|ifront1|ifront2)
+             index=mxfp4
+             case $arm in
+               front)   sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2" ;;
+               wqkv)    sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1" ;;
+               ifront1) sw="$SW VLLM_DSV41_MONO_INDEX_FRONT=1" ;;
+               ifront2) sw="$SW VLLM_DSV41_MONO_INDEX_FRONT=2" ;;
+             esac
              pdir="$AB/patches_front"; mkdir -p "$pdir"; cp "$HERE"/patches_tp8/*.patch "$HERE"/patches_tp8_next/*.patch "$HERE"/patches_tp8_front/*.patch "$pdir"/ ;;
+    front_x8row|front_rfast|front_all)  # front + the fp8 levers (patches_tp8_fp8levers): bit-identical reorders, recall must stay 20/20
+             index=mxfp4
+             case $arm in
+               front_x8row) lev="VLLM_DSV41_MONO_X8_ROW=1" ;;
+               front_rfast) lev="VLLM_DSV41_MONO_ROUTER_FAST=1" ;;
+               front_all)   lev="VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_ROUTER_FAST=1" ;;
+             esac
+             sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2 $lev"
+             pdir="$AB/patches_$arm"; mkdir -p "$pdir"; cp "$HERE"/patches_tp8/*.patch "$HERE"/patches_tp8_next/*.patch "$HERE"/patches_tp8_front/*.patch "$HERE"/patches_tp8_fp8levers/*.patch "$pdir"/ ;;
     fp8)     index=fp8;   sw="$SW" ;;
     mxfp4)   index=mxfp4; sw="$SW" ;;
     nofence) index=mxfp4; sw="$SW VLLM_DSV41_MONO_NOFENCE_EVENT=1" ;;

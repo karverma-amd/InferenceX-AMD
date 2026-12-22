@@ -1,0 +1,270 @@
+From e53568962dac006347c3f881bc26779ae133bfef Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:47:35 +0000
+Subject: [PATCH 28/29] gfx1250 step: router_fast (VLLM_DSV41_MONO_ROUTER_FAST)
+ - the c1 FFN Sinkhorn CTA sums all NL1 mix_l1 blocks itself (mix_l1_all) off
+ the shared UG; the 72 tiles over the other 15 shared CTAs (shared_ug shn)
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../amd/test_gfx1250_step_build.py            |  6 ++-
+ .../amd/test_gfx1250_step_runner.py           | 12 +++--
+ .../amd/mono/gfx1250/kernels/front.py         | 29 +++++++++++
+ .../amd/mono/gfx1250/kernels/moe.py           |  5 +-
+ .../amd/mono/gfx1250/kernels/step.py          | 48 +++++++++++++------
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 21 +++++---
+ 6 files changed, 92 insertions(+), 29 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 754af0d..13ccfaa 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -183,13 +183,15 @@ def test_the_two_layer_orderings_are_builds_of_their_launches():
+     early = {"target": elf("target", wqkv_early=True), "draft": elf("draft", wqkv_early=True)}
+     fronts = [elf("target", index_front=mode) for mode in (1, 2)]
+     x8 = elf("target", x8_row=True)   # the one-request target's shared CTAs' x8_self load order
+-    assert len({target, early["target"], *fronts, x8}) == 5 and early["draft"] != draft
+-    for code in (early["target"], *fronts, x8):
++    rf = elf("target", router_fast=True)   # the one-request target's FFN Sinkhorn CTA off the shared UG
++    assert len({target, early["target"], *fronts, x8, rf}) == 6 and early["draft"] != draft
++    for code in (early["target"], *fronts, x8, rf):
+         assert Q.code_object_target(code) == (C.ARCH, 32)
+         assert Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
+     assert Q.scratch_bytes(early["draft"]) <= SCRATCH_BOUND["draft"]
+     assert elf("draft", index_front=2) == draft
+     assert elf("draft", x8_row=True) == draft   # the draft launch is unchanged
++    assert elf("draft", router_fast=True) == draft
+     assert elf("target") == target
+     with pytest.raises(AssertionError):
+         step.build(C.ROWS_PER_REQ, 0, part="target", sources="test", kv_rec="fp8", index_front=3)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index 87fba05..ba734fc 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -316,11 +316,13 @@ class FakeHip:
+ 
+ 
+ def test_the_layer_orderings_are_read_from_the_environment():
+-    assert R.layer_orderings({}) == (False, 0, False)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2, False)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1, False)
+-    assert R.layer_orderings({R.X8_ROW_ENV: "1"}) == (False, 0, True)
+-    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"}, {R.X8_ROW_ENV: "2"}):
++    assert R.layer_orderings({}) == (False, 0, False, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2, False, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1, False, False)
++    assert R.layer_orderings({R.X8_ROW_ENV: "1"}) == (False, 0, True, False)
++    assert R.layer_orderings({R.ROUTER_FAST_ENV: "1"}) == (False, 0, False, True)
++    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"},
++                {R.X8_ROW_ENV: "2"}, {R.ROUTER_FAST_ENV: "2"}):
+         with pytest.raises(R.MonoUnsupported):
+             R.layer_orderings(bad)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
+index 6483864..1bc9070 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/front.py
+@@ -1163,6 +1163,35 @@ def mix_l1(c, j):
+         hx.atomic_add(c["cnt3"], 1)
+ 
+ 
++@ASTRewriter.transform
++def mix_l1_all(c):
++    """(router_fast) `mix_l1` of all NL1 level-1 blocks on ONE CTA (the Sinkhorn CTA, past its owner post), so the
++    Sinkhorn no longer waits for a shared UG. Thread chunk over (block j < NL1, token tok, value v < 25): sums owners
++    [OPL j, OPL (j + 1)) of part2 into part3[j] in the SAME owner order as `mix_l1` (part3 [j][tok][v] bit-identical),
++    one drain, one count of NL1 on cnt3 (the Sinkhorn's wait). c: t part2 part3 cnt2 cnt3 TR."""
++    t = c["t"]
++    if t == 0:
++        hx.wait_count(c["cnt2"], NOWN, 14)
++    hx.bar()
++    NT = NL1 * TG * 25
++    for p in range_constexpr((NT + 255) // 256):
++        ti = t + 256 * p
++        if ti < NT:
++            j = ti // (TG * 25)
++            tok = (ti // 25) % TG
++            v = ti % 25
++            k0 = j * OPL
++            pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * 8 + tok) * 32 + v) * 4, F32) for k in range(OPL)]
++            s = F32(0.0)
++            for k in range_constexpr(OPL):
++                s = s + (k0 + k < NOWN).select(pv[k], F32(0.0))
++            hx.stx_dev(c["part3"] + i64((j * 8 + tok) * 32 + v) * 4, s)
++    hx.wait_storecnt0()
++    hx.bar()
++    if t == 0:
++        hx.atomic_add(c["cnt3"], NL1)
++
++
+ @ASTRewriter.transform
+ def sinkhorn2(c):
+     """CTA 1: front_E2's Sinkhorn (wave = token, lane = comb element) from the 256 owners' partials.
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+index d12c6e4..22710f1 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+@@ -1615,8 +1615,9 @@ def shared_ug(c, j, TR):
+         t0 = j
+         t1 = j + 1
+     else:
+-        t0 = (SHT * j) // NSC
+-        t1 = (SHT * (j + 1)) // NSC
++        NSC_ = c.get("shn", NSC)   # (router_fast) the 72 tiles over NSC - 1 CTAs (the Sinkhorn CTA runs none), still <= SHT_MAX each
++        t0 = (SHT * j) // NSC_
++        t1 = (SHT * (j + 1)) // NSC_
+     tid = [fx.min(t0 + q, t1 - 1) for q in range(SMX)]   # (a 4-tile CTA's 5th: its last tile again, not stored)
+     base = [c["shplane"] + i64((tid[q] // 4) * UGU) * UNIT8 for q in range(SMX)]
+     acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(SMX)]
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index db5d007..33505b4 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -307,7 +307,7 @@ def index_front_lds(TR, mode):
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+           index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
+-          wqkv_early=False, index_front=0, x8_row=False):
++          wqkv_early=False, index_front=0, x8_row=False, router_fast=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -364,6 +364,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         x8_row = False
+     if x8_row:
+         keyed = keyed + (("x8_row", True),)
++    # router_fast: the one-request target's FFN Sinkhorn CTA runs no shared UG tile and no x8_self; it sums all NL1
++    # mix_l1 blocks itself (mix_l1_all) then runs the Sinkhorn (off the shared UG's path), and the other 15 shared CTAs
++    # take the 72 shared tiles (shared_ug shn = NSC - 1). Same math / order (bit-identical); off by default.
++    router_fast = bool(router_fast)
++    if part == "draft" or TR != D.ROWS_PER_REQ:
++        router_fast = False
++    if router_fast:
++        keyed = keyed + (("router_fast", True),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -510,7 +518,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
+-                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front, x8r=x8_row), Ly)
++                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front, x8r=x8_row, rf=router_fast), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -1398,20 +1406,32 @@ def layer_part(E, Ly, part):
+               xflag=plog(V3F0 + F_X[0]) + i64(par) * 4096, xtag=hx.epoch32(tep, Ly, F_X[1]), **fpf)
+     S.iprefetch(16, nl=31)
+     X8R = bool(E.get("x8r", False)) if (not DRS and Lx["MT"] == 1) else False   # (x8_row) the one-request target only
++    RF = bool(E.get("rf", False)) if (not DRS and Lx["MT"] == 1) else False   # (router_fast) the one-request target only
+     shc, rr_, ss_ = MS.rslot(b)
+     if shc:   # the shared expert's UG (all rows), then (6 of them) the FFN mix sums + Sinkhorn
+-        FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
+-                        norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
+-        jsh = b - MS.SC0
+-        MS.shared_ug(cr, b - MS.SC0, TR)
+-        if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
+-            FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1)),
+-                      b - (MS.SC0 + 6))
+-            if b == MS.SC0 + 6 + FS.NL1 - 1:
+-                FS.sinkhorn2(dict(t=t, w=w, l=l, sm=sm + FLO + 160000, part3=plog(P3F), hsc=ltab(fp, Ly, "hsc")(),
+-                                  hbs=ltab(fp, Ly, "hbs")(), npre=fptr(fp, "npre"), npost=fptr(fp, "npost"),
+-                                  ncomb=fptr(fp, "ncomb"), rms_eps=D.RMS_EPS, hc_eps=1e-6,
+-                                  cnt3=lc + i64(LY.MIX_L1), done=lc + i64(LY.SINK_DONE)))
++        SKB = MS.SC0 + 6 + FS.NL1 - 1   # the Sinkhorn CTA
++        sink = dict(t=t, w=w, l=l, sm=sm + FLO + 160000, part3=plog(P3F), hsc=ltab(fp, Ly, "hsc")(),
++                    hbs=ltab(fp, Ly, "hbs")(), npre=fptr(fp, "npre"), npost=fptr(fp, "npost"),
++                    ncomb=fptr(fp, "ncomb"), rms_eps=D.RMS_EPS, hc_eps=1e-6,
++                    cnt3=lc + i64(LY.MIX_L1), done=lc + i64(LY.SINK_DONE))
++        if fx.const_expr(RF):   # (router_fast) the Sinkhorn CTA runs no x8_self; the 72 tiles over the other 15 shared CTAs
++            if b != SKB:
++                FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
++                                norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
++                jrf = (b - MS.SC0) - (b > SKB).select(fx.Int32(1), fx.Int32(0))
++                MS.shared_ug(dict(cr, shn=MS.NSC - 1), jrf, TR)
++            else:   # SKB: every mix_l1 block itself (one drain, one count of NL1), then the Sinkhorn -- off the shared UG
++                FS.mix_l1_all(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1), TR=TR))
++                FS.sinkhorn2(sink)
++        else:
++            FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
++                            norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
++            MS.shared_ug(cr, b - MS.SC0, TR)
++            if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
++                FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1)),
++                          b - (MS.SC0 + 6))
++                if b == SKB:
++                    FS.sinkhorn2(sink)
+     else:
+         crr = dict(cr, row=fx.min(rr_, fx.Int32(TR - 1)))
+         if rr_ < TR:
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index db21c54..28b7c1f 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -102,6 +102,9 @@ INDEX_FRONT_ENV = "VLLM_DSV41_MONO_INDEX_FRONT"
+ # "1": the one-request target's shared CTAs' x8_self issues iteration 0's x1 / nw loads with the rstd partials, one
+ # load round trip past the owners' flags (`step.build(x8_row=True)`); the same loads / values / stores.
+ X8_ROW_ENV = "VLLM_DSV41_MONO_X8_ROW"
++# "1": the one-request target's FFN Sinkhorn CTA runs no shared UG tile and no x8_self; it sums all NL1 mix_l1 blocks
++# itself then runs the Sinkhorn, and the other 15 shared CTAs take the 72 tiles (`step.build(router_fast=True)`).
++ROUTER_FAST_ENV = "VLLM_DSV41_MONO_ROUTER_FAST"
+ # A file prefix: every CTA stamps up to eight points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -223,8 +226,9 @@ def rotation_mode(value: str | None) -> str | int | None:
+     raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+ 
+ 
+-def layer_orderings(environ=os.environ) -> tuple[bool, int, bool]:
+-    """`WQKV_EARLY_ENV`, `INDEX_FRONT_ENV`, `X8_ROW_ENV`: (wqkv_early, index_front, x8_row) of `step.build`."""
++def layer_orderings(environ=os.environ) -> tuple[bool, int, bool, bool]:
++    """`WQKV_EARLY_ENV`, `INDEX_FRONT_ENV`, `X8_ROW_ENV`, `ROUTER_FAST_ENV`:
++    (wqkv_early, index_front, x8_row, router_fast) of `step.build`."""
+     early = environ.get(WQKV_EARLY_ENV) or "0"
+     if early not in ("0", "1"):
+         raise MonoUnsupported(f"{WQKV_EARLY_ENV}={early!r}: 0 or 1")
+@@ -234,7 +238,10 @@ def layer_orderings(environ=os.environ) -> tuple[bool, int, bool]:
+     x8 = environ.get(X8_ROW_ENV) or "0"
+     if x8 not in ("0", "1"):
+         raise MonoUnsupported(f"{X8_ROW_ENV}={x8!r}: 0 or 1")
+-    return early == "1", int(front), x8 == "1"
++    rf = environ.get(ROUTER_FAST_ENV) or "0"
++    if rf not in ("0", "1"):
++        raise MonoUnsupported(f"{ROUTER_FAST_ENV}={rf!r}: 0 or 1")
++    return early == "1", int(front), x8 == "1", rf == "1"
+ 
+ 
+ def rotation_class(stamps: np.ndarray) -> int | None:
+@@ -517,7 +524,7 @@ class StepRunner:
+             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+         self._ug_fp4 = ug_act == "fp4"
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
+-        self._wqkv_early, self._index_front, self._x8_row = layer_orderings()
++        self._wqkv_early, self._index_front, self._x8_row, self._router_fast = layer_orderings()
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -594,7 +601,8 @@ class StepRunner:
+             + (", layer stamps (a measurement build)" if self._layer_stamps else "")
+             + (", the next layer's stage-A weights prefetched early" if self._wqkv_early else "")
+             + (f", index front before stage C (mode {self._index_front})" if self._index_front else "")
+-            + (", x8 rows one round trip past the flags" if self._x8_row else ""), self.rank,
++            + (", x8 rows one round trip past the flags" if self._x8_row else "")
++            + (", router fast (the Sinkhorn CTA off the shared UG)" if self._router_fast else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -611,7 +619,8 @@ class StepRunner:
+             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
+                     sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
+                     draft_stamps=self._gap, layer_stamps=self._layer_stamps, wqkv_early=self._wqkv_early,
+-                    index_front=self._index_front if part == "target" else 0, x8_row=self._x8_row)
++                    index_front=self._index_front if part == "target" else 0, x8_row=self._x8_row,
++                    router_fast=self._router_fast)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+-- 
+2.43.0
+

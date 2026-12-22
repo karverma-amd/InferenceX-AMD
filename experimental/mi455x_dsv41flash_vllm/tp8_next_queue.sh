@@ -41,6 +41,7 @@ Q=${Q:-$HERE/runs/tp8/next_$(date -u +%m%d_%H%M)}
 SSH="ssh -q -o BatchMode=yes -o ConnectTimeout=10 $PEER"
 WIP="$HERE/patches_tp8_next $HERE/patches_tp8_wip"
 FRONT="$HERE/patches_tp8_next $HERE/patches_tp8_front"
+FP8LEV="$HERE/patches_tp8_next $HERE/patches_tp8_front $HERE/patches_tp8_fp8levers"   # front + the fp8 levers (x8_row, router_fast, prime_draft)
 BOTH_ORD="VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2"
 SW=${EXTRA_ENV-VLLM_DSV41_MONO_TABLE_REUSE=1 VLLM_DSV41_MONO_ROUND=1 VLLM_DSV41_MONO_HOLD_OUTPUT=1}
 export NAME
@@ -106,6 +107,11 @@ for stage in $STAGES; do
     wqkv) OUT="$out" NEXT=1 NEXT_DIR="$FRONT" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_WQKV_EARLY=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     ifront1|ifront2) OUT="$out" NEXT=1 NEXT_DIR="$FRONT" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW VLLM_DSV41_MONO_INDEX_FRONT=${stage#ifront}" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
     front_profile) AB="$out" ARMS=front SLICE_S=180 "$HERE/tp8_slices.sh" > "$Q/$stage.log" 2>&1 ;;
+    front_x8row) OUT="$out" NEXT=1 NEXT_DIR="$FP8LEV" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW $BOTH_ORD VLLM_DSV41_MONO_X8_ROW=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    front_rfast) OUT="$out" NEXT=1 NEXT_DIR="$FP8LEV" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW $BOTH_ORD VLLM_DSV41_MONO_ROUTER_FAST=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    front_all) OUT="$out" NEXT=1 NEXT_DIR="$FP8LEV" INDEX_DTYPE=mxfp4 EXTRA_ENV="$SW $BOTH_ORD VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_ROUTER_FAST=1" "$HERE/tp8_run.sh" > "$Q/$stage.log" 2>&1 ;;
+    front_rfast_gsm8k) OUT="$out" NEXT=1 NEXT_DIR="$FP8LEV" INDEX_DTYPE=mxfp4 RECALL=1 EXTRA_ENV="$SW $BOTH_ORD VLLM_DSV41_MONO_ROUTER_FAST=1" "$HERE/tp8_gsm8k.sh" > "$Q/$stage.log" 2>&1 ;;
+    front_all_gsm8k) OUT="$out" NEXT=1 NEXT_DIR="$FP8LEV" INDEX_DTYPE=mxfp4 RECALL=1 EXTRA_ENV="$SW $BOTH_ORD VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_ROUTER_FAST=1" "$HERE/tp8_gsm8k.sh" > "$Q/$stage.log" 2>&1 ;;
     profile) AB="$out" ARMS=mxfp4 SLICE_S=180 "$HERE/tp8_slices.sh" > "$Q/$stage.log" 2>&1 ;;
     *) echo "unknown stage $stage" ;;
   esac
@@ -139,7 +145,13 @@ for stage in $STAGES; do
       [ "$nrank" = 8 ] || why=${why:-"the check build compared on $nrank ranks, not 8 ($ncmp lines)"}
       [ "$ndiff" = 0 ] || why=${why:-"pick sets differed from their owners' ($ndiff of $ncmp lines)"}
     fi
-    if [ "$stage" = gsm8k ] || [ "$stage" = split_gsm8k ] || [ "$stage" = front_gsm8k ]; then   # every record found on both paths, but one a check (the model's own misses)
+    case $stage in   # the fp8 levers' build lines, on all 8 ranks (bit-identical reorders behind their switches)
+      front_x8row|front_all|front_all_gsm8k) [ "$(echo "$all" | grep -c "x8 rows one round trip past the flags")" = 8 ] || why=${why:-"x8_row was not built on 8 ranks"} ;;
+    esac
+    case $stage in
+      front_rfast|front_rfast_gsm8k|front_all|front_all_gsm8k) [ "$(echo "$all" | grep -c "router fast (the Sinkhorn CTA off the shared UG)")" = 8 ] || why=${why:-"router_fast was not built on 8 ranks"} ;;
+    esac
+    if [ "$stage" = gsm8k ] || [ "$stage" = split_gsm8k ] || [ "$stage" = front_gsm8k ] || [ "$stage" = front_rfast_gsm8k ] || [ "$stage" = front_all_gsm8k ]; then   # every record found on both paths, but one a check (the model's own misses)
       grep -E "^RECALL" "$Q/$stage.log"
       [ "$(grep -cE "^RECALL" "$Q/$stage.log")" = 4 ] || why=${why:-"recall.py did not finish its four checks"}
       grep -E "^RECALL" "$Q/$stage.log" | grep -qvE "record found (19|20)/20" && why=${why:-"recall.py did not find its records"}
