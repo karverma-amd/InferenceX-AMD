@@ -2,7 +2,7 @@
 
 DEP8 is TP1 with 8 data-parallel ranks and expert-parallel MoE, here over two 4-GPU MI455X hosts in one UALink pod.
 It runs on the same image and patch series as the concurrency-1 results (`../README.md`, `../README_TP8.md`), with
-ten more patches (`../patches_dep8/`, 0027–0036) that are all off unless their switch is set.
+eleven more patches (`../patches_dep8/`, 0027–0037) that are all off unless their switch is set.
 
 **State (2026-12-22):** the server runs with five gfx1250 fast paths ported from what ATOM uses. Its one-hour
 AgentX run gave interactivity P90 61.2 tok/s and 154,262 tok/s per GPU with no errors: 2.7 times the interactivity
@@ -70,9 +70,10 @@ default; with all of them off the concurrency-1 paths are unchanged.
 | 0034 | `VLLM_DSV41_GFX1250_INDEXER_NATIVE=1`, `VLLM_DSV41_GFX1250_INDEXER_CANDIDATES=1` | Indexer scorers that read the MXFP4 key cache in place; candidate layers score only their candidate keys | `port_checks/indexer/` all pass, top-512 sets identical | same selections |
 | 0035 | `VLLM_DSV41_GFX1250_DRAFT_META=1`, `VLLM_DSV41_GFX1250_DECODE_META=1`, `VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG=1` | Draft and target SWA metadata in fewer launches; grouped-GEMM rows for the 16-expert draft MoE. **In no run yet** | `port_checks/draft/` all pass | metadata identical; draft MoE last-bit |
 | 0036 | `VLLM_MEGA_MOE_RECV_BOUND_COARSE=1` | The MegaMoE receive bound rounded to four significant bits, which stops a 1.2 ms config-table scan on eager MoE steps. **In no run yet** | none (no numeric change) | same |
+| 0037 | `VLLM_MEGA_MOE_SHARED_ADD=1`, `VLLM_MEGA_MOE_MAX_TOKENS`, `VLLM_MEGA_MOE_DECODE_MAX_TOKENS`, `VLLM_MEGA_MOE_PLAN_PREFETCH=1`, `VLLM_MEGA_MOE_COMBINE_WIRE` | MegaMoE's combine adds the shared expert's output; an arena smaller than the scheduler's step (wider steps run as several calls), which is what lets S1F launch at 8 ranks; a second small arena for decode steps; a startup check of the S1F plan's shared memory. **Never run on a GPU** | `port_checks/mega2/`, not run | same, except the combine wire |
 
 The one-hour run used 0027–0034, with a 0034 that differs from the committed one by a comment and a line wrap.
-The whole series passes the host test folders in the image without a GPU (378 passed, 36 skipped).
+The whole series passes the host test folders in the image without a GPU (409 passed, 36 skipped).
 
 Host-only tests ship in the patches (`tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py`,
 `tests/models/deepseek_v41/amd/test_gfx1250_*.py`, `test_mhc_fused_gfx1250.py`); each port's `report.md` under
@@ -121,10 +122,14 @@ scheduler settings (128 sequences a rank, 32,768 batched tokens, the cross-DP pr
    carries about 150 rows a rank with the draft rows) and no prefill gather. Its cache planning, graph capture and
    draft steps have never run in a server; first start with `VLLM_DSV41_GFX1250_MLA_AITER_CHECK=1`.
 3. **The draft-step patches** (0035, 0036; GPU check passed, in no server run yet). Estimated 1–3 ms a step.
-4. **S1F** (aiter's stage-1 fused dispatch + GEMM1). At 8 ranks x 32,768 tokens its plan kernel asks for more
-   shared memory than a workgroup may have (`port_checks/s1f_ep8.md`); `MAX_BATCHED=16384` avoids that, but the
-   one-host reproducer (two ranks a GPU) then hit a hardware exception at 1,024 tokens, so it needs a test on eight
-   GPUs. `pending_patches/aiter_s1f_plan_lds_cap.patch` is an unapplied aiter backport of the newer builds' limit.
+4. **S1F** (aiter's stage-1 fused dispatch + GEMM1; 14 FFN launches a layer become 10 with it and
+   `VLLM_MEGA_MOE_SHARED_ADD=1`, by reading the code). At 8 ranks x 32,768 tokens its plan kernel asks for more
+   shared memory than a workgroup may have (`port_checks/s1f_ep8.md`; its "any size up to 24,576" is wrong, see
+   `port_checks/mega2/report.md`). 0037's `VLLM_MEGA_MOE_MAX_TOKENS=16384` gives MegaMoE ATOM's arena size while the
+   scheduler keeps 32,768. The hardware exception the one-host reproducer hit at 1,024 tokens is expected with two
+   ranks on a GPU (the stage-1 kernel needs every workgroup resident), so it is no evidence against eight GPUs;
+   S1F at 8 ranks with one rank a GPU is still unrun. Never run the reproducer with `NPROC=8` and S1F on.
+   `pending_patches/aiter_s1f_plan_lds_cap.patch` is the alternative, an unapplied aiter backport.
 5. **A per-component timing of one decode step** at 25–32 requests a rank. The step is 50 ms against roughly 11 ms
    implied by ATOM's result; nothing measured says where the rest goes. Candidates from the code comparison: the
    remaining launches a layer (inverse RoPE, query quantize, bf16 `wo_a`), the fp32 router GEMM on aiter's untuned
@@ -142,7 +147,7 @@ scheduler settings (128 sequences a rank, 32,768 batched tokens, the cross-DP pr
 |---|---|
 | `../dep8_serve.sh` | One host's container: the patches, `vllm serve` with DP and EP, and the router on the head |
 | `../dep8.sh` | Both hosts: `sync`, `check`, `start`, `status`, `stop` |
-| `../patches_dep8/` | Patches 0027–0036 |
+| `../patches_dep8/` | Patches 0027–0037 |
 | `pending_patches/` | The unapplied aiter S1F backport draft |
 | `port_checks/<port>/` | Each port's standalone GPU check (`gpu_check.sh`, written for `/tmp/rb_port/<port>`: set `TREE` to a patched vLLM checkout) and its report |
 | `port_checks/atom_vs_vllm_kernels.md`, `port_checks/s1f_ep8.md` | The two investigations |

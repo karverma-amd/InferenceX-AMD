@@ -1,0 +1,1984 @@
+From cda50ec12b2cc2419b4f0ca5caf4fe90d478ec56 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Tue, 22 Dec 2026 02:13:15 +0000
+Subject: [PATCH 37/37] MegaMoE on gfx1250: the shared expert in the combine,
+ arenas apart from the scheduler's step, an S1F plan check (switches, all off)
+
+What AITER's MegaMoEGfx1250 (0.1.31) offers and ATOM's driver uses, behind
+switches that are off by default; with them off the call into AITER is the
+one it was (same recipe, same arguments).
+
+VLLM_MEGA_MOE_SHARED_ADD=1: the combine adds the shared expert's output
+(`shared_add=`), one launch less a layer. The shared expert is launched
+before the routed experts; in the steps that use the side stream the
+combine waits for its event (`shared_ready=`). The result is then MegaMoE's
+output buffer, not a new tensor.
+
+VLLM_MEGA_MOE_PLAN_PREFETCH=1: the compact plan goes out right after the
+router, so its wait for the peers' counts overlaps the shared expert.
+Needs SHARED_ADD, the compact dispatch and AITER_MEGA_S1F=0.
+
+VLLM_MEGA_MOE_MAX_TOKENS=N: the arena holds N tokens a rank instead of
+--max-num-batched-tokens. A step with more tokens on some rank runs as
+ceil(widest rank / N) MegaMoE calls a layer, laid out from the DP group's
+counts so that every rank makes the same calls (a rank with no rows left
+sends one zero row). This is what lets AITER's stage-1 kernel (S1F) run at
+8 ranks: its plan keeps a table in LDS that grows with the arena, 418,816 B
+at 8 x 32768 tokens against the 327,680 B a workgroup may have, 290,816 B
+at 8 x 16384.
+
+VLLM_MEGA_MOE_DECODE_MAX_TOKENS=N: a second arena of N tokens a rank for
+the steps where no rank has more than N tokens. AITER sizes its compact
+plan by the arena: only an arena of at most 8192 routes keeps the plan's
+route table in LDS.
+
+VLLM_MEGA_MOE_COMBINE_WIRE=fp4|fp8: the return trip quantized on the steps
+where some rank has more than VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS tokens.
+
+With S1F requested, an arena whose plan does not fit the LDS is refused
+when the MegaMoE is built, with the numbers, instead of failing in HIP at
+the first step (hipErrorInvalidValue raised by a later call).
+
+The settings every EP rank has to share now include the new switches and
+the AITER variables that pick the tiles and the stage-1 kernel.
+
+Host tests: the settings, the step layout over random token counts (same
+calls on every rank, every row once, bounds that cover what is sent), the
+forward against a stand-in MegaMoE with AITER's argument checks, the MoE
+block's stream order, the S1F check against AITER's own tiles, and a
+compile for gfx1250 of the 14 kernels the switches launch, where the S1F
+plan's LDS is read from the compiler's IR and compared.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../amd/gfx1250_mega_moe_compile.py           | 233 ++++++++++
+ .../deepseek_v4/amd/test_mega_moe_gfx1250.py  | 385 +++++++++++++++++
+ .../amd/test_mega_moe_gfx1250_compile.py      |  28 ++
+ .../amd/test_mega_moe_gfx1250_step.py         | 398 ++++++++++++++++++
+ vllm/models/deepseek_v4/amd/mega_moe.py       | 165 +++++++-
+ .../deepseek_v4/amd/mega_moe_gfx1250.py       | 397 ++++++++++++++++-
+ vllm/models/deepseek_v4/amd/model.py          |  80 +++-
+ 7 files changed, 1650 insertions(+), 36 deletions(-)
+ create mode 100644 tests/models/deepseek_v4/amd/gfx1250_mega_moe_compile.py
+ create mode 100644 tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_compile.py
+ create mode 100644 tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_step.py
+
+diff --git a/tests/models/deepseek_v4/amd/gfx1250_mega_moe_compile.py b/tests/models/deepseek_v4/amd/gfx1250_mega_moe_compile.py
+new file mode 100644
+index 0000000..c3b10ea
+--- /dev/null
++++ b/tests/models/deepseek_v4/amd/gfx1250_mega_moe_compile.py
+@@ -0,0 +1,233 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compile, for gfx1250 and without a GPU, the AITER MegaMoE kernels that the
++gfx1250 MegaMoE switches bring into use, at DeepSeek-V4.1-Flash's shapes over
++8 ranks, and read each launch's LDS size from the compiler's IR. Run as a
++script (`python3 gfx1250_mega_moe_compile.py`): one line a kernel, exit 1 if
++one fails, exit 2 when AITER or FlyDSL is missing.
++test_mega_moe_gfx1250_compile.py runs it in a process of its own, because the
++target and the compile-only mode are process-wide.
++
++  combine reduce, bf16 wire, with and without the shared expert's rows
++      (VLLM_MEGA_MOE_SHARED_ADD), top-6 (target) and top-3 (draft)
++  combine reduce on the fp4 and fp8 wires (VLLM_MEGA_MOE_COMBINE_WIRE)
++  the compact plan of a 1024-token arena (VLLM_MEGA_MOE_DECODE_MAX_TOKENS)
++      and of the 16384-token one (VLLM_MEGA_MOE_MAX_TOKENS)
++  the S1F plan at 8 ranks: its LDS is what `s1f_plan_lds_bytes` computes
++
++This shows the kernels build for the target and what they ask of a
++workgroup. It does not run them.
++"""
++
++import os
++import re
++import shutil
++import sys
++import tempfile
++import traceback
++
++_TMP = tempfile.mkdtemp(prefix="mega_moe_compile_")
++# AITER asks rocminfo for the GPU when it is imported.
++with open(os.path.join(_TMP, "rocminfo"), "w") as _tool:
++    _tool.write("#!/bin/sh\necho '  Name:                    gfx1250'\n")
++os.chmod(os.path.join(_TMP, "rocminfo"), 0o755)
++os.environ["PATH"] = f"{_TMP}:{os.environ['PATH']}"
++os.environ["CU_NUM"] = "256"
++os.environ["FLYDSL_GPU_ARCH"] = "gfx1250"
++# the plan links MoRI's device library, built for the arch named here
++os.environ["MORI_GPU_ARCHS"] = "gfx1250"
++os.environ["COMPILE_ONLY"] = "1"
++os.environ["FLYDSL_DUMP_IR"] = "1"
++os.environ["FLYDSL_DUMP_DIR"] = os.path.join(_TMP, "ir")
++os.environ.setdefault("AITER_LOG_LEVEL", "WARNING")
++
++try:
++    import flydsl.compiler as flyc
++    import flydsl.expr as fx
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import combine, compact_plan
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_fused
++except Exception as error:  # noqa: BLE001
++    print(f"skipped: AITER's gfx1250 MegaMoE does not import ({error})")
++    sys.exit(2)
++
++from vllm.models.deepseek_v4.amd import mega_moe_gfx1250 as mm  # noqa: E402
++
++HIDDEN, WORLD = 5120, 8
++_LAUNCH = re.compile(
++    r"blocks in \(([^)]*)\) threads in \(([^)]*)\)\s+dynamic_shared_memory_size "
++    r"%c(\d+)"
++)
++
++
++def compile_one(name: str, launch, *args) -> int | None:
++    """Compile `launch`; its dynamic LDS bytes, or None when it has none."""
++    ir = os.environ["FLYDSL_DUMP_DIR"]
++    shutil.rmtree(ir, ignore_errors=True)
++    flyc.compile(launch, *args)
++    (folder,) = os.listdir(ir)
++    with open(os.path.join(ir, folder, "17_final_isa.s")) as isa:
++        text = isa.read()
++    if ".amdhsa_kernel" not in text or "gfx1250" not in text:
++        raise RuntimeError(f"{name}: no gfx1250 kernel in the final assembly")
++    with open(os.path.join(ir, folder, "00_origin.mlir")) as origin:
++        found = _LAUNCH.search(origin.read())
++    return int(found.group(3)) if found else None
++
++
++def _config(combine_wire: str):
++    """AITER's config of the target's MegaMoE with this combine wire built."""
++    from aiter import ActivationType, QuantType
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
++        CombineKind,
++        DispatchKind,
++        ExpertComputeConfig,
++        MegaMoEGeometry,
++        MegaMoERecipe,
++    )
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import MegaMoEConfig
++    from aiter.ops.flydsl.moe_common import GateMode
++
++    return MegaMoEConfig(
++        recipe=MegaMoERecipe(
++            dispatch=DispatchKind.COMPACT,
++            combine=CombineKind.FUSED_SCATTER,
++            dispatch_wire="fp4",
++            combine_wires=("bf16", combine_wire),
++            compute=ExpertComputeConfig(
++                activation=ActivationType.Silu,
++                gate_mode=GateMode.INTERLEAVE.value,
++                quant_type=QuantType.per_1x32,
++                swiglu_limit=10.0,
++            ),
++        ),
++        geometry=MegaMoEGeometry(
++            rank=0,
++            world_size=WORLD,
++            model_dim=HIDDEN,
++            inter_dim=2304,
++            experts=384,
++            topk=6,
++            max_tokens_per_rank=16384,
++        ),
++    )
++
++
++def reduces():
++    for topk in (6, 3):
++        for add_shared in (False, True):
++            yield (
++                f"combine reduce bf16 top-{topk} add_shared={int(add_shared)}",
++                combine._make_combine_direct_reduce(
++                    experts_per_token=topk,
++                    hidden_dim=HIDDEN,
++                    slot_stride_nbytes=HIDDEN * 2,
++                    add_shared=add_shared,
++                ),
++                (0, 0, 150, 0, combine.combine_direct_reduce_blocks(HIDDEN, 150)),
++                None,
++            )
++    for wire, bits in (("fp4", 4), ("fp8", 8)):
++        toks, chunks = combine_fused._combine_tile(
++            topk=6, hidden_dim=HIDDEN, quant_bits=bits
++        )
++        lanes = toks * chunks * combine_fused._COMBINE_CHUNK_ELEMS // 16
++        stride = _config(wire).combine_slot_stride_for(bits)
++        for add_shared in (False, True):
++            yield (
++                f"combine reduce {wire} top-6 add_shared={int(add_shared)}",
++                combine._make_combine_fused_reduce(
++                    experts_per_token=6,
++                    hidden_dim=HIDDEN,
++                    block_num=512,
++                    warp_num_per_block=lanes // 32,
++                    slot_stride_nbytes=stride,
++                    quant_bits=bits,
++                    tokens_per_block=toks,
++                    chunks_per_iter=chunks,
++                    add_shared=add_shared,
++                ),
++                (0, 0, 0, 4096, 0),
++                None,
++            )
++
++
++def plans():
++    for experts, topk, capacity, tile, tokens, s1f in (
++        (384, 6, 1024, 16, 150, False),
++        (128, 3, 1024, 64, 150, False),
++        (384, 6, 16384, 16, 150, False),
++        (384, 6, 1024, 16, 150, True),
++        (384, 6, 16384, 16, 150, True),
++        (384, 6, 16384, 16, 16384, True),
++    ):
++        epr = experts // WORLD
++        routes = capacity * topk
++        rows = compact_plan.compact_row_capacity(
++            max_recv=WORLD * capacity, topk=topk, experts_per_rank=epr, tile_m=64
++        )
++        extra, tail, expect = {}, (), None
++        blocks = 1
++        if s1f:
++            full = compact_plan.compact_plan_waves(npes=WORLD, max_routes=routes)
++            step = compact_plan.compact_plan_waves(npes=WORLD, max_routes=tokens * topk)
++            waves = max(16, step)
++            blocks = compact_plan.compact_plan_blocks(tokens * topk)
++            extra = dict(
++                plan_waves=None if waves == full else waves,
++                plan_blocks=blocks,
++                s1f=True,
++                write_tok_map=False,
++                align_m=tile,
++            )
++            tail = (0, 0, 0, 0, 0)
++            expect = mm.s1f_plan_lds_bytes(
++                world_size=WORLD,
++                experts_per_rank=epr,
++                compact_rows=rows,
++                max_routes=routes,
++                flag_tile=tile,
++                plan_blocks=blocks,
++            )
++        yield (
++            f"compact plan top-{topk} arena {capacity} tokens a rank, "
++            f"{tokens}-token step, {blocks} block(s), s1f={int(s1f)}",
++            compact_plan.compile_tdm_compact_plan(
++                rank=0,
++                npes=WORLD,
++                experts_per_rank=epr,
++                topk=topk,
++                tile_m=tile,
++                compact_cap=rows,
++                off_hist=1 << 20,
++                off_done=1 << 21,
++                hist_stride=compact_plan.compact_hist_stride(
++                    npes=WORLD, experts_per_rank=epr, max_routes=routes
++                ),
++                max_routes=routes,
++                hist_pingpong=False,
++                **extra,
++            ),
++            (0,) * 8 + (0, tokens) + tail,
++            expect,
++        )
++
++
++def main() -> int:
++    done = failed = 0
++    for name, launch, args, expect in (*reduces(), *plans()):
++        done += 1
++        try:
++            lds = compile_one(name, launch, *args, fx.Stream(0))
++            if expect is not None and lds != expect:
++                raise RuntimeError(f"LDS {lds} B, s1f_plan_lds_bytes says {expect} B")
++            print(f"ok   {name}: LDS {lds} B", flush=True)
++        except Exception:  # noqa: BLE001
++            failed += 1
++            print(f"FAIL {name}\n{traceback.format_exc()}", flush=True)
++    print(f"{done - failed} of {done} kernels compiled for gfx1250")
++    shutil.rmtree(_TMP, ignore_errors=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+index 5875efe..1a11c40 100644
+--- a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
++++ b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+@@ -16,6 +16,14 @@ _ENV = (
+     "VLLM_MEGA_MOE_RECV_BOUND",
+     "VLLM_MEGA_MOE_RECV_BOUND_COARSE",
+     "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG",
++    "VLLM_MEGA_MOE_SHARED_ADD",
++    "VLLM_MEGA_MOE_PLAN_PREFETCH",
++    "VLLM_MEGA_MOE_MAX_TOKENS",
++    "VLLM_MEGA_MOE_DECODE_MAX_TOKENS",
++    "VLLM_MEGA_MOE_COMBINE_WIRE",
++    "VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS",
++    "VLLM_MEGA_MOE_PLAN_LDS_LIMIT",
++    *mm._AITER_LAYOUT_ENV,
+ )
+ 
+ 
+@@ -33,6 +41,8 @@ def aiter_on_gfx1250(monkeypatch, tmp_path):
+     tool.write_text("#!/bin/sh\necho '  Name:                    gfx1250'\n")
+     tool.chmod(0o755)
+     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
++    # the compute units of an MI455X, which AITER's tile tables are keyed by
++    monkeypatch.setenv("CU_NUM", "256")
+     pytest.importorskip("aiter")
+ 
+ 
+@@ -208,3 +218,378 @@ def test_settings_carry_the_new_switches(monkeypatch):
+     assert (on.recv_bound_coarse, on.draft_moe_config) == (True, True)
+     with pytest.raises(RuntimeError, match="same on every EP rank"):
+         mm.check_settings_agree([default, on])
++
++
++# --- round 2: the shared expert in the combine, the arenas, the S1F plan ---
++
++
++def test_the_new_switches_are_off_by_default():
++    settings = mm.MegaMoESettings.from_env()
++    assert not settings.shared_add and not settings.plan_prefetch
++    assert (settings.max_tokens, settings.decode_max_tokens) == (0, 0)
++    assert settings.combine_wire == "bf16" and settings.aiter_env == ()
++    assert not settings.needs_counts
++    # one arena of --max-num-batched-tokens, as before
++    assert mm.arena_capacities(32768, settings) == (32768, 0)
++
++
++def test_the_new_switches_are_read(monkeypatch):
++    for name, value in {
++        "VLLM_MEGA_MOE_SHARED_ADD": "1",
++        "VLLM_MEGA_MOE_PLAN_PREFETCH": "1",
++        "AITER_MEGA_S1F": "0",
++        "VLLM_MEGA_MOE_MAX_TOKENS": "16384",
++        "VLLM_MEGA_MOE_DECODE_MAX_TOKENS": "1024",
++        "VLLM_MEGA_MOE_COMBINE_WIRE": "fp4",
++        "VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS": "4096",
++        "AITER_TDM_TILE_M": "32",
++    }.items():
++        monkeypatch.setenv(name, value)
++    settings = mm.MegaMoESettings.from_env()
++    assert settings.shared_add and settings.plan_prefetch and settings.needs_counts
++    assert (settings.max_tokens, settings.decode_max_tokens) == (16384, 1024)
++    assert (settings.combine_wire, settings.combine_wire_min_tokens) == ("fp4", 4096)
++    assert settings.aiter_env == (("AITER_MEGA_S1F", "0"), ("AITER_TDM_TILE_M", "32"))
++    assert mm.arena_capacities(32768, settings) == (16384, 1024)
++    # an arena is never larger than the scheduler's step, a small arena never
++    # as large as the arena
++    assert mm.arena_capacities(8192, settings) == (8192, 1024)
++    assert mm.arena_capacities(1024, settings) == (1024, 0)
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        # the plan ahead of the shared expert needs the combine to take it,
++        {"VLLM_MEGA_MOE_PLAN_PREFETCH": "1", "AITER_MEGA_S1F": "0"},
++        # ... the compact plan,
++        {
++            "VLLM_MEGA_MOE_PLAN_PREFETCH": "1",
++            "VLLM_MEGA_MOE_SHARED_ADD": "1",
++            "AITER_MEGA_S1F": "0",
++            "VLLM_MEGA_MOE_STAGE1_FUSED": "0",
++        },
++        # ... and no stage-1 kernel (AITER's default is on)
++        {"VLLM_MEGA_MOE_PLAN_PREFETCH": "1", "VLLM_MEGA_MOE_SHARED_ADD": "1"},
++        {"VLLM_MEGA_MOE_COMBINE_WIRE": "int8"},
++        {"VLLM_MEGA_MOE_MAX_TOKENS": "-1"},
++    ],
++)
++def test_new_settings_that_cannot_run_are_refused(monkeypatch, env):
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    with pytest.raises(ValueError):
++        mm.MegaMoESettings.from_env()
++
++
++def test_ranks_must_agree_on_the_new_settings_too(monkeypatch):
++    base = mm.MegaMoESettings.from_env()
++    for name, value in (
++        ("VLLM_MEGA_MOE_SHARED_ADD", "1"),
++        ("VLLM_MEGA_MOE_MAX_TOKENS", "16384"),
++        ("VLLM_MEGA_MOE_DECODE_MAX_TOKENS", "1024"),
++        ("VLLM_MEGA_MOE_COMBINE_WIRE", "fp4"),
++        ("VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS", "8192"),
++        ("AITER_MEGA_S1F", "0"),
++        ("AITER_TDM_TILE_M", "32"),
++        ("AITER_CONFIG_GROUPED_FMOE", "/tmp/other.csv"),
++    ):
++        with monkeypatch.context() as patch:
++            patch.setenv(name, value)
++            other = mm.MegaMoESettings.from_env()
++        assert other != base, name
++        mm.check_settings_agree([other, other])
++        with pytest.raises(RuntimeError, match="same on every EP rank"):
++            mm.check_settings_agree([base, base, other])
++    with pytest.raises(RuntimeError, match=r"differing: \['shared_add'\]"):
++        mm.check_settings_agree(
++            [base, mm.MegaMoESettings(True, True, "fp4", True, shared_add=True)]
++        )
++
++
++def _settings(**changes):
++    return mm.MegaMoESettings(True, True, "fp4", True, **changes)
++
++
++def test_a_step_is_one_call_with_the_old_bound_by_default():
++    import random
++
++    rng = random.Random(0)
++    settings = _settings()
++    for _ in range(300):
++        ranks = rng.choice([1, 2, 4, 8])
++        tokens = [rng.randrange(0, 4000) for _ in range(ranks)]
++        dispatchers = rng.choice([1, 2])
++        coarse = rng.random() < 0.5
++        chosen = _settings(recv_bound_coarse=coarse)
++        world = ranks * dispatchers
++        for rank, own in enumerate(tokens):
++            assert mm.plan_step(tokens, rank, own, dispatchers, 32768, chosen) == [
++                mm.StepChunk(
++                    0,
++                    own,
++                    mm.recv_token_bound(
++                        tokens, rank, own, dispatchers, world * 32768, coarse
++                    ),
++                )
++            ]
++    # no counts: the full arena
++    assert mm.plan_step(None, 0, 7, 1, 32768, settings) == [mm.StepChunk(0, 7, None)]
++    # VLLM_MEGA_MOE_RECV_BOUND=0: the full arena, and the counts are not read
++    off = mm.MegaMoESettings(True, True, "fp4", False)
++    assert mm.plan_step([4, 4], 0, 9, 1, 32768, off) == [mm.StepChunk(0, 9, None)]
++    assert mm.plan_step([4, 9], 1, 9, 1, 32768, off) == [mm.StepChunk(0, 9, None)]
++    with pytest.raises(RuntimeError, match="not covered"):
++        mm.plan_step([4, 4], 0, 5, 1, 32768, settings)
++    with pytest.raises(RuntimeError, match="not covered"):
++        mm.plan_step([4, 4], 2, 1, 1, 32768, settings)
++
++
++def _plans(tokens, capacity, settings, decode=0, dispatchers=1):
++    return [
++        mm.plan_step(tokens, rank, own, dispatchers, capacity, settings, decode)
++        for rank, own in enumerate(tokens)
++    ]
++
++
++def test_every_rank_makes_the_same_calls():
++    import random
++
++    rng = random.Random(1)
++    for _ in range(400):
++        ranks = rng.choice([2, 4, 8])
++        capacity = rng.choice([64, 1000, 16384])
++        decode = rng.choice([0, 16, 48])
++        widest = rng.choice([8, 40, capacity, 3 * capacity + 5])
++        tokens = [rng.randrange(0, widest + 1) for _ in range(ranks)]
++        settings = _settings(
++            max_tokens=capacity,
++            decode_max_tokens=decode,
++            recv_bound_coarse=rng.random() < 0.5,
++            combine_wire=rng.choice(["bf16", "fp4"]),
++            combine_wire_min_tokens=capacity // 2,
++        )
++        plans = _plans(tokens, capacity, settings, decode)
++        calls = len(plans[0])
++        assert calls == max(1, -(-max(tokens) // capacity))
++        for index in range(calls):
++            chunks = [plan[index] for plan in plans]
++            # the bound, the arena and the wire are the group's, not a rank's
++            assert len({(c.bound, c.decode, c.combine_wire) for c in chunks}) == 1
++            arena = decode if chunks[0].decode else capacity
++            for chunk in chunks:
++                assert 0 <= chunk.stop - chunk.start <= arena
++            # what the ranks send in this call, a rank with no rows left one
++            rows = [c.stop - c.start for c in chunks]
++            sent = max(1, sum(max(1, r) if calls > 1 else r for r in rows))
++            if settings.recv_bound_coarse:
++                sent = mm.coarse_bound(sent)
++            assert chunks[0].bound == (sent if sent < ranks * arena else None)
++            assert chunks[0].decode == (0 < decode and max(tokens) <= decode)
++            wire = settings.combine_wire != "bf16" and max(tokens) > capacity // 2
++            assert chunks[0].combine_wire == ("fp4" if wire else None)
++        for rank, plan in enumerate(plans):
++            # a rank's calls take each of its rows once, in order
++            assert plan[0].start == 0 and plan[-1].stop == tokens[rank]
++            for before, after in zip(plan, plan[1:]):
++                assert before.stop == after.start
++
++
++def test_a_step_wider_than_the_arena_is_split_by_the_groups_counts():
++    settings = _settings(max_tokens=100)
++    tokens = [250, 1, 100, 0]
++    plans = _plans(tokens, 100, settings)
++    assert [[(c.start, c.stop) for c in plan] for plan in plans] == [
++        [(0, 100), (100, 200), (200, 250)],
++        [(0, 1), (1, 1), (1, 1)],
++        [(0, 100), (100, 100), (100, 100)],
++        [(0, 0), (0, 0), (0, 0)],
++    ]
++    # a rank with no rows left sends one, and the bound counts it
++    assert [c.bound for c in plans[0]] == [100 + 1 + 100 + 1, 100 + 3, 50 + 3]
++    # without counts there is nothing to split by
++    with pytest.raises(RuntimeError, match="no DP group counts"):
++        mm.plan_step(None, 0, 101, 1, 100, settings)
++    # a split needs the counts even with VLLM_MEGA_MOE_RECV_BOUND=0
++    off = mm.MegaMoESettings(True, True, "fp4", False, max_tokens=100)
++    assert [c.bound for c in mm.plan_step(tokens, 0, 250, 1, 100, off)] == [None] * 3
++    with pytest.raises(RuntimeError, match="not covered"):
++        mm.plan_step([4, 4], 0, 5, 1, 100, off)
++
++
++def test_the_small_arena_takes_the_steps_no_rank_is_too_wide_for():
++    settings = _settings(decode_max_tokens=1024)
++    for tokens, decode in (
++        ([150] * 8, True),
++        ([1024] * 8, True),
++        ([150] * 7 + [1025], False),
++    ):
++        (chunk,) = mm.plan_step(tokens, 0, tokens[0], 1, 32768, settings, 1024)
++        assert chunk.decode == decode
++    # the bound is cut by the arena that runs the step
++    (chunk,) = mm.plan_step([1024] * 8, 0, 1024, 1, 32768, settings, 1024)
++    assert chunk.bound is None
++    (chunk,) = mm.plan_step([1024] * 8, 0, 1024, 1, 32768, settings, 0)
++    assert chunk.bound == 8192 and not chunk.decode
++
++
++# What AITER's S1F compact plan asks for, read from the launch of the kernel
++# compiled in this image (dep8_exp/port_checks/s1f_ep8.md), tile 64 rows for
++# the arena's capacity unless noted: (ranks, experts a rank, top-k, tokens a
++# rank, flag tile) -> bytes.
++_COMPILED_PLAN_LDS = {
++    (4, 96, 6, 32768, 16): (221632, 256),
++    (8, 48, 6, 32768, 16): (418816, 64),
++    (8, 48, 6, 32768, 32): (221824, 64),
++    (8, 48, 6, 32768, 64): (123328, 64),
++    (8, 48, 6, 16384, 16): (222208, 64),
++    (8, 48, 6, 24576, 16): (320512, 64),
++}
++
++
++def test_plan_lds_is_what_the_compiled_kernel_asks_for():
++    for (world, epr, topk, tokens, tile), (lds, cap_tile) in _COMPILED_PLAN_LDS.items():
++        ub = world * tokens * topk + epr * cap_tile - topk
++        rows = max(cap_tile, -(-ub // cap_tile) * cap_tile)
++        assert (
++            mm.s1f_plan_lds_bytes(
++                world_size=world,
++                experts_per_rank=epr,
++                compact_rows=rows,
++                max_routes=tokens * topk,
++                flag_tile=tile,
++            )
++            == lds
++        ), (world, epr, topk, tokens, tile)
++
++
++def _mega(experts=384, topk=6, world=8, tokens=32768, combine_wires=("bf16",)):
++    from aiter import ActivationType, QuantType
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
++        CombineKind,
++        DispatchKind,
++        ExpertComputeConfig,
++        MegaMoEGeometry,
++        MegaMoERecipe,
++    )
++    from aiter.ops.flydsl.moe_common import GateMode
++
++    recipe = MegaMoERecipe(
++        dispatch=DispatchKind.COMPACT,
++        combine=CombineKind.FUSED_SCATTER,
++        dispatch_wire="fp4",
++        combine_wires=combine_wires,
++        compute=ExpertComputeConfig(
++            activation=ActivationType.Silu,
++            gate_mode=GateMode.INTERLEAVE.value,
++            quant_type=QuantType.per_1x32,
++            swiglu_limit=10.0,
++        ),
++    )
++    geometry = MegaMoEGeometry(
++        rank=0,
++        world_size=world,
++        model_dim=5120,
++        inter_dim=2304,
++        experts=experts,
++        topk=topk,
++        max_tokens_per_rank=tokens,
++    )
++    return recipe, geometry
++
++
++def test_s1f_arena_check_with_aiters_own_tiles(aiter_on_gfx1250, monkeypatch):
++    # 8 ranks x 32768 tokens: the decode steps' 16-row tiles ask too much
++    assert mm.s1f_plan_lds_worst(*_mega()) == (418816, 16)
++    with pytest.raises(RuntimeError, match="418816 B .* 327680 B"):
++        mm.check_s1f_plan_fits(*_mega())
++    # a 16384-token arena fits, with a prefill step's 12 plan blocks the worst
++    assert mm.s1f_plan_lds_worst(*_mega(tokens=16384)) == (290816, 16)
++    mm.check_s1f_plan_fits(*_mega(tokens=16384))
++    # 4 ranks (DEP4) fit at 32768, as they run today
++    assert mm.s1f_plan_lds_worst(*_mega(world=4)) == (221632, 16)
++    mm.check_s1f_plan_fits(*_mega(world=4))
++    # a limit the device or the launcher states is the one checked against
++    monkeypatch.setenv("VLLM_MEGA_MOE_PLAN_LDS_LIMIT", "280000")
++    with pytest.raises(RuntimeError, match="VLLM_MEGA_MOE_MAX_TOKENS"):
++        mm.check_s1f_plan_fits(*_mega(tokens=16384))
++    monkeypatch.setenv("VLLM_MEGA_MOE_PLAN_LDS_LIMIT", "500000")
++    mm.check_s1f_plan_fits(*_mega())
++
++
++def test_s1f_arena_check_follows_aiters_switches(aiter_on_gfx1250, monkeypatch):
++    # 32-row tiles everywhere (the arena's rows are then padded to 32 too)
++    # fit at 32768 tokens
++    with monkeypatch.context() as patch:
++        patch.setenv("AITER_TDM_TILE_M", "32")
++        assert mm.s1f_plan_lds_worst(*_mega()) == (221632, 32)
++        mm.check_s1f_plan_fits(*_mega())
++    # no stage-1 kernel, nothing to check
++    with monkeypatch.context() as patch:
++        patch.setenv("AITER_MEGA_S1F", "0")
++        assert mm.s1f_plan_lds_worst(*_mega()) is None
++    # the draft MoE (16 experts a rank, top-3) has no tuned rows: 64-row tiles
++    assert mm.s1f_plan_lds_worst(*_mega(experts=128, topk=3)) == (124064, 64)
++
++
++def test_a_check_that_cannot_read_aiter_does_not_stop_the_launch(monkeypatch):
++    def broken(recipe, geometry):
++        raise AttributeError("renamed")
++
++    monkeypatch.setattr(mm, "s1f_plan_lds_worst", broken)
++    mm.check_s1f_plan_fits(None, None)
++
++
++def test_aiter_builds_the_arenas_and_wires_the_switches_ask_for(aiter_on_gfx1250):
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import MegaMoEGfx1250
++
++    gib = {
++        tokens: MegaMoEGfx1250.required_vmm_bytes(*_mega(tokens=tokens)) / 2**30
++        for tokens in (1024, 16384, 32768)
++    }
++    assert gib[1024] < 0.3 and 3.5 < gib[16384] < 3.7 and 7.1 < gib[32768] < 7.3
++    # a quantized combine wire is built beside bf16 in the same arena
++    for wire in ("fp4", "fp8"):
++        recipe, geometry = _mega(tokens=16384, combine_wires=("bf16", wire))
++        assert MegaMoEGfx1250.required_vmm_bytes(recipe, geometry) / 2**30 == gib[16384]
++    # the forward arguments the switches pass exist in this AITER
++    import inspect
++
++    forward = inspect.signature(MegaMoEGfx1250.forward).parameters
++    assert {"shared_add", "shared_ready", "combine_wire", "recv_token_bound"} <= set(
++        forward
++    )
++    assert callable(MegaMoEGfx1250.prefetch_compact_plan)
++
++
++def test_a_small_arena_keeps_the_plans_route_table_in_lds(aiter_on_gfx1250):
++    """Why a decode arena: AITER's plan keeps its routes in LDS only when the
++    arena's routes fit there (8192), whatever the step's size."""
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import compact_plan
++
++    assert compact_plan._LDS_ROUTE_CAP == 8192
++    assert 1024 * 6 <= compact_plan._LDS_ROUTE_CAP < 16384 * 6
++
++
++def test_the_lds_limit_is_the_devices_unless_it_is_below_what_launches(monkeypatch):
++    from types import SimpleNamespace
++
++    assert mm.plan_lds_limit() == 327680 or torch.cuda.is_available()
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    for reported, limit in (
++        (0, 327680),
++        (65536, 327680),
++        (300000, 300000),
++        (393216, 393216),
++    ):
++        monkeypatch.setattr(
++            torch.cuda,
++            "get_device_properties",
++            lambda device, reported=reported: SimpleNamespace(
++                shared_memory_per_block=reported
++            ),
++        )
++        assert mm.plan_lds_limit() == limit
++    monkeypatch.setenv("VLLM_MEGA_MOE_PLAN_LDS_LIMIT", "123456")
++    assert mm.plan_lds_limit() == 123456
+diff --git a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_compile.py b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_compile.py
+new file mode 100644
+index 0000000..d7268bf
+--- /dev/null
++++ b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_compile.py
+@@ -0,0 +1,28 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The AITER kernels the gfx1250 MegaMoE switches launch compile for gfx1250,
++and the S1F plan asks for the LDS `s1f_plan_lds_bytes` computes (no GPU: see
++gfx1250_mega_moe_compile.py, which this runs in its own process)."""
++
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++
++def test_kernels_compile_for_gfx1250():
++    script = Path(__file__).with_name("gfx1250_mega_moe_compile.py")
++    done = subprocess.run(
++        [sys.executable, str(script)], capture_output=True, text=True, timeout=1800
++    )
++    if done.returncode == 2:
++        pytest.skip(done.stdout.strip().splitlines()[-1])
++    assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-6000:]
++    assert "14 of 14 kernels compiled for gfx1250" in done.stdout
++    # the plan of a 16384-token arena at 8 ranks, a decode step and a full
++    # prefill step: under the 327680 B a workgroup may have
++    assert "16384 tokens a rank, 150-token step, 1 block(s), s1f=1: LDS 222208 B" in (
++        done.stdout
++    )
++    assert "16384-token step, 12 block(s), s1f=1: LDS 290816 B" in done.stdout
+diff --git a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_step.py b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_step.py
+new file mode 100644
+index 0000000..f42affd
+--- /dev/null
++++ b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250_step.py
+@@ -0,0 +1,398 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-only tests of what the gfx1250 MegaMoE experts and the MoE block hand
++AITER's MegaMoE a step (no GPU): a stand-in MegaMoE with AITER's argument
++checks and its one output buffer records the calls."""
++
++import contextlib
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++
++
++def _import_on_a_host():
++    """vllm.platforms.rocm asks the GPU for its arch when it is imported
++    (amdsmi, then torch.cuda). Answer gfx1250 for that import on a host
++    without one."""
++    from unittest import mock
++
++    answer = mock.patch.object(
++        torch.cuda,
++        "get_device_properties",
++        lambda *args, **kwargs: SimpleNamespace(gcnArchName="gfx1250"),
++    )
++    if torch.cuda.is_available():
++        answer = mock.MagicMock()
++    with answer:
++        from vllm.models.deepseek_v4.amd import mega_moe, model
++    return mega_moe, model
++
++
++mega_moe, model = _import_on_a_host()
++mm = mega_moe.mega_moe_gfx1250
++
++HIDDEN, TOPK, RANKS = 32, 3, 4
++
++
++class FakeMegaMoE:
++    """What `MegaMoEGfx1250.forward` checks of its arguments, and its result:
++    a view of one buffer, the next call's too. Routed output: 2 * x."""
++
++    def __init__(self, max_tokens_per_rank):
++        self.max_tokens_per_rank = max_tokens_per_rank
++        self.buffer = torch.zeros(max_tokens_per_rank, HIDDEN, dtype=torch.bfloat16)
++        self.calls: list[dict] = []
++        self.prefetched: list[tuple] = []
++
++    def prefetch_compact_plan(self, topk_ids, recv_token_bound=None):
++        assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
++        self.prefetched.append((topk_ids.clone(), recv_token_bound))
++
++    def __call__(self, x, weights, ids, **kwargs):
++        count = x.shape[0]
++        assert x.dtype == torch.bfloat16 and x.is_contiguous()
++        assert weights.dtype == torch.float32 and weights.is_contiguous()
++        assert ids.dtype == torch.int32 and ids.is_contiguous()
++        assert count <= self.max_tokens_per_rank
++        assert weights.shape == ids.shape == (count, TOPK)
++        bound = kwargs["recv_token_bound"]
++        assert bound is None or 0 < bound <= RANKS * self.max_tokens_per_rank
++        out = self.buffer[:count]
++        out.copy_(x * 2)
++        shared = kwargs.get("shared_add")
++        if shared is not None:
++            assert shared.dtype == torch.bfloat16 and shared.is_contiguous()
++            assert shared.dim() == 2 and shared.shape[1] == HIDDEN
++            assert shared.shape[0] >= count
++            out += shared[:count]
++        self.calls.append({"tokens": count, "ids": ids.clone(), **kwargs})
++        return out
++
++
++def make_experts(monkeypatch, tokens, rank, capacity=64, decode=0, **settings):
++    """The experts of DP rank `rank` in a step of `tokens` a rank."""
++    experts = torch.nn.Module.__new__(mega_moe.DeepseekV4AiterMegaMoEExperts)
++    torch.nn.Module.__init__(experts)
++    experts.gfx1250 = True
++    experts._count_experts = False
++    experts.ep_size = RANKS
++    experts.top_k = TOPK
++    experts.max_num_tokens = 64
++    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
++        setattr(experts, name, name)
++    chosen = mm.MegaMoESettings(True, True, "fp4", True, **settings)
++    experts._gfx1250_capacity = capacity
++    experts._gfx1250_runtime = (FakeMegaMoE(capacity), chosen)
++    experts._gfx1250_decode = (decode, FakeMegaMoE(decode)) if decode else None
++    context = SimpleNamespace(
++        dp_metadata=None
++        if tokens is None
++        else SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(tokens))
++    )
++    monkeypatch.setattr(mega_moe, "is_forward_context_available", lambda: True)
++    monkeypatch.setattr(mega_moe, "get_forward_context", lambda: context)
++    monkeypatch.setattr(
++        mega_moe, "get_dp_group", lambda: SimpleNamespace(rank_in_group=rank)
++    )
++    return experts
++
++
++def batch(count, seed=0):
++    g = torch.Generator().manual_seed(seed)
++    x = torch.randn(count, HIDDEN, generator=g).to(torch.bfloat16)
++    weights = torch.rand(count, TOPK, generator=g)
++    ids = torch.randint(0, 48, (count, TOPK), generator=g)
++    return x, weights, ids
++
++
++def test_the_default_call_is_the_one_before(monkeypatch):
++    tokens = [5, 9, 0, 2]
++    experts = make_experts(monkeypatch, tokens, rank=1)
++    x, weights, ids = batch(9)
++    out = experts(x, weights, ids)
++    (call,) = experts._gfx1250_runtime[0].calls
++    # the keyword arguments of the call are the six it always had
++    assert set(call) - {"tokens", "ids"} == {
++        "w1",
++        "w2",
++        "w1_scale",
++        "w2_scale",
++        "recv_token_bound",
++    }
++    assert call["recv_token_bound"] == sum(tokens)
++    assert (call["w1"], call["w2_scale"]) == ("w13_weight", "w2_weight_scale")
++    assert torch.equal(out, x * 2)
++    # the result is MegaMoE's own buffer, not a copy, as before
++    assert out.data_ptr() == experts._gfx1250_runtime[0].buffer.data_ptr()
++    experts.prefetch_plan(ids)
++    assert experts._gfx1250_runtime[0].prefetched == []
++
++
++def test_no_dp_counts_is_the_full_arena(monkeypatch):
++    experts = make_experts(monkeypatch, None, rank=0)
++    x, weights, ids = batch(4)
++    experts(x, weights, ids)
++    assert experts._gfx1250_runtime[0].calls[0]["recv_token_bound"] is None
++
++
++def test_the_combine_takes_the_shared_experts_rows(monkeypatch):
++    experts = make_experts(monkeypatch, [7, 7, 7, 7], rank=2, shared_add=True)
++    assert experts.combine_adds_shared
++    x, weights, ids = batch(7)
++    shared = torch.randn(7, HIDDEN).to(torch.bfloat16)
++    ready = object()
++    out = experts(x, weights, ids, shared_add=shared, shared_ready=ready)
++    (call,) = experts._gfx1250_runtime[0].calls
++    assert call["shared_add"] is shared and call["shared_ready"] is ready
++    assert torch.equal(out, x * 2 + shared)
++    # off, nothing says the caller may hand the rows over
++    assert not make_experts(monkeypatch, [7] * 4, rank=2).combine_adds_shared
++
++
++def test_a_step_wider_than_the_arena_runs_as_the_same_calls_on_every_rank(
++    monkeypatch,
++):
++    tokens = [150, 1, 64, 0]
++    shared_all = torch.randn(150, HIDDEN).to(torch.bfloat16)
++    bounds = []
++    for rank, own in enumerate(tokens):
++        experts = make_experts(
++            monkeypatch, tokens, rank, capacity=64, max_tokens=64, shared_add=True
++        )
++        x, weights, ids = batch(own, seed=rank)
++        shared = shared_all[:own].contiguous()
++        ready = object()
++        out = experts(x, weights, ids, shared_add=shared, shared_ready=ready)
++        calls = experts._gfx1250_runtime[0].calls
++        # every rank makes three calls, each within the arena
++        assert len(calls) == 3
++        bounds.append([call["recv_token_bound"] for call in calls])
++        rows = [min(64, max(0, own - low)) for low in (0, 64, 128)]
++        # a rank with nothing left sends one row, without the shared rows
++        assert [call["tokens"] for call in calls] == [max(1, r) for r in rows]
++        for call, sent in zip(calls, rows):
++            assert ("shared_add" in call) == (sent > 0)
++        # the event is waited for once
++        assert [call.get("shared_ready") for call in calls] == [ready, None, None]
++        # the calls' results were copied out of MegaMoE's one buffer
++        assert out.shape == x.shape and torch.equal(out, x * 2 + shared)
++        assert out.data_ptr() != experts._gfx1250_runtime[0].buffer.data_ptr()
++        for index, low in enumerate((0, 64, 128)):
++            if rows[index]:
++                assert torch.equal(
++                    calls[index]["ids"], ids[low : low + 64].to(torch.int32)
++                )
++    assert len({tuple(b) for b in bounds}) == 1
++    assert bounds[0] == [64 + 1 + 64 + 1, 64 + 3, 22 + 3]
++
++
++def test_decode_steps_run_in_the_small_arena_on_every_rank(monkeypatch):
++    for tokens, small in (([6, 16, 0, 3], True), ([6, 17, 0, 3], False)):
++        for rank, own in enumerate(tokens):
++            experts = make_experts(
++                monkeypatch, tokens, rank, decode=16, decode_max_tokens=16
++            )
++            x, weights, ids = batch(own, seed=rank)
++            out = experts(x, weights, ids)
++            main, decode = experts._gfx1250_runtime[0], experts._gfx1250_decode[1]
++            assert (len(decode.calls), len(main.calls)) == ((1, 0) if small else (0, 1))
++            (call,) = decode.calls if small else main.calls
++            assert call["recv_token_bound"] == sum(tokens)
++            assert torch.equal(out, x * 2)
++
++
++def test_the_combine_wire_is_the_steps_not_the_ranks(monkeypatch):
++    for tokens, wire in (([70, 1, 1, 1], "fp4"), ([8, 8, 8, 8], None)):
++        for rank, own in enumerate(tokens):
++            experts = make_experts(
++                monkeypatch,
++                tokens,
++                rank,
++                capacity=128,
++                combine_wire="fp4",
++                combine_wire_min_tokens=64,
++            )
++            experts(*batch(own, seed=rank))
++            (call,) = experts._gfx1250_runtime[0].calls
++            assert call.get("combine_wire") == wire
++
++
++def test_the_plan_ahead_is_the_plan_of_the_call_that_follows(monkeypatch):
++    tokens = [6, 16, 0, 3]
++    experts = make_experts(
++        monkeypatch,
++        tokens,
++        rank=1,
++        decode=16,
++        decode_max_tokens=16,
++        shared_add=True,
++        plan_prefetch=True,
++        recv_bound_coarse=True,
++    )
++    x, weights, ids = batch(16)
++    experts.prefetch_plan(ids)
++    experts(x, weights, ids, shared_add=torch.zeros(16, HIDDEN, dtype=torch.bfloat16))
++    decode = experts._gfx1250_decode[1]
++    ((planned_ids, planned_bound),) = decode.prefetched
++    (call,) = decode.calls
++    # same arena, same routes, same bound: AITER refuses a call whose bound
++    # is not the one its pending plan was started with
++    assert planned_bound == call["recv_token_bound"] == mm.coarse_bound(sum(tokens))
++    assert torch.equal(planned_ids, call["ids"])
++    assert experts._gfx1250_runtime[0].prefetched == []
++    # a step of several calls plans each call itself
++    wide = make_experts(
++        monkeypatch,
++        [150, 1, 1, 1],
++        rank=0,
++        max_tokens=64,
++        shared_add=True,
++        plan_prefetch=True,
++    )
++    wide.prefetch_plan(batch(150)[2])
++    assert wide._gfx1250_runtime[0].prefetched == []
++
++
++# --- the MoE block: the shared expert before the routed call ---
++
++
++class Events:
++    def __init__(self, log, name):
++        self.log, self.name = log, name
++
++    def record(self):
++        self.log.append(f"{self.name}.record")
++
++    def wait(self):
++        self.log.append(f"{self.name}.wait")
++
++
++def make_block(monkeypatch, log, *, adds_shared, stream=True, shared_dtype=None):
++    @contextlib.contextmanager
++    def on_stream(stream):
++        log.append("aux>")
++        yield
++        log.append("<aux")
++
++    monkeypatch.setattr(model.torch.cuda, "stream", on_stream)
++
++    def shared_experts(x):
++        log.append("shared")
++        return (x * 3).to(shared_dtype or x.dtype)
++
++    def experts(x, weights, ids, **kwargs):
++        given = sorted(name for name, value in kwargs.items() if value is not None)
++        log.append(("experts", tuple(given)))
++        out = x * 2
++        if "shared_add" in kwargs:
++            out = out + kwargs["shared_add"]
++        return out
++
++    def prefetch(ids):
++        log.append("prefetch")
++
++    class Experts:
++        combine_adds_shared = adds_shared
++        prefetch_plan = staticmethod(prefetch)
++
++        def __call__(self, x, weights, ids, **kwargs):
++            return experts(x, weights, ids, **kwargs)
++
++    def topk(x, input_ids):
++        log.append("router")
++        return torch.ones(x.shape[0], TOPK), torch.zeros(x.shape[0], TOPK)
++
++    block = SimpleNamespace(
++        shared_experts=shared_experts,
++        shared_experts_events=(
++            (Events(log, "e0"), Events(log, "e1")) if stream else None
++        ),
++        shared_experts_stream=object() if stream else None,
++        akr_serial_shared=False,
++        experts=Experts(),
++        _mega_moe_topk=topk,
++    )
++    block._forward_mega_moe_shared_add = lambda x, ids: (
++        model.DeepseekV4MoE._forward_mega_moe_shared_add(block, x, ids)
++    )
++    block._forward_mega_moe_routed = lambda x, ids, quant=None: (
++        log.append("routed (old path)") or x * 2
++    )
++    return model, block
++
++
++def test_block_overlaps_the_shared_expert_and_hands_it_to_the_combine(monkeypatch):
++    log: list = []
++    model, block = make_block(monkeypatch, log, adds_shared=True)
++    x = torch.randn(8, HIDDEN).to(torch.bfloat16)
++    out = model.DeepseekV4MoE._forward_mega_moe(block, x, None)
++    assert torch.equal(out, x * 2 + x * 3)
++    # the side stream starts from the layer input, the plan goes out before
++    # the shared expert, the routed call gets the rows and their event
++    assert log == [
++        "e0.record",
++        "router",
++        "prefetch",
++        "aux>",
++        "e0.wait",
++        "shared",
++        "e1.record",
++        "<aux",
++        ("experts", ("shared_add", "shared_ready")),
++    ]
++
++
++def test_block_keeps_one_stream_where_the_old_path_did(monkeypatch):
++    serial = ["router", "prefetch", "shared", ("experts", ("shared_add",))]
++    x = torch.randn(8, HIDDEN).to(torch.bfloat16)
++    both = x * 2 + x * 3
++    # no side stream at all
++    log: list = []
++    model, block = make_block(monkeypatch, log, adds_shared=True, stream=False)
++    assert torch.equal(model.DeepseekV4MoE._forward_mega_moe(block, x, None), both)
++    assert log == serial
++    # a step over VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
++    log = []
++    model, block = make_block(monkeypatch, log, adds_shared=True)
++    monkeypatch.setattr(
++        model.envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 4, raising=False
++    )
++    assert torch.equal(model.DeepseekV4MoE._forward_mega_moe(block, x, None), both)
++    assert log == serial
++    monkeypatch.setattr(
++        model.envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256, raising=False
++    )
++    # inside a breakable CUDA graph capture
++    from vllm.compilation import breakable_cudagraph
++
++    log = []
++    model, block = make_block(monkeypatch, log, adds_shared=True)
++    monkeypatch.setattr(
++        breakable_cudagraph.BreakableCUDAGraphCapture,
++        "is_active",
++        staticmethod(lambda: True),
++    )
++    assert torch.equal(model.DeepseekV4MoE._forward_mega_moe(block, x, None), both)
++    assert log == serial
++
++
++def test_block_adds_rows_the_combine_cannot_take_itself(monkeypatch):
++    log: list = []
++    model, block = make_block(
++        monkeypatch, log, adds_shared=True, shared_dtype=torch.float32
++    )
++    x = torch.randn(8, HIDDEN).to(torch.bfloat16)
++    out = model.DeepseekV4MoE._forward_mega_moe(block, x, None)
++    assert torch.equal(out, x * 2 + (x * 3).float())
++    assert log[-2:] == ["e1.wait", ("experts", ())]
++
++
++def test_block_is_the_old_path_with_the_switch_off(monkeypatch):
++    log: list = []
++    model, block = make_block(monkeypatch, log, adds_shared=False, stream=False)
++    x = torch.randn(8, HIDDEN).to(torch.bfloat16)
++    out = model.DeepseekV4MoE._forward_mega_moe(block, x, None)
++    assert torch.equal(out, x * 2 + x * 3)
++    assert log == ["routed (old path)", "shared"]
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe.py b/vllm/models/deepseek_v4/amd/mega_moe.py
+index 896247f..8cd449d 100644
+--- a/vllm/models/deepseek_v4/amd/mega_moe.py
++++ b/vllm/models/deepseek_v4/amd/mega_moe.py
+@@ -235,6 +235,11 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+         self.gfx1250 = on_gfx1250()
+         # (MegaMoEGfx1250, its settings) once the weights are finalized.
+         self._gfx1250_runtime: tuple[Any, Any] | None = None
++        # Tokens a rank of its arena, and (tokens a rank, MegaMoEGfx1250) of
++        # the small arena of the decode steps
++        # (VLLM_MEGA_MOE_DECODE_MAX_TOKENS).
++        self._gfx1250_capacity = self.max_num_tokens
++        self._gfx1250_decode: tuple[int, Any] | None = None
+         if self.gfx1250 and fuse_shared_expert:
+             raise NotImplementedError(
+                 "AITER MegaMoE on gfx1250 keeps the shared expert a separate "
+@@ -373,47 +378,155 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+         )
+         assert self.w13_weight.shape == w13_shape, self.w13_weight.shape
+         assert self.w2_weight.shape == w2_shape, self.w2_weight.shape
+-        self._gfx1250_runtime = mega_moe_gfx1250.get_runtime(
++        # Collective: every rank builds the same arenas in the same order.
++        capacity, decode = mega_moe_gfx1250.arena_capacities(
++            self.max_num_tokens, mega_moe_gfx1250.agreed_settings()
++        )
++        shape: dict[str, Any] = dict(
+             ep_rank=self.ep_rank,
+             ep_size=self.ep_size,
+             hidden_size=self.hidden_size,
+             intermediate_size=self.intermediate_size,
+             num_experts=self.num_experts,
+             top_k=self.top_k,
+-            max_tokens_per_rank=self.max_num_tokens,
+             swiglu_limit=self.swiglu_limit,
+         )
++        self._gfx1250_capacity = capacity
++        self._gfx1250_runtime = mega_moe_gfx1250.get_runtime(
++            **shape, max_tokens_per_rank=capacity
++        )
++        if decode:
++            self._gfx1250_decode = (
++                decode,
++                mega_moe_gfx1250.get_runtime(**shape, max_tokens_per_rank=decode)[0],
++            )
++
++    @property
++    def combine_adds_shared(self) -> bool:
++        """Whether `forward` takes the shared expert's output and returns
++        routed + shared (VLLM_MEGA_MOE_SHARED_ADD=1 on gfx1250)."""
++        return self._gfx1250_runtime is not None and self._gfx1250_runtime[1].shared_add
++
++    def _gfx1250_step(self, num_tokens: int) -> list[mega_moe_gfx1250.StepChunk]:
++        """The MegaMoE calls of this step's layer, from the DP group's counts."""
++        assert self._gfx1250_runtime is not None
++        settings = self._gfx1250_runtime[1]
++        tokens = None
++        dp_rank = 0
++        if (
++            settings.recv_bound or settings.needs_counts
++        ) and is_forward_context_available():
++            dp_metadata = get_forward_context().dp_metadata
++            if dp_metadata is not None:
++                tokens = dp_metadata.num_tokens_across_dp_cpu.tolist()
++                dp_rank = get_dp_group().rank_in_group
++        return mega_moe_gfx1250.plan_step(
++            tokens,
++            dp_rank,
++            num_tokens,
++            self.ep_size // len(tokens) if tokens else 1,
++            self._gfx1250_capacity,
++            settings,
++            self._gfx1250_decode[0] if self._gfx1250_decode else 0,
++        )
++
++    def _gfx1250_runtime_of(self, chunk: mega_moe_gfx1250.StepChunk) -> Any:
++        assert self._gfx1250_runtime is not None
++        if chunk.decode:
++            assert self._gfx1250_decode is not None
++            return self._gfx1250_decode[1]
++        return self._gfx1250_runtime[0]
++
++    def prefetch_plan(self, topk_ids: torch.Tensor) -> None:
++        """Launch this layer's compact plan now, ahead of `forward` with the
++        same routes (VLLM_MEGA_MOE_PLAN_PREFETCH=1): the plan waits for the
++        peers' counts while what the caller launches next runs. A step of
++        several MegaMoE calls plans each call in `forward`."""
++        if self._gfx1250_runtime is None:
++            return
++        if not self._gfx1250_runtime[1].plan_prefetch or topk_ids.shape[0] == 0:
++            return
++        chunks = self._gfx1250_step(topk_ids.shape[0])
++        if len(chunks) != 1:
++            return
++        self._gfx1250_runtime_of(chunks[0]).prefetch_compact_plan(
++            topk_ids.to(torch.int32).contiguous(), chunks[0].bound
++        )
+ 
+     def _forward_gfx1250(
+         self,
+         hidden_states: torch.Tensor,
+         topk_weights: torch.Tensor,
+         topk_ids: torch.Tensor,
++        shared_add: torch.Tensor | None = None,
++        shared_ready: torch.cuda.Event | None = None,
+     ) -> torch.Tensor:
+-        assert self._gfx1250_runtime is not None
+-        runtime, settings = self._gfx1250_runtime
+-        bound = None
+-        if settings.recv_bound and is_forward_context_available():
+-            dp_metadata = get_forward_context().dp_metadata
+-            if dp_metadata is not None:
+-                tokens = dp_metadata.num_tokens_across_dp_cpu.tolist()
+-                bound = mega_moe_gfx1250.recv_token_bound(
+-                    tokens,
+-                    get_dp_group().rank_in_group,
+-                    hidden_states.shape[0],
+-                    self.ep_size // len(tokens),
+-                    self.ep_size * self.max_num_tokens,
+-                    settings.recv_bound_coarse,
++        """`shared_add` (bf16 [tokens, hidden], the shared expert's output) is
++        added by MegaMoE's combine; `shared_ready` is the event its producer
++        recorded on another stream, waited for just before the combine."""
++        chunks = self._gfx1250_step(hidden_states.shape[0])
++        x = hidden_states.contiguous()
++        weights = topk_weights.to(torch.float32).contiguous()
++        ids = topk_ids.to(torch.int32).contiguous()
++        if len(chunks) == 1:
++            return self._gfx1250_call(
++                chunks[0], x, weights, ids, shared_add, shared_ready
++            )
++        # More tokens than the arena holds: several calls, the same number on
++        # every rank. Each result is a view of MegaMoE's output buffer.
++        out = x.new_empty(x.shape)
++        for chunk in chunks:
++            start, stop = chunk.start, chunk.stop
++            if start == stop:
++                # nothing left on this rank: one zero row keeps it in step
++                self._gfx1250_call(
++                    chunk,
++                    x.new_zeros((1, x.shape[1])),
++                    weights.new_zeros((1, self.top_k)),
++                    torch.arange(self.top_k, dtype=torch.int32, device=x.device)[None],
++                    None,
++                    shared_ready,
+                 )
+-        return runtime(
+-            hidden_states.contiguous(),
+-            topk_weights.to(torch.float32).contiguous(),
+-            topk_ids.to(torch.int32).contiguous(),
++            else:
++                out[start:stop].copy_(
++                    self._gfx1250_call(
++                        chunk,
++                        x[start:stop],
++                        weights[start:stop],
++                        ids[start:stop],
++                        None if shared_add is None else shared_add[start:stop],
++                        shared_ready,
++                    )
++                )
++            shared_ready = None
++        return out
++
++    def _gfx1250_call(
++        self,
++        chunk: mega_moe_gfx1250.StepChunk,
++        hidden_states: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        shared_add: torch.Tensor | None,
++        shared_ready: torch.cuda.Event | None,
++    ) -> torch.Tensor:
++        extra: dict[str, Any] = {}
++        if chunk.combine_wire is not None:
++            extra["combine_wire"] = chunk.combine_wire
++        if shared_add is not None:
++            extra["shared_add"] = shared_add
++        if shared_ready is not None:
++            extra["shared_ready"] = shared_ready
++        return self._gfx1250_runtime_of(chunk)(
++            hidden_states,
++            topk_weights,
++            topk_ids,
+             w1=self.w13_weight,
+             w2=self.w2_weight,
+             w1_scale=self.w13_weight_scale,
+             w2_scale=self.w2_weight_scale,
+-            recv_token_bound=bound,
++            recv_token_bound=chunk.bound,
++            **extra,
+         )
+ 
+     def _uses_fixed_slot(self, max_tok_per_rank: int) -> bool:
+@@ -597,13 +710,21 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+         topk_weights: torch.Tensor,
+         topk_ids: torch.Tensor,
+         x_quant: QuantizedActivation | None = None,
++        shared_add: torch.Tensor | None = None,
++        shared_ready: torch.cuda.Event | None = None,
+     ) -> torch.Tensor:
++        """`shared_add` / `shared_ready`: where `combine_adds_shared`, the
++        shared expert's output for the combine to add and the event recorded
++        after it on another stream."""
+         if self._count_experts:
+             from vllm.models.deepseek_v41.amd import expert_counts
+ 
+             expert_counts.count(self.prefix, self.num_logical_experts, topk_ids)
+         if self.gfx1250:
+-            return self._forward_gfx1250(hidden_states, topk_weights, topk_ids)
++            return self._forward_gfx1250(
++                hidden_states, topk_weights, topk_ids, shared_add, shared_ready
++            )
++        assert shared_add is None, "the combine adds a shared output on gfx1250 only"
+         assert self._runtimes
+         if self.eplb_state.logical_to_physical_map is not None:
+             topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+index 8b22487..0d5b0b3 100644
+--- a/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
++++ b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+@@ -27,14 +27,49 @@ rank:
+                               table on the host (1 to 2 ms measured) and a log
+                               line. 0 (default): the exact count.
+ 
++  VLLM_MEGA_MOE_SHARED_ADD    1: the combine adds the shared expert's output
++                              itself (`shared_add=`), so the layer has no
++                              separate add; on a side stream the shared expert
++                              is started before the routed call and the combine
++                              waits for it (`shared_ready=`). 0 (default): the
++                              caller adds the two.
++  VLLM_MEGA_MOE_PLAN_PREFETCH 1: the compact plan is launched right after the
++                              router, before the shared expert, so its wait
++                              for the peers overlaps the shared expert's
++                              GEMMs. Needs VLLM_MEGA_MOE_SHARED_ADD=1, the
++                              compact dispatch and AITER_MEGA_S1F=0 (a plan
++                              launched ahead cannot carry S1F's fused quant).
++  VLLM_MEGA_MOE_MAX_TOKENS    N > 0: the arena holds N tokens a rank instead
++                              of --max-num-batched-tokens (rounded up to a
++                              power of two). A step with more tokens on some
++                              rank runs as several MegaMoE calls a layer, the
++                              same number on every rank. AITER's S1F plan
++                              keeps a table in LDS that grows with the arena
++                              (`check_s1f_plan_fits`): at 8 ranks 16384 tokens
++                              a rank fit and 32768 do not.
++  VLLM_MEGA_MOE_DECODE_MAX_TOKENS
++                              N > 0: a second, small arena of N tokens a rank
++                              for the steps where no rank has more than N
++                              tokens (the decode steps). AITER sizes its
++                              compact plan by the arena, not by the step.
++  VLLM_MEGA_MOE_COMBINE_WIRE  bf16 (default) | fp8 | fp4: the format of the
++                              return trip on the steps where some rank has
++                              more than VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS
++                              (default 2048) tokens; bf16 on the others.
++  VLLM_MEGA_MOE_PLAN_LDS_LIMIT
++                              the LDS bytes a workgroup may have, for the
++                              check of the S1F plan at startup (default: what
++                              the device reports, else 327680).
++
+ VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG (deepseek_v41/amd/gfx1250_draft.py) sets
+ the draft MoE's tiles and with them its compact layout, so it is part of what
+-the ranks have to agree on.
++the ranks have to agree on. So are the AITER variables that pick the tiles and
++the stage-1 kernel (`_AITER_LAYOUT_ENV`).
+ """
+ 
+ import os
+-from dataclasses import dataclass
+-from typing import Any
++from dataclasses import dataclass, fields
++from typing import Any, NamedTuple
+ 
+ import torch
+ 
+@@ -43,12 +78,52 @@ from vllm.logger import init_logger
+ logger = init_logger(__name__)
+ 
+ _DISPATCH_WIRES = ("bf16", "fp8", "fp4")
++_COMBINE_WIRES = ("bf16", "fp8", "fp4")
++
++# AITER reads these on each rank; they pick the compact rows' tile, the plan
++# and whether dispatch and GEMM1 run as the stage-1 kernel, which every rank
++# has to do alike.
++_AITER_LAYOUT_ENV = (
++    "AITER_MEGA_S1F",
++    "AITER_S1F_MAX_RECV",
++    "AITER_MEGA_S1F_PREFILL_RECV",
++    "AITER_S1F_SHARED_FIRST",
++    "AITER_MEGA_QUANT_FUSE",
++    "AITER_PLAN_SHAGG",
++    "AITER_TDM_TILE_M",
++    "AITER_TDM_TILE_M2",
++    "AITER_TDM_M_WARP",
++    "AITER_TDM_M_WARP2",
++    "AITER_TDM_COMPACT_PLAN_BLOCKS",
++    "AITER_TDM_COMPACT_PLAN_WAVES",
++    "AITER_TDM_COMPACT_PLAN_SPARSE",
++    "AITER_FORCE_A8W4",
++    "AITER_CONFIG_GROUPED_FMOE",
++)
++
++# gfx1250's LDS a workgroup (MI455X), as the newer AITER builds state it, and
++# the largest S1F plan seen to launch in this image (4 ranks x 32768 tokens).
++_PLAN_LDS_LIMIT = 327680
++_PLAN_LDS_LAUNCHED = 221632
+ 
+ 
+ def _flag(name: str, default: str) -> bool:
+     return os.environ.get(name, default) == "1"
+ 
+ 
++def _count(name: str, default: int = 0) -> int:
++    value = os.environ.get(name, "").strip()
++    count = int(value) if value else default
++    if count < 0:
++        raise ValueError(f"{name} must not be negative, got {count}")
++    return count
++
++
++def _s1f_requested() -> bool:
++    """AITER's stage-1 kernel is on unless AITER_MEGA_S1F=0."""
++    return (os.environ.get("AITER_MEGA_S1F", "1").strip() or "1") != "0"
++
++
+ @dataclass(frozen=True)
+ class MegaMoESettings:
+     """What every EP rank reads from its own environment."""
+@@ -59,6 +134,22 @@ class MegaMoESettings:
+     recv_bound: bool
+     recv_bound_coarse: bool = False
+     draft_moe_config: bool = False
++    shared_add: bool = False
++    plan_prefetch: bool = False
++    max_tokens: int = 0
++    decode_max_tokens: int = 0
++    combine_wire: str = "bf16"
++    combine_wire_min_tokens: int = 2048
++    # (name, value) of the AITER variables that are set
++    aiter_env: tuple = ()
++
++    @property
++    def needs_counts(self) -> bool:
++        """Whether a step is laid out from the DP group's token counts even
++        with VLLM_MEGA_MOE_RECV_BOUND=0."""
++        return bool(
++            self.max_tokens or self.decode_max_tokens or self.combine_wire != "bf16"
++        )
+ 
+     @classmethod
+     def from_env(cls) -> "MegaMoESettings":
+@@ -75,6 +166,22 @@ class MegaMoESettings:
+                 "VLLM_MEGA_MOE_STAGE2_FUSED=1 and an fp8 or fp4 "
+                 f"MEGA_DISPATCH_WIRE, got stage2={int(stage2)} wire={wire}"
+             )
++        shared_add = _flag("VLLM_MEGA_MOE_SHARED_ADD", "0")
++        plan_prefetch = _flag("VLLM_MEGA_MOE_PLAN_PREFETCH", "0")
++        if plan_prefetch and not (shared_add and stage1 and not _s1f_requested()):
++            raise ValueError(
++                "VLLM_MEGA_MOE_PLAN_PREFETCH=1 launches the compact plan ahead "
++                "of the shared expert: it needs VLLM_MEGA_MOE_SHARED_ADD=1, "
++                "VLLM_MEGA_MOE_STAGE1_FUSED=1 and AITER_MEGA_S1F=0, got "
++                f"shared_add={int(shared_add)} stage1={int(stage1)} "
++                f"AITER_MEGA_S1F={int(_s1f_requested())}"
++            )
++        combine_wire = os.environ.get("VLLM_MEGA_MOE_COMBINE_WIRE") or "bf16"
++        if combine_wire not in _COMBINE_WIRES:
++            raise ValueError(
++                f"VLLM_MEGA_MOE_COMBINE_WIRE must be one of {_COMBINE_WIRES}, "
++                f"got {combine_wire!r}"
++            )
+         return cls(
+             stage1_fused=stage1,
+             stage2_fused=stage2,
+@@ -82,6 +189,19 @@ class MegaMoESettings:
+             recv_bound=_flag("VLLM_MEGA_MOE_RECV_BOUND", "1"),
+             recv_bound_coarse=_flag("VLLM_MEGA_MOE_RECV_BOUND_COARSE", "0"),
+             draft_moe_config=_flag("VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG", "0"),
++            shared_add=shared_add,
++            plan_prefetch=plan_prefetch,
++            max_tokens=_count("VLLM_MEGA_MOE_MAX_TOKENS"),
++            decode_max_tokens=_count("VLLM_MEGA_MOE_DECODE_MAX_TOKENS"),
++            combine_wire=combine_wire,
++            combine_wire_min_tokens=_count(
++                "VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS", 2048
++            ),
++            aiter_env=tuple(
++                (name, os.environ[name])
++                for name in _AITER_LAYOUT_ENV
++                if os.environ.get(name)
++            ),
+         )
+ 
+ 
+@@ -89,12 +209,24 @@ def check_settings_agree(per_rank: list) -> None:
+     """Refuse EP ranks whose settings differ: MegaMoE's peers read each
+     other's rows in the format each one picked."""
+     if any(settings != per_rank[0] for settings in per_rank):
++        differing = sorted(
++            {
++                field.name
++                for settings in per_rank
++                for field in fields(MegaMoESettings)
++                if getattr(settings, field.name) != getattr(per_rank[0], field.name)
++            }
++        )
+         raise RuntimeError(
+             "VLLM_MEGA_MOE_STAGE1_FUSED, VLLM_MEGA_MOE_STAGE2_FUSED, "
+             "MEGA_DISPATCH_WIRE, VLLM_MEGA_MOE_RECV_BOUND, "
+-            "VLLM_MEGA_MOE_RECV_BOUND_COARSE and "
+-            "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG must be the same on "
+-            f"every EP rank; per rank: {per_rank}"
++            "VLLM_MEGA_MOE_RECV_BOUND_COARSE, "
++            "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG, VLLM_MEGA_MOE_SHARED_ADD, "
++            "VLLM_MEGA_MOE_PLAN_PREFETCH, VLLM_MEGA_MOE_MAX_TOKENS, "
++            "VLLM_MEGA_MOE_DECODE_MAX_TOKENS, VLLM_MEGA_MOE_COMBINE_WIRE, "
++            "VLLM_MEGA_MOE_COMBINE_WIRE_MIN_TOKENS and AITER's "
++            f"{', '.join(_AITER_LAYOUT_ENV)} must be the same on every EP "
++            f"rank; differing: {differing}; per rank: {per_rank}"
+         )
+ 
+ 
+@@ -140,6 +272,241 @@ def recv_token_bound(
+     return bound if bound < arena_rows else None
+ 
+ 
++class StepChunk(NamedTuple):
++    """One MegaMoE call of a step: this rank's rows [start, stop) (none: the
++    rank sends one zero row to stay in step with its peers), the rows the
++    group sends in it (None: the full arena), whether it runs in the small
++    arena, and its combine wire (None: bf16)."""
++
++    start: int
++    stop: int
++    bound: int | None
++    decode: bool = False
++    combine_wire: str | None = None
++
++
++def arena_capacities(max_num_tokens: int, settings: MegaMoESettings) -> tuple[int, int]:
++    """(tokens a rank of the arena, tokens a rank of the small arena or 0)."""
++    capacity = max_num_tokens
++    if settings.max_tokens:
++        capacity = min(capacity, settings.max_tokens)
++    decode = settings.decode_max_tokens
++    return capacity, decode if 0 < decode < capacity else 0
++
++
++def plan_step(
++    tokens_across_dp: list[int] | None,
++    dp_rank: int,
++    num_tokens: int,
++    dispatchers_per_dp_rank: int,
++    capacity: int,
++    settings: MegaMoESettings,
++    decode_capacity: int = 0,
++) -> list[StepChunk]:
++    """The MegaMoE calls of one layer of this step.
++
++    One call over the arena unless the settings say otherwise. Everything
++    that differs from that is decided from the counts the DP group agreed on,
++    never from this rank's own batch, so every rank makes the same calls:
++    the small arena when no rank has more than `decode_capacity` tokens, the
++    quantized combine wire when some rank has more than its threshold, and
++    ceil(widest rank / capacity) calls when a rank has more tokens than the
++    arena holds. Call i of those takes each rank's rows
++    [i * capacity, (i + 1) * capacity); a rank with none left sends one row,
++    which the bound counts.
++    """
++    covered = (
++        tokens_across_dp is not None
++        and dp_rank < len(tokens_across_dp)
++        and num_tokens <= tokens_across_dp[dp_rank]
++    )
++    if tokens_across_dp is None or not (
++        covered or settings.recv_bound or settings.needs_counts
++    ):
++        # no counts (or none this launch reads): the full arena, as one call
++        if num_tokens > capacity:
++            raise RuntimeError(
++                f"MegaMoE: {num_tokens} tokens exceed the arena's {capacity} a "
++                "rank (VLLM_MEGA_MOE_MAX_TOKENS) and the step has no DP group "
++                "counts to split it by"
++            )
++        return [StepChunk(0, num_tokens, None)]
++    if not covered:
++        raise RuntimeError(
++            f"MegaMoE: this rank's batch ({num_tokens} tokens, DP rank {dp_rank}) "
++            f"is not covered by the DP group's counts {tokens_across_dp}"
++        )
++    widest = max(tokens_across_dp)
++    world_size = dispatchers_per_dp_rank * len(tokens_across_dp)
++    wire = (
++        settings.combine_wire
++        if settings.combine_wire != "bf16"
++        and widest > settings.combine_wire_min_tokens
++        else None
++    )
++
++    def bound_of(counts: list[int], own: int, arena_tokens: int) -> int | None:
++        if not settings.recv_bound:
++            return None
++        return recv_token_bound(
++            counts,
++            dp_rank,
++            own,
++            dispatchers_per_dp_rank,
++            world_size * arena_tokens,
++            settings.recv_bound_coarse,
++        )
++
++    if widest <= capacity:
++        decode = 0 < decode_capacity and widest <= decode_capacity
++        arena_tokens = decode_capacity if decode else capacity
++        bound = bound_of(tokens_across_dp, num_tokens, arena_tokens)
++        return [StepChunk(0, num_tokens, bound, decode, wire)]
++    chunks = []
++    for low in range(0, widest, capacity):
++        counts = [max(1, min(tokens - low, capacity)) for tokens in tokens_across_dp]
++        start, stop = min(low, num_tokens), min(low + capacity, num_tokens)
++        bound = bound_of(counts, max(1, stop - start), capacity)
++        chunks.append(StepChunk(start, stop, bound, False, wire))
++    return chunks
++
++
++def s1f_plan_lds_bytes(
++    *,
++    world_size: int,
++    experts_per_rank: int,
++    compact_rows: int,
++    max_routes: int,
++    flag_tile: int,
++    plan_blocks: int = 1,
++) -> int:
++    """The LDS bytes AITER's S1F compact plan asks for: its `smem.allocate`
++    calls (`compile_tdm_compact_plan`, aiter 0.1.31), in order. The table of
++    one i32 a flag tile of the whole arena (`compact_rows / flag_tile`) is
++    what grows with the arena."""
++
++    def up(offset: int, align: int) -> int:
++        return (offset + align - 1) // align * align
++
++    segs = world_size * experts_per_rank
++    hist = up(segs, 32)
++    lanes = 4 if max_routes % 4 == 0 else 2 if max_routes % 2 == 0 else 1
++    chunk = up(-(-max_routes // plan_blocks), lanes)
++    merge = chunk <= 8192
++    size = hist * 4
++    size = up(size, 16) + segs * 4
++    size = up(size, 16) + segs * 4
++    size = up(size, 128) + world_size * hist * 4
++    if merge:
++        size = up(size, 16) + chunk * 4
++    for _ in range(4):
++        size = up(size, 16) + segs * 4
++    size = up(size, 16) + up(segs, 32) // 32 * 4
++    size = up(size, 16) + 16
++    size = up(size, 16) + -(-compact_rows // flag_tile) * 4
++    size = up(size, 16) + experts_per_rank * (world_size + 1) * 4
++    if merge:
++        size = up(size, 16) + chunk * 4
++        if plan_blocks > 1:
++            size = up(size, 16) + segs * 4
++            size = up(size, 16) + segs * 4
++    return size
++
++
++def plan_lds_limit() -> int:
++    """The LDS bytes one workgroup may have: VLLM_MEGA_MOE_PLAN_LDS_LIMIT,
++    else what the device reports, else gfx1250's 327680."""
++    value = os.environ.get("VLLM_MEGA_MOE_PLAN_LDS_LIMIT", "").strip()
++    if value:
++        return int(value)
++    if torch.cuda.is_available():
++        props = torch.cuda.get_device_properties(torch.cuda.current_device())
++        reported = int(getattr(props, "shared_memory_per_block", 0) or 0)
++        # a figure below what has launched is not the limit of the launch
++        if reported >= _PLAN_LDS_LAUNCHED:
++            return reported
++    return _PLAN_LDS_LIMIT
++
++
++def s1f_plan_lds_worst(recipe: Any, geometry: Any) -> tuple[int, int] | None:
++    """(LDS bytes, flag tile) of the largest S1F compact plan AITER launches
++    for this MegaMoE, or None when it does not run the stage-1 kernel. The
++    tiles are the ones AITER resolves for the receive bounds a fused step can
++    have."""
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.compact_plan import (
++        compact_plan_blocks,
++    )
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import MegaMoEConfig
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_stage1 import s1f_flag_m
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
++        _compact_gemm_tiles,
++        _CompactGeometry,
++    )
++
++    config = MegaMoEConfig(recipe=recipe, geometry=geometry)
++    if not s1f_ctl.allocates_flags(config):
++        return None
++    arena = _CompactGeometry.of(config)
++    limit = min(config.max_recv, s1f_ctl.s1f_max_recv(config.world_size, config.topk))
++    bounds = {1, limit}
++    bound = 1
++    while bound < limit:
++        bounds.update((bound, bound + 1))
++        bound *= 2
++    flag_tiles = set()
++    for bound in sorted(bounds):
++        tile_m, tile_m2, _, _ = _compact_gemm_tiles(config, recv_bound=bound)
++        align = min(max(tile_m, tile_m2), arena.tile_m)
++        if align in s1f_ctl._S1F_VARIANTS:
++            flag_tiles.add(s1f_flag_m(align))
++    if not flag_tiles:
++        return None
++    flag_tile = min(flag_tiles)
++    return (
++        max(
++            s1f_plan_lds_bytes(
++                world_size=config.world_size,
++                experts_per_rank=config.experts_per_rank,
++                compact_rows=arena.cap,
++                max_routes=arena.max_routes,
++                flag_tile=flag_tile,
++                plan_blocks=blocks,
++            )
++            for blocks in range(1, compact_plan_blocks(arena.max_routes) + 1)
++        ),
++        flag_tile,
++    )
++
++
++def check_s1f_plan_fits(recipe: Any, geometry: Any) -> None:
++    """Refuse an arena whose S1F plan HIP would reject at the first step
++    (hipErrorInvalidValue, reported by a later call)."""
++    try:
++        worst = s1f_plan_lds_worst(recipe, geometry)
++    except Exception as error:  # noqa: BLE001 - AITER internals, best effort
++        logger.warning(
++            "MegaMoE gfx1250: the S1F plan's LDS could not be checked against "
++            "this AITER (%s: %s)",
++            type(error).__name__,
++            error,
++        )
++        return
++    if worst is None:
++        return
++    lds, flag_tile = worst
++    limit = plan_lds_limit()
++    if lds > limit:
++        raise RuntimeError(
++            f"MegaMoE gfx1250: AITER's stage-1 kernel (S1F) needs {lds} B of "
++            f"LDS for its plan at {geometry.world_size} ranks x "
++            f"{geometry.max_tokens_per_rank} tokens a rank ({flag_tile}-row "
++            f"tiles), over the {limit} B a workgroup may have. Set "
++            "VLLM_MEGA_MOE_MAX_TOKENS to a smaller arena (16384 fits 8 "
++            "ranks), or AITER_MEGA_S1F=0, or AITER_TDM_TILE_M=32."
++        )
++
++
+ def shuffle_weights(
+     w13: torch.Tensor,
+     w13_scale: torch.Tensor,
+@@ -169,7 +536,7 @@ _RUNTIMES: dict[tuple, Any] = {}
+ _SETTINGS: MegaMoESettings | None = None
+ 
+ 
+-def _agreed_settings() -> MegaMoESettings:
++def agreed_settings() -> MegaMoESettings:
+     """This launch's settings, checked once to be every EP rank's. Collective."""
+     global _SETTINGS
+     if _SETTINGS is None:
+@@ -215,7 +582,7 @@ def get_runtime(
+         get_ep_all2all_manager,
+     )
+ 
+-    settings = _agreed_settings()
++    settings = agreed_settings()
+     recipe = MegaMoERecipe(
+         dispatch=(
+             DispatchKind.COMPACT if settings.stage1_fused else DispatchKind.MORI
+@@ -224,7 +591,11 @@ def get_runtime(
+             CombineKind.FUSED_SCATTER if settings.stage2_fused else CombineKind.MORI
+         ),
+         dispatch_wire=settings.dispatch_wire,
+-        combine_wires=("bf16",),
++        combine_wires=(
++            ("bf16",)
++            if settings.combine_wire == "bf16"
++            else ("bf16", settings.combine_wire)
++        ),
+         compute=ExpertComputeConfig(
+             activation=ActivationType.Silu,
+             gate_mode=GateMode.INTERLEAVE.value,
+@@ -255,6 +626,8 @@ def get_runtime(
+                 "AITER MegaMoE on gfx1250 runs on MoRI EPv2 (--all2all-backend "
+                 f"mori, VLLM_MORI_EP_V2 unset or 1); got {type(manager).__name__}"
+             )
++        if settings.stage1_fused and _s1f_requested():
++            check_s1f_plan_fits(recipe, geometry)
+         arena = MegaMoEGfx1250.required_vmm_bytes(recipe, geometry)
+         comm = manager.open_arena_window(arena)
+         runtime = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=comm)
+@@ -264,7 +637,8 @@ def get_runtime(
+         logger.info(
+             "MegaMoE gfx1250: ep_rank=%d ep_size=%d hidden=%d inter=%d experts=%d "
+             "topk=%d max_tokens_per_rank=%d dispatch=%s wire=%s combine=%s "
+-            "swiglu_limit=%s recv_bound=%d arena=%.2f GiB",
++            "swiglu_limit=%s recv_bound=%d arena=%.2f GiB combine_wires=%s "
++            "shared_add=%d plan_prefetch=%d",
+             ep_rank,
+             ep_size,
+             hidden_size,
+@@ -278,5 +652,8 @@ def get_runtime(
+             swiglu_limit,
+             settings.recv_bound,
+             arena / (1 << 30),
++            ",".join(recipe.combine_wires),
++            settings.shared_add,
++            settings.plan_prefetch,
+         )
+     return runtime, settings
+diff --git a/vllm/models/deepseek_v4/amd/model.py b/vllm/models/deepseek_v4/amd/model.py
+index 1e353f1..90ed9dc 100644
+--- a/vllm/models/deepseek_v4/amd/model.py
++++ b/vllm/models/deepseek_v4/amd/model.py
+@@ -962,6 +962,8 @@ class DeepseekV4MoE(nn.Module):
+         shared_experts = self.shared_experts
+         if shared_experts is None:
+             return self._forward_mega_moe_routed(hidden_states, input_ids, x_quant)
++        if self.experts.combine_adds_shared:
++            return self._forward_mega_moe_shared_add(hidden_states, input_ids)
+         events = self.shared_experts_events
+         if (
+             events is None
+@@ -983,12 +985,85 @@ class DeepseekV4MoE(nn.Module):
+         )
+         return routed + shared
+ 
++    def _forward_mega_moe_shared_add(
++        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
++    ) -> torch.Tensor:
++        """Routed + shared with the add inside MegaMoE's combine
++        (VLLM_MEGA_MOE_SHARED_ADD=1, gfx1250): the shared expert is launched
++        before the routed experts, on the side stream in the steps that use
++        one, and the combine waits for it."""
++        shared_experts = self.shared_experts
++        assert shared_experts is not None
++        events = self.shared_experts_events
++        overlap = (
++            events is not None
++            and hidden_states.shape[0]
++            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
++            and not self.akr_serial_shared
++        )
++        if overlap:
++            from vllm.compilation.breakable_cudagraph import (
++                BreakableCUDAGraphCapture,
++            )
++
++            # as maybe_execute_in_parallel: one stream inside a capture
++            overlap = not BreakableCUDAGraphCapture.is_active()
++        ready = None
++        if overlap:
++            assert events is not None
++            events[0].record()
++        topk_weights, topk_ids = self._mega_moe_topk(hidden_states, input_ids)
++        # VLLM_MEGA_MOE_PLAN_PREFETCH=1: the plan's wait for the peers
++        # overlaps the shared expert. A no-op otherwise.
++        self.experts.prefetch_plan(topk_ids)
++        if overlap:
++            assert events is not None
++            with torch.cuda.stream(self.shared_experts_stream):
++                events[0].wait()
++                shared = shared_experts(hidden_states)
++                events[1].record()
++            ready = events[1]
++        else:
++            shared = shared_experts(hidden_states)
++        if (
++            shared.dim() != 2
++            or shared.dtype != torch.bfloat16
++            or shared.shape != hidden_states.shape
++        ):
++            # not what the combine takes: add it here
++            logger.warning_once(
++                "MegaMoE: the shared expert's output (%s %s) is not the bf16 "
++                "[tokens, hidden] the combine adds; added after the routed "
++                "experts instead (VLLM_MEGA_MOE_SHARED_ADD=1 has no effect)",
++                tuple(shared.shape),
++                shared.dtype,
++            )
++            if ready is not None:
++                ready.wait()
++            return self.experts(hidden_states, topk_weights, topk_ids) + shared
++        return self.experts(
++            hidden_states,
++            topk_weights,
++            topk_ids,
++            shared_add=shared.contiguous(),
++            shared_ready=ready,
++        )
++
+     def _forward_mega_moe_routed(
+         self,
+         hidden_states: torch.Tensor,
+         input_ids: torch.Tensor | None,
+         x_quant: QuantizedActivation | None = None,
+     ) -> torch.Tensor:
++        topk_weights, topk_ids = self._mega_moe_topk(hidden_states, input_ids)
++        if x_quant is None:
++            return self.experts(hidden_states, topk_weights, topk_ids)
++        return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
++
++    def _mega_moe_topk(
++        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """The router: (weights, expert ids) of every token's routes."""
+         topk = None
+         if self.akr_router is not None:
+             from vllm.models.deepseek_v41.amd import akr_moe
+@@ -1010,10 +1085,7 @@ class DeepseekV4MoE(nn.Module):
+                 bias_vl=self.gate.bias_vl,
+                 image_sentinel_lo=self.image_sentinel_lo,
+             )
+-        topk_weights, topk_ids = topk
+-        if x_quant is None:
+-            return self.experts(hidden_states, topk_weights, topk_ids)
+-        return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
++        return topk
+ 
+ 
+ # Hidden sizes supported by AITER mhc_pre_big_fuse_rmsnorm.
+-- 
+2.53.0
+
