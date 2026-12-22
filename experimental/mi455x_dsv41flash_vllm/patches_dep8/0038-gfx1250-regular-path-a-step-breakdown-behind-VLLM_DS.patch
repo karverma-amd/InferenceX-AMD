@@ -1,0 +1,3097 @@
+From 49fac6a0b0cf487ea2cbce48d103695e2e767f83 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Tue, 22 Dec 2026 02:08:39 +0000
+Subject: [PATCH 38/38] gfx1250 regular path: a step breakdown behind
+ VLLM_DSV41_GFX1250_STEP_PROFILE=1
+
+The per-layer decode step of DeepSeek-V4.1 on gfx1250 takes 38-50 ms at DEP8
+where 11-13 ms is expected, and nothing measured says where the time goes:
+host time between launches or GPU time, which component of a layer, graph
+replay or eager.
+
+vllm/v1/worker/gpu/gfx1250_step_profile.py, installed by the model runner
+after the model and the speculator loaded, and by the DP engine for its own
+loop. Off (the default) both `maybe_install` calls return None before they
+read anything: nothing is wrapped and no code of the module runs in a step.
+
+On, every DP rank's worker records per step:
+- the host time of the phases of execute_model and sample_tokens (request
+  state, the DP sync, input preparation, the attention metadata builds, the
+  target forward's launch, the draft step, sampling, the rest), the step
+  period and the step's GPU span from two timing events nothing waits for;
+- how the step ran (one FULL graph, the breakable PIECEWISE segments, eager)
+  and its rows (decode rows, prefill tokens, the padded count, every rank's);
+- every _EVERY steps (64) three profiled steps: one as dispatched with
+  synchronizing timers (under the PIECEWISE graphs the indexer and the
+  attention kernels run from Python at each replay, so they are timed alone
+  and the captured segments are the rest), one forced eager with
+  synchronizing timers around every component of every layer (embedding,
+  Engram, mHC seams, the attention's GEMMs / norms / RoPE + KV insert /
+  kernels / wo_a / wo_b, the indexer's K store / Q / scorer / top-k /
+  candidate selection, router, MegaMoE, shared expert, tail), and one forced
+  eager without timers, so the cost of eager execution and of the timers can
+  be told apart.
+One log line a class of step every _LOG_EVERY steps, and
+/out/step_profile_dp<rank>.json (rewritten then, at shutdown, on SIGUSR1 or
+`touch /out/step_profile.dump`). The engine process times its loop around
+the worker (scheduling, the step, the output update, its own DP state
+all-reduce, in which a rank waits for the slowest one) and logs one line.
+
+MoE calls are collective, so a step is eager on every rank or on none. A rank
+asks for an eager step through the DP sync's own vote (the smallest cg_mode
+wins), so that holds whatever the ranks' profilers think. Which steps are
+timed is agreed in the same collective: each rank adds one row to the sync's
+tensor with its count of DP syncs and the slot it asks for; a slot counts
+when every rank asked for it with the same count, and a rank asks only when
+every rank voted in the sync before. A bookkeeping failure is logged once and
+stops that rank's profile (its row stays); pipeline parallel, PCP, fault
+tolerance, elastic EP and microbatching are refused at startup.
+
+The wrappers are instance attributes set at load (and a few module-level
+functions), so the model and runner sources are untouched but for one call
+in GPUModelRunner._init_runtime_state and one in DPEngineCoreProc.__init__.
+
+Host tests: tests/models/deepseek_v41/amd/test_gfx1250_step_profile.py (the
+votes through the real dispatch_cg_and_sync_dp over 4 and 8 threads as DP
+ranks, the timers' bookkeeping, the wrappers, the engine's timers, the off
+switch, the names the wrappers take hold of).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../amd/test_gfx1250_step_profile.py          | 1413 +++++++++++++++
+ vllm/v1/engine/core.py                        |    4 +
+ vllm/v1/worker/gpu/gfx1250_step_profile.py    | 1556 +++++++++++++++++
+ vllm/v1/worker/gpu/model_runner.py            |    5 +
+ 4 files changed, 2978 insertions(+)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_step_profile.py
+ create mode 100644 vllm/v1/worker/gpu/gfx1250_step_profile.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_profile.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_profile.py
+new file mode 100644
+index 0000000..1f15452
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_profile.py
+@@ -0,0 +1,1413 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-only tests of the gfx1250 step profile (no GPU): the slot votes and
++their agreement across DP ranks, the timers' bookkeeping, the wrappers, and
++the switch being off."""
++
++import json
++import os
++import threading
++import types
++
++import pytest
++import torch
++
++from vllm.v1.worker.gpu import gfx1250_step_profile as sp
++
++ENV_NAMES = [sp.ENV] + [
++    f"{sp.ENV}_{n}"
++    for n in ("EVERY", "SLOTS", "LOG_EVERY", "RANKS", "DETAIL", "DRAFT_EAGER", "DIR")
++]
++
++
++INDEXER_NAMES = (
++    "native_paged_logits",
++    "candidate_logits",
++    "_top_k_rows",
++    "remap_candidate_topk",
++)
++
++
++@pytest.fixture(autouse=True)
++def _clean(monkeypatch):
++    """No switch set, and the module-level functions a test's install
++    replaced are put back (they belong to the process)."""
++    import vllm.v1.attention.ops.rocm_gfx1250_mxfp4_indexer as indexer
++
++    for name in ENV_NAMES:
++        monkeypatch.delenv(name, raising=False)
++    import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
++
++    originals = {name: getattr(indexer, name) for name in INDEXER_NAMES}
++    select = sparse_indexer._select_candidate_blocks
++    yield
++    for name, fn in originals.items():
++        setattr(indexer, name, fn)
++    sparse_indexer._select_candidate_blocks = select
++
++
++class Clock:
++    """Seconds that only the test moves."""
++
++    def __init__(self):
++        self.now = 100.0
++        self.syncs = 0
++
++    def __call__(self):
++        return self.now
++
++    def tick(self, ms):
++        self.now += ms / 1e3
++
++    def sync(self):
++        self.syncs += 1
++
++
++def profiler(tmp_path=None, clock=None, **settings):
++    clock = clock or Clock()
++    lines = []
++    if tmp_path is not None:
++        settings.setdefault("out_dir", str(tmp_path))
++    p = sp.StepProfiler(
++        sp.Settings(**settings),
++        sync=clock.sync,
++        clock=clock,
++        log=lines.append,
++    )
++    p.lines = lines
++    p.clock = clock
++    return p
++
++
++def arm(p):
++    """Armed, and past the first sync in which every rank voted."""
++    p.arm()
++    p.all_voting = True
++
++
++# --- the switch -------------------------------------------------------------
++
++
++def test_off_by_default():
++    assert sp.requested() is False
++    assert sp.requested({sp.ENV: "0"}) is False
++    assert sp.requested({sp.ENV: "1"}) is True
++
++
++def test_off_is_a_no_op():
++    """Off, the runner is not read, nothing is wrapped and the runner module's
++    dispatch stays the function it imported."""
++    import vllm.v1.worker.gpu.dp_utils as dp_utils
++    import vllm.v1.worker.gpu.model_runner as model_runner
++
++    class Untouchable:
++        def __getattribute__(self, name):
++            raise AssertionError(f"the runner was read: {name}")
++
++        def __setattr__(self, name, value):
++            raise AssertionError(f"the runner was written: {name}")
++
++    assert sp.maybe_install(Untouchable()) is None
++    assert model_runner.dispatch_cg_and_sync_dp is dp_utils.dispatch_cg_and_sync_dp
++
++
++def test_the_runner_asks_once():
++    import inspect
++
++    import vllm.v1.worker.gpu.model_runner as model_runner
++
++    source = inspect.getsource(model_runner)
++    assert source.count("gfx1250_step_profile.maybe_install(self)") == 1
++    assert source.count("step_profile") == 3  # the import, the call, its target
++
++
++def test_settings_from_env():
++    assert sp.Settings.from_env({}) == sp.Settings()
++    s = sp.Settings.from_env(
++        {
++            f"{sp.ENV}_EVERY": "100",
++            f"{sp.ENV}_SLOTS": "e",
++            f"{sp.ENV}_RANKS": "0,4",
++            f"{sp.ENV}_DETAIL": "1",
++            f"{sp.ENV}_DRAFT_EAGER": "1",
++            f"{sp.ENV}_DIR": "/x",
++            f"{sp.ENV}_LOG_EVERY": "50",
++        }
++    )
++    assert (s.every, s.slots, s.ranks, s.detail) == (100, "e", frozenset({0, 4}), 1)
++    assert s.draft_eager and s.out_dir == "/x" and s.log_every == 50
++    for name, value in (("EVERY", "3"), ("SLOTS", "x"), ("DETAIL", "3")):
++        with pytest.raises(ValueError):
++            sp.Settings.from_env({f"{sp.ENV}_{name}": value})
++
++
++def test_refusals():
++    def config(**parallel):
++        base = dict(
++            pipeline_parallel_size=1,
++            prefill_context_parallel_size=1,
++            enable_fault_tolerance=False,
++            enable_elastic_ep=False,
++            use_ubatching=False,
++        )
++        base.update(parallel)
++        return types.SimpleNamespace(parallel_config=types.SimpleNamespace(**base))
++
++    assert sp.refusal(config()) is None
++    assert "pipeline" in sp.refusal(config(pipeline_parallel_size=2))
++    assert "fault" in sp.refusal(config(enable_fault_tolerance=True))
++    assert "elastic" in sp.refusal(config(enable_elastic_ep=True))
++    assert "microbatching" in sp.refusal(config(use_ubatching=True))
++
++
++# --- slots and votes --------------------------------------------------------
++
++
++@pytest.mark.parametrize("every", [4, 5, 64, 100])
++def test_one_slot_of_each_kind_a_period(every):
++    slots = [sp.slot_of(c, every, "gep") for c in range(3 * every)]
++    for kind in (sp.SLOT_GRAPH_TIMED, sp.SLOT_EAGER_TIMED, sp.SLOT_EAGER_PLAIN):
++        assert slots.count(kind) == 3
++    assert slots[:every] == slots[every : 2 * every]
++
++
++def test_slots_left_out():
++    assert {sp.slot_of(c, 64, "e") for c in range(64)} == {
++        sp.SLOT_NONE,
++        sp.SLOT_EAGER_TIMED,
++    }
++    assert {sp.slot_of(c, 64, "g") for c in range(64)} == {
++        sp.SLOT_NONE,
++        sp.SLOT_GRAPH_TIMED,
++    }
++
++
++def test_decide():
++    e = sp.SLOT_EAGER_TIMED
++    same = [sp.vote_code(21, e)] * 8
++    assert sp.decide(same) == (e, False)
++    # A rank not voting (startup, a stopped profile): no slot, no alarm.
++    assert sp.decide(same[:7] + [0]) == (sp.SLOT_NONE, False)
++    assert sp.decide([0] * 8) == (sp.SLOT_NONE, False)
++    # Ranks with different counts never agree, and say so.
++    assert sp.decide(same[:7] + [sp.vote_code(22, e)]) == (sp.SLOT_NONE, True)
++    # The same count with different slots cannot happen (the slot is a
++    # function of the count); it is no slot either.
++    assert sp.decide(same[:7] + [sp.vote_code(21, sp.SLOT_NONE)]) == (
++        sp.SLOT_NONE,
++        False,
++    )
++    # A voting rank's code is never the "not voting" 0, also when the count wraps.
++    assert all(sp.vote_code(c, 0) != 0 for c in (0, 1, (1 << 20) - 1, 1 << 20))
++
++
++# --- the agreement across DP ranks, through the real DP sync ----------------
++
++
++class FakeGroup:
++    """A DP group whose CPU all-reduce is a real collective over threads."""
++
++    def __init__(self, bus):
++        self.bus = bus
++        self.dead_dp_ranks = set()
++
++    def cpu_all_reduce_(self, tensor):
++        return self.bus.reduce(tensor)
++
++
++class Bus:
++    def __init__(self, ranks):
++        self.ranks = ranks
++        self.parts = []
++        self.lock = threading.Lock()
++        self.barrier = threading.Barrier(ranks, action=self._sum, timeout=20)
++        self.total = None
++        self.shapes = []
++
++    def _sum(self):
++        self.shapes.append({tuple(p.shape) for p in self.parts})
++        self.total = torch.stack(self.parts).sum(0)
++        self.parts = []
++
++    def reduce(self, tensor):
++        with self.lock:
++            self.parts.append(tensor.clone())
++        self.barrier.wait()
++        tensor.copy_(self.total)
++        return tensor
++
++
++class FakeManager:
++    """A graph for every decode batch up to 1024 tokens."""
++
++    def dispatch(self, num_reqs, num_tokens, uniform, **kwargs):
++        from vllm.config.compilation import CUDAGraphMode
++        from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
++
++        if num_tokens > 1024:
++            return BatchExecutionDescriptor(
++                cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=num_reqs
++            )
++        return BatchExecutionDescriptor(
++            cg_mode=CUDAGraphMode.PIECEWISE,
++            num_tokens=-(-num_tokens // 64) * 64,
++            num_reqs=num_reqs,
++        )
++
++
++def run_ranks(monkeypatch, ranks, steps, every=8, arm_at=None, kill=None, tokens=None):
++    """`ranks` threads, each a DP rank with its own profiler, stepping through
++    the real `dispatch_cg_and_sync_dp`. Returns per rank the list of
++    (count, cg mode, sync.eager, slot agreed, timers on)."""
++    import vllm.distributed.parallel_state as parallel_state
++    import vllm.v1.worker.gpu.dp_utils as dp_utils
++
++    bus = Bus(ranks)
++    groups = {}
++
++    def get_dp_group():
++        return groups[threading.current_thread().name]
++
++    monkeypatch.setattr(parallel_state, "get_dp_group", get_dp_group)
++    monkeypatch.setattr(dp_utils, "get_dp_group", get_dp_group)
++    arm_at = arm_at or [0] * ranks
++    out = [[] for _ in range(ranks)]
++    errors = []
++
++    def rank_main(rank):
++        try:
++            groups[threading.current_thread().name] = FakeGroup(bus)
++            clock = Clock()
++            p = sp.StepProfiler(
++                sp.Settings(every=every, log_every=10**6),
++                rank=rank,
++                dp_size=ranks,
++                sync=clock.sync,
++                clock=clock,
++                log=lambda line: None,
++            )
++            runner = types.SimpleNamespace(dp_rank=rank, dp_size=ranks)
++            dispatch = sp._runner_dispatch(p, dp_utils.dispatch_cg_and_sync_dp, runner)
++            for step in range(steps):
++                if step == arm_at[rank]:
++                    p.arm()
++                if kill is not None and kill == (rank, step):
++                    p.fail(RuntimeError("test"))
++                p.begin_step(dummy=False)
++                num_tokens = tokens(rank, step) if tokens else 6 * (rank + 1)
++                desc, sync = dispatch(
++                    FakeManager(),
++                    num_tokens // 6 or 1,
++                    num_tokens,
++                    6,
++                    ranks,
++                    rank,
++                    max_query_len=6,
++                    need_eager=False,
++                    uniform_decode=True,
++                )
++                out[rank].append(
++                    (
++                        p.count - 1,
++                        desc.cg_mode.name,
++                        sync.eager,
++                        p.cur.slot if p.cur is not None else None,
++                        p.timers,
++                        desc.num_tokens,
++                    )
++                )
++        except Exception as error:  # noqa: BLE001
++            errors.append((rank, repr(error)))
++            bus.barrier.abort()
++
++    threads = [
++        threading.Thread(target=rank_main, args=(r,), name=f"rank{r}")
++        for r in range(ranks)
++    ]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join(60)
++    assert not errors, errors
++    # Every rank sent a tensor of the same shape to every collective.
++    assert all(len(shapes) == 1 for shapes in bus.shapes), bus.shapes
++    return out, bus
++
++
++def asked_at(count, every, first=0):
++    """The slot the ranks ask for at DP sync `count` when all of them voted
++    from sync `first` on: none in that first sync, whose row tells them so."""
++    return sp.slot_of(count, every, "gep") if count > first else sp.SLOT_NONE
++
++
++def test_ranks_take_the_same_steps(monkeypatch):
++    out, bus = run_ranks(monkeypatch, ranks=8, steps=40, every=8)
++    # The sync's tensor went out with the one extra row.
++    assert bus.shapes[0] == {(8, 8)}
++    reference = [row[:5] for row in out[0]]
++    for rank in range(8):
++        assert [row[:5] for row in out[rank]] == reference
++    seen = set()
++    for count, mode, eager, slot, timers, _ in out[0]:
++        asked = asked_at(count, 8)
++        seen.add(asked)
++        assert slot == asked
++        assert timers == (asked in (sp.SLOT_GRAPH_TIMED, sp.SLOT_EAGER_TIMED))
++        if sp.forces_eager(asked):
++            # forced: eager on every rank, nothing padded
++            assert (mode, eager) == ("NONE", True)
++        else:
++            assert (mode, eager) == ("PIECEWISE", False)
++    assert len(seen) == 4
++    # An eager step keeps each rank's own token count; a graph step is padded
++    # to the group's largest.
++    eager_step = next(i for i, row in enumerate(out[0]) if row[1] == "NONE")
++    assert [out[r][eager_step][5] for r in range(8)] == [6 * (r + 1) for r in range(8)]
++    graph_step = next(i for i, row in enumerate(out[0]) if row[1] == "PIECEWISE")
++    assert {out[r][graph_step][5] for r in range(8)} == {64}
++
++
++def test_no_slot_and_no_eager_step_until_every_rank_votes(monkeypatch):
++    """A rank that starts voting later: until its first vote no rank asks for
++    a slot, so no step is forced eager for nothing; from the sync after it,
++    the slots are agreed by all."""
++    arm_at = [0, 0, 0, 13]
++    out, _ = run_ranks(monkeypatch, ranks=4, steps=32, every=4, arm_at=arm_at)
++    for step in range(32):
++        rows = [out[r][step] for r in range(4)]
++        asked = asked_at(step, 4, first=13)
++        assert {row[1] for row in rows} == {
++            "NONE" if sp.forces_eager(asked) else "PIECEWISE"
++        }
++        # (a rank that is not armed yet has no open step: None)
++        assert {row[3] for row in rows} <= {asked, None}
++        assert {row[4] for row in rows} == {
++            asked in (sp.SLOT_GRAPH_TIMED, sp.SLOT_EAGER_TIMED)
++        }
++    assert {out[0][step][3] for step in range(14, 32)} == {0, 1, 2, 3}
++
++
++def test_a_stopped_rank_stops_all_but_keeps_its_row(monkeypatch):
++    out, bus = run_ranks(monkeypatch, ranks=4, steps=60, every=4, kill=(2, 10))
++    # the row of the rank whose profile stopped is still in every collective
++    assert all(shapes == {(8, 4)} for shapes in bus.shapes)
++    for step in range(60):
++        rows = [out[r][step] for r in range(4)]
++        assert len({(row[1], row[2]) for row in rows}) == 1  # eager on all or none
++        if step >= 10:
++            assert all(row[3] in (sp.SLOT_NONE, None) for row in rows)
++            assert all(row[4] is False for row in rows)
++        if step >= 11:
++            # one sync later every rank knows: no step is forced eager any more
++            assert all(row[1] == "PIECEWISE" for row in rows)
++    assert {out[0][step][3] for step in range(1, 10)} == {0, 1, 2, 3}
++
++
++def test_organic_eager_steps_stay_eager(monkeypatch):
++    """A rank with a prefill larger than any graph makes the step eager for
++    all, as without the profile."""
++
++    def tokens(rank, step):
++        return 4096 if (rank == 1 and step % 5 == 2) else 6 * (rank + 1)
++
++    out, _ = run_ranks(monkeypatch, ranks=4, steps=20, every=64, tokens=tokens)
++    for step in range(20):
++        modes = {out[r][step][1] for r in range(4)}
++        forced = sp.forces_eager(asked_at(step, 64))
++        expect = "NONE" if (step % 5 == 2 or forced) else "PIECEWISE"
++        assert modes == {expect}
++
++
++def test_single_rank_dispatch_forces_eager():
++    import vllm.v1.worker.gpu.dp_utils as dp_utils
++
++    p = profiler(every=4)
++    p.arm()
++    runner = types.SimpleNamespace(dp_rank=0, dp_size=1)
++    dispatch = sp._runner_dispatch(p, dp_utils.dispatch_cg_and_sync_dp, runner)
++    modes = []
++    for _ in range(9):
++        p.begin_step(dummy=False)
++        desc, sync = dispatch(FakeManager(), 4, 24, 6, 1, 0, need_eager=False)
++        assert sync is None
++        modes.append((desc.cg_mode.name, p.cur.slot, p.cur.mode, p.timers))
++    # the first sync after arming carries no slot
++    assert modes[0] == ("PIECEWISE", sp.SLOT_NONE, "piecewise", False)
++    assert modes[1] == ("NONE", sp.SLOT_EAGER_TIMED, "eager", True)
++    assert modes[2] == ("NONE", sp.SLOT_EAGER_PLAIN, "eager", False)
++    assert modes[3] == ("PIECEWISE", sp.SLOT_NONE, "piecewise", False)
++    assert modes[4] == ("PIECEWISE", sp.SLOT_GRAPH_TIMED, "piecewise", True)
++    assert modes[5:8] == modes[1:4]
++
++
++def test_a_reused_sync_is_not_a_vote():
++    """The drafter's dispatch passes the target's agreement: no collective, no
++    count, no forced eager."""
++    p = profiler(every=4)
++    arm(p)
++    seen = {}
++
++    def dispatch(*args, **kwargs):
++        seen.update(kwargs)
++        return ("desc", "sync")
++
++    wrapped = sp._runner_dispatch(
++        p, dispatch, types.SimpleNamespace(dp_rank=0, dp_size=1)
++    )
++    p.count = 1  # an eager slot
++    assert wrapped(None, 1, 6, 6, 1, 0, need_eager=False, dp_sync_state=object()) == (
++        "desc",
++        "sync",
++    )
++    assert seen["need_eager"] is False and p.count == 1
++
++
++def test_install_dispatch_checks_the_signature():
++    import vllm.v1.worker.gpu.dp_utils as dp_utils
++
++    p = profiler()
++    module = types.SimpleNamespace(
++        dispatch_cg_and_sync_dp=dp_utils.dispatch_cg_and_sync_dp
++    )
++    runner = types.SimpleNamespace(dp_rank=0, dp_size=1)
++    sp.install_dispatch(p, runner, module)
++    assert module.dispatch_cg_and_sync_dp is not dp_utils.dispatch_cg_and_sync_dp
++    wrapped = module.dispatch_cg_and_sync_dp
++    sp.install_dispatch(p, runner, module)  # again: not wrapped twice
++    assert getattr(module.dispatch_cg_and_sync_dp, sp._MARK) is getattr(wrapped, sp._MARK)
++    with pytest.raises(RuntimeError, match="need_eager"):
++        sp.install_dispatch(
++            p, runner, types.SimpleNamespace(dispatch_cg_and_sync_dp=lambda a, b: None)
++        )
++
++
++# --- the timers -------------------------------------------------------------
++
++
++def desc(mode="PIECEWISE", num_tokens=192):
++    return types.SimpleNamespace(
++        cg_mode=types.SimpleNamespace(name=mode), num_tokens=num_tokens
++    )
++
++
++def sync_state(tokens):
++    return types.SimpleNamespace(num_tokens_across_dp=torch.tensor(tokens))
++
++
++def batch(decode=(6, 6, 6), prefill=()):
++    import numpy as np
++
++    tokens = np.array(list(decode) + list(prefill), dtype=np.int32)
++    prefilling = np.array([False] * len(decode) + [True] * len(prefill))
++    return types.SimpleNamespace(num_scheduled_tokens=tokens, is_prefilling_np=prefilling)
++
++
++def test_exclusive_times_add_up(tmp_path):
++    p = profiler(tmp_path, every=4)
++    c = p.clock
++    arm(p)
++    p.count = 1  # the eager, timed slot
++    p.begin_step(dummy=False)
++    assert p.timers
++    p.push("execute_model.other")
++    c.tick(1)
++    p.push("dp_sync")
++    c.tick(2)
++    p.pop()
++    p.after_sync(desc("NONE", 150), None)
++    p.note_batch(batch(decode=[6] * 25))
++    c.tick(0.5)
++    p.push("forward.target")
++    for _ in range(3):
++        p.push("layer.other")
++        c.tick(0.25)
++        p.push("attn.other")
++        c.tick(1)
++        p.push("attn.decode_kernel")
++        c.tick(3)
++        p.pop()
++        p.pop()
++        p.push("moe.other")
++        p.push("moe.mega")
++        c.tick(4)
++        p.pop()
++        p.pop()
++        p.pop()
++    p.pop()
++    p.pop()
++    c.tick(0.7)  # the engine, between the two calls
++    p.push("sample_tokens.other")
++    c.tick(1.5)
++    p.pop()
++    c.tick(2)  # the engine, until the next step
++    step = p.cur
++    p.begin_step(dummy=False)
++    keys = step.keys
++    assert keys["dp_sync"] == [pytest.approx(2), 1]
++    assert keys["attn.decode_kernel"] == [pytest.approx(9), 3]
++    assert keys["attn.other"] == [pytest.approx(3), 3]
++    assert keys["moe.mega"] == [pytest.approx(12), 3]
++    assert keys["moe.other"] == [pytest.approx(0), 3]
++    assert keys["layer.other"] == [pytest.approx(0.75), 3]
++    assert keys["execute_model.other"] == [pytest.approx(1.5), 1]
++    assert keys["engine.between_calls"][0] == pytest.approx(0.7)
++    assert keys["engine.between_steps"][0] == pytest.approx(2)
++    assert sum(v[0] for v in keys.values()) == pytest.approx(step.period_ms)
++    assert step.in_runner_ms() == pytest.approx(step.period_ms - 2.7)
++    assert step.cls == "eager-forced+timers/decode"
++    assert (step.decode_reqs, step.decode_rows, step.prefill_tokens) == (25, 150, 0)
++    assert c.syncs > 20  # every section waited for the device, both ways
++
++
++def test_plain_steps_do_not_wait_for_the_device(tmp_path):
++    p = profiler(tmp_path, every=64)
++    arm(p)
++    syncs = p.clock.syncs  # the calibration at arm
++    p.count = 5
++    p.begin_step(dummy=False)
++    assert not p.timers
++    p.push("execute_model.other")
++    p.push("dp_sync")
++    p.pop()
++    p.after_sync(desc("PIECEWISE", 192), sync_state([192] * 8))
++    p.note_batch(batch(decode=[6] * 20, prefill=[4000]))
++    p.pop()
++    step = p.cur
++    p.begin_step(dummy=True)
++    assert p.clock.syncs == syncs
++    assert step.cls == "piecewise/mixed"
++    assert step.dp_tokens == [192] * 8 and step.padded_tokens == 192
++    assert (step.prefill_reqs, step.prefill_tokens, step.decode_rows) == (1, 4000, 120)
++    p.push("execute_model.other")
++    p.after_sync(desc("PIECEWISE", 64), None)
++    p.pop()
++    dummy = p.cur
++    p.begin_step(dummy=False)
++    assert dummy.cls == "piecewise/dummy"
++
++
++def test_model_sections_only_in_timed_steps(tmp_path):
++    p = profiler(tmp_path, every=4)
++    arm(p)
++    calls = []
++
++    def kernel(x):
++        calls.append(x)
++        return x + 1
++
++    timed = sp._model_section(p, kernel, "attn.decode_kernel", 2)
++    p.count = 3  # no slot
++    p.begin_step(dummy=False)
++    assert timed(1) == 2 and "attn.decode_kernel" not in p.cur.keys
++    p.count = 1
++    p.begin_step(dummy=False)
++    assert timed(2) == 3 and p.cur.keys["attn.decode_kernel"][1] == 1
++    p.prefix = "draft."
++    assert timed(3) == 4 and p.cur.keys["draft.attn.decode_kernel"][1] == 1
++    p.prefix = ""
++    p.detail = 1  # level-2 sections are left out
++    assert timed(4) == 5 and p.cur.keys["attn.decode_kernel"][1] == 1
++    assert calls == [1, 2, 3, 4]
++
++
++def test_a_slot_not_agreed_drops_the_timers(tmp_path):
++    p = profiler(tmp_path, every=4)
++    p.dp_size = 2
++    arm(p)
++    p.count = 1
++    p.begin_step(dummy=False)
++    assert p.timers
++    p._votes = [sp.vote_code(1, sp.SLOT_EAGER_TIMED), 0]
++    p.after_sync(desc("NONE", 24), sync_state([24, 30]))
++    assert not p.timers and p.cur.slot == sp.SLOT_NONE and not p.cur.timed
++    assert p.cur.class_name() == "eager-forced/decode"
++    assert not p.draft_eager()
++
++
++def test_draft_eager_only_in_an_agreed_slot(tmp_path):
++    p = profiler(tmp_path, every=4, draft_eager=True)
++    arm(p)
++    for count, expect in ((0, False), (1, True), (2, False), (3, False)):
++        p.count = count
++        p.begin_step(dummy=False)
++        p.after_sync(desc("NONE", 24), None)
++        assert p.draft_eager() is expect
++    off = profiler(tmp_path, every=4)
++    arm(off)
++    off.count = 1
++    off.begin_step(dummy=False)
++    off.after_sync(desc("NONE", 24), None)
++    assert off.draft_eager() is False
++    seen = {}
++    wrapped = sp._draft_dispatch(p, lambda *a, **k: seen.update(k))
++    p.count = 1
++    p.begin_step(dummy=False)
++    p.after_sync(desc("NONE", 24), None)
++    wrapped(need_eager=False)
++    assert seen["need_eager"] is True
++    p.begin_step(dummy=False)
++    p.after_sync(desc("PIECEWISE", 64), None)
++    wrapped(need_eager=False)
++    assert seen["need_eager"] is False
++
++
++def test_startup_steps_are_not_recorded(tmp_path):
++    p = profiler(tmp_path)
++    p.begin_step(dummy=True)
++    assert p.cur is None and p.vote() == 0
++    p.after_sync(desc(), None)
++    assert p.count == 1  # counted all the same: every rank counts every sync
++    arm(p)
++    assert p.vote() == sp.vote_code(1, sp.SLOT_NONE)
++    assert any("armed after 1 DP syncs" in line for line in p.lines)
++
++
++def test_ranks_left_out_only_vote(tmp_path):
++    clock = Clock()
++    p = sp.StepProfiler(
++        sp.Settings(every=4, ranks=frozenset({0}), out_dir=str(tmp_path)),
++        rank=3,
++        dp_size=8,
++        sync=clock.sync,
++        clock=clock,
++    )
++    arm(p)
++    p.count = 1
++    assert p.vote() == sp.vote_code(1, sp.SLOT_EAGER_TIMED)
++    p.begin_step(dummy=False)
++    assert p.cur is None and not p.timers and clock.syncs == 0
++    assert p.dump() is None
++
++
++# --- aggregation and output -------------------------------------------------
++
++
++def run_steps(p, n, key_ms=None):
++    key_ms = key_ms or {"forward.target": 3.0, "dp_sync": 1.0}
++    for _ in range(n):
++        p.begin_step(dummy=False)
++        slot = p.cur.asked
++        p.push("execute_model.other")
++        for key, ms in key_ms.items():
++            p.push(key)
++            p.clock.tick(ms)
++            p.pop()
++            if key == "dp_sync":
++                p.after_sync(
++                    desc("NONE" if sp.forces_eager(slot) else "PIECEWISE", 192),
++                    None,
++                )
++                p.note_batch(batch(decode=[6] * 30))
++        p.pop()
++        p.clock.tick(0.5)
++    p.begin_step(dummy=False)
++    p.cur = None
++
++
++def test_aggregation_and_log_lines(tmp_path):
++    p = profiler(tmp_path, every=8, log_every=16)
++    arm(p)
++    run_steps(p, 32)
++    snap = p.snapshot()
++    classes = snap["classes"]
++    assert classes["piecewise/decode"]["steps"] == 32 - 12
++    assert classes["piecewise+timers/decode"]["steps"] == 4
++    assert classes["eager-forced+timers/decode"]["steps"] == 4
++    assert classes["eager-forced/decode"]["steps"] == 4
++    graph = classes["piecewise/decode"]
++    assert graph["ms_a_step"]["forward.target"] == {"ms": pytest.approx(3), "calls": 1}
++    assert graph["ms_a_step"]["dp_sync"]["ms"] == pytest.approx(1)
++    assert graph["period_ms"]["p50"] == pytest.approx(4.5)
++    assert graph["rows_a_step"]["decode_rows"] == 180
++    assert list(graph["ms_a_step"])[0] == "forward.target"  # ranked
++    assert len(snap["timed_steps"]) == 8 and len(snap["recent_steps"]) == 24
++    assert snap["meta"]["dp_syncs"] == 32 and snap["meta"]["armed"]
++    # two windows of 16 steps, one line a class
++    lines = [line for line in p.lines if "steps 0-15" in line]
++    assert len(lines) == 4 and all("gfx1250 step profile: rank 0" in x for x in lines)
++    line = next(x for x in lines if " piecewise/decode:" in x)
++    assert "period 4.50 ms" in line and "forward.target 3.00" in line
++    assert "rows 180 decode (30.0 reqs) + 0 prefill" in line
++    assert any("steps 16-31" in x for x in p.lines)
++
++
++def test_json_dump_trigger_and_signal(tmp_path):
++    p = profiler(tmp_path, every=8, log_every=10**6)
++    arm(p)
++    run_steps(p, 4)
++    path = p.dump()
++    assert path == str(tmp_path / "step_profile_dp0.json")
++    data = json.loads(open(path).read())
++    assert data["classes"]["piecewise/decode"]["steps"] == 2
++    assert data["meta"]["settings"]["every"] == 8
++    os.remove(path)
++    # the trigger file is looked at every _TRIGGER_EVERY steps
++    (tmp_path / sp._TRIGGER_FILE).write_text("")
++    run_steps(p, sp._TRIGGER_EVERY)
++    assert os.path.exists(path)
++    os.remove(path)
++    run_steps(p, sp._TRIGGER_EVERY)  # the same file again: nothing
++    assert not os.path.exists(path)
++    p.request_dump()
++    run_steps(p, 1)
++    assert os.path.exists(path)
++
++
++def test_dump_falls_back_to_tmp(tmp_path):
++    p = profiler(None, out_dir=str(tmp_path / "missing"))
++    assert os.path.dirname(p.dump_path()) != str(tmp_path / "missing")
++
++
++def test_gpu_span_from_events(tmp_path):
++    class Event:
++        stamps = iter(range(0, 1000, 7))
++
++        def __init__(self):
++            self.t = next(Event.stamps)
++            self.ready = False
++
++        def query(self):
++            return self.ready
++
++        def elapsed_time(self, other):
++            return other.t - self.t
++
++    clock = Clock()
++    events = []
++
++    def event():
++        events.append(Event())
++        return events[-1]
++
++    p = sp.StepProfiler(
++        sp.Settings(every=64, log_every=10**6, out_dir=str(tmp_path)),
++        sync=clock.sync,
++        clock=clock,
++        event=event,
++    )
++    arm(p)
++    p.count = 5
++    for _ in range(3):
++        p.begin_step(dummy=False)
++        p.push("execute_model.other")
++        p.after_sync(desc(), None)
++        p.pop()
++        p.end_step_gpu()
++        p.end_step_gpu()  # the dummy run's second call: no second event
++    assert len(events) == 6
++    assert not p._total["piecewise/decode"].gpu  # nothing waited for them
++    for e in events:
++        e.ready = True
++    p.begin_step(dummy=False)
++    assert list(p._total["piecewise/decode"].gpu) == [7.0, 7.0, 7.0]
++    assert p.snapshot()["recent_steps"][0]["gpu_ms"] == 7.0
++
++
++# --- failures ---------------------------------------------------------------
++
++
++def test_a_bookkeeping_failure_stops_the_profile_not_the_call(tmp_path):
++    p = profiler(tmp_path, every=4)
++    arm(p)
++    p.count = 1
++    p.begin_step(dummy=False)
++
++    def boom():
++        raise RuntimeError("the device went away")
++
++    p._sync_device = boom
++    host = sp._host_section(p, lambda x: x * 2, "prep.inputs")
++    model = sp._model_section(p, lambda x: x * 3, "moe.mega", 2)
++    assert host(2) == 4
++    assert p.dead and p.cur is None and not p.timers
++    assert model(2) == 6 and host(5) == 10
++    assert p.vote() == 0
++    p.begin_step(dummy=False)
++    assert p.cur is None
++    p.after_sync(desc(), None)  # still counted
++    assert p.count == 2
++
++
++def test_the_wrapped_call_s_own_error_passes_through(tmp_path):
++    p = profiler(tmp_path, every=4)
++    arm(p)
++    p.count = 1
++    p.begin_step(dummy=False)
++
++    def fails():
++        raise KeyError("the model's own")
++
++    with pytest.raises(KeyError):
++        sp._model_section(p, fails, "attn.other", 1)()
++    assert not p.dead and p._stack == []
++
++
++# --- the wrappers on real modules --------------------------------------------
++
++
++class Attn(torch.nn.Module):
++    def forward(self, x):
++        q = self._wq_b_proj(x)
++        self.forward_mqa(q)
++        return self._o_proj(q)
++
++    def _wq_b_proj(self, x):
++        return x + 1
++
++    def forward_mqa(self, q):
++        self._forward_decode(q)
++
++    def _forward_decode(self, q):
++        return None
++
++    def _o_proj(self, q):
++        return q * 2
++
++
++class Experts(torch.nn.Module):
++    def forward(self, x):
++        return x
++
++
++class Ffn(torch.nn.Module):
++    use_mega_moe = True
++
++    def __init__(self):
++        super().__init__()
++        self.experts = Experts()
++        self.gate = torch.nn.Identity()
++        self.shared_experts = torch.nn.Identity()
++
++    def forward(self, x):
++        return self._forward_mega_moe_routed(x) + self.shared_experts(x)
++
++    def _forward_mega_moe_routed(self, x):
++        return self.experts(self.gate(x))
++
++
++class Layer(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.attn = Attn()
++        self.ffn = Ffn()
++        self.mhc_post = torch.nn.Identity()
++
++    def forward(self, x):
++        return self.ffn(self.attn(self.mhc_post(x)))
++
++
++class Backbone(torch.nn.Module):
++    def __init__(self, n):
++        super().__init__()
++        self.layers = torch.nn.ModuleList(Layer() for _ in range(n))
++
++    def embed_input_ids(self, x):
++        return x.float()
++
++    def forward_layers(self, x):
++        x = self.embed_input_ids(x)
++        for layer in self.layers:
++            x = layer(x)
++        return x
++
++
++class Model(torch.nn.Module):
++    def __init__(self, n=3):
++        super().__init__()
++        self.model = Backbone(n)
++
++    def forward(self, x):
++        return self.model.forward_layers(x)
++
++
++def test_wrappers_on_modules(tmp_path, model_module):
++    reference = Model()(torch.arange(4))
++    model = Model()
++    p = profiler(tmp_path, every=4)
++    installer = sp.Installer(p)
++    runner = types.SimpleNamespace(model=model, speculator=None)
++    installer.models(runner)
++    wrapped = len(p.wrapped)
++    installer.models(runner)  # again (weights reloaded): nothing wrapped twice
++    assert len(p.wrapped) == wrapped
++    # not armed, and in a step without timers: the same result, nothing kept
++    assert torch.equal(model(torch.arange(4)), reference)
++    arm(p)
++    p.count = 3
++    p.begin_step(dummy=False)
++    assert torch.equal(model(torch.arange(4)), reference)
++    assert set(p.cur.keys) - {"engine.between_calls"} == {"forward.target"}
++    # a timed step
++    p.count = 1
++    p.begin_step(dummy=False)
++    assert torch.equal(model(torch.arange(4)), reference)
++    keys = p.cur.keys
++    for key in (
++        "forward.target",
++        "model.tail",
++        "embed",
++        "layer.other",
++        "mhc.post",
++        "attn.other",
++        "attn.wq_b",
++        "attn.mqa_other",
++        "attn.decode_kernel",
++        "attn.wo_a",
++        "moe.other",
++        "moe.topk",
++        "moe.router_gemm",
++        "moe.mega",
++        "moe.shared_expert",
++    ):
++        assert keys[key][1] == (1 if key in ("forward.target", "model.tail", "embed") else 3), key
++    assert sorted(p.cur.layers) == ["L00", "L01", "L02"]
++    # A replayed eager break calls the class's function with the module: the
++    # instance's wrappers are still what it reaches.
++    Attn.forward_mqa(model.model.layers[0].attn, torch.zeros(1))
++    assert keys["attn.decode_kernel"][1] == 4
++
++
++MODEL_MODULE = "vllm.models.deepseek_v41.amd.model"
++
++
++@pytest.fixture
++def model_module(monkeypatch):
++    """The model's module does not import without a GPU: a stand-in holding
++    the one function the layers call by its module-level name."""
++    import sys
++
++    module = types.ModuleType(MODEL_MODULE)
++    module.mhc_pre_delayed_mxfp8 = lambda op, x: x + 10
++    monkeypatch.setitem(sys.modules, MODEL_MODULE, module)
++    return module
++
++
++def test_module_level_functions(tmp_path, model_module):
++    import vllm.v1.attention.ops.rocm_gfx1250_mxfp4_indexer as indexer
++
++    originals = {name: getattr(indexer, name) for name in INDEXER_NAMES}
++    p = profiler(tmp_path, every=4)
++    sp.Installer(p).module_globals()
++    assert not p.missing, p.missing
++    for name, fn in originals.items():
++        assert getattr(getattr(indexer, name), sp._MARK) is fn
++    arm(p)
++    p.count = 1
++    p.begin_step(dummy=False)
++    assert model_module.mhc_pre_delayed_mxfp8(None, 1) == 11
++    assert p.cur.keys["mhc.seam"][1] == 1
++
++
++def test_the_layers_call_those_functions_by_name():
++    """What `module_globals` replaces is looked up in the module at each call."""
++    import importlib.util
++
++    source = open(importlib.util.find_spec("vllm").submodule_search_locations[0]
++                  + "/models/deepseek_v41/amd/model.py").read()
++    assert "partial(mhc_pre_delayed_mxfp8, self.mhc_pre_delayed)" in source
++    import vllm.v1.attention.ops.rocm_gfx1250_mxfp4_indexer as indexer
++
++    decode = open(indexer.__file__).read()
++    body = decode[decode.index("def decode_rows(") :]
++    for call in ("native_paged_logits(", "_candidate_topk(", "_top_k_rows("):
++        assert call in body
++
++
++def test_install_on_a_fake_runner(tmp_path, monkeypatch, model_module):
++    """`maybe_install` end to end on a stand-in runner: the phases of a step
++    land in its record and the runner's own results are unchanged."""
++    monkeypatch.setenv(sp.ENV, "1")
++    monkeypatch.setenv(f"{sp.ENV}_DIR", str(tmp_path))
++    monkeypatch.setenv(f"{sp.ENV}_EVERY", "4")
++    import vllm.v1.worker.gpu.dp_utils as dp_utils
++
++    module = types.SimpleNamespace(
++        dispatch_cg_and_sync_dp=dp_utils.dispatch_cg_and_sync_dp
++    )
++
++    class Speculator:
++        model = None
++
++        def propose(self, x):
++            return x
++
++    class State:
++        def prepare_attn(self):
++            return "meta"
++
++        def prepare_inputs(self):
++            return {}
++
++        def sample_logits(self, h):
++            return h
++
++    class Runner:
++        dp_rank = 0
++        dp_size = 1
++        vllm_config = types.SimpleNamespace(
++            parallel_config=types.SimpleNamespace(
++                pipeline_parallel_size=1,
++                prefill_context_parallel_size=1,
++                enable_fault_tolerance=False,
++                enable_elastic_ep=False,
++                use_ubatching=False,
++            )
++        )
++
++        def __init__(self):
++            self.model = Model()
++            self.model_state = State()
++            self.speculator = Speculator()
++            self.cudagraph_manager = None
++            self.log = []
++
++        def finish_requests(self, so):
++            self.log.append("finish")
++
++        free_states = add_requests = update_requests = finish_requests
++
++        def gather_batch_req_state(self, so, dummy):
++            return batch(decode=[6] * 4), 6
++
++        def prepare_inputs(self):
++            return "inputs"
++
++        def prepare_attn(self):
++            return "tables"
++
++        def execute_model(self, so, dummy_run=False):
++            self.finish_requests(so)
++            state, uniform = self.gather_batch_req_state(so, dummy_run)
++            desc, sync = module.dispatch_cg_and_sync_dp(
++                FakeManager(), 4, 24, uniform, 1, 0, need_eager=False
++            )
++            self.prepare_inputs()
++            self.prepare_attn()
++            self.model_state.prepare_attn()
++            self.hidden = self.model(torch.arange(4))
++            return desc.cg_mode.name
++
++        def sample(self, h):
++            return self.model_state.sample_logits(h)
++
++        def postprocess_sampled(self):
++            return None
++
++        def sample_tokens(self, grammar=None):
++            out = self.sample(self.hidden)
++            self.postprocess_sampled()
++            return self.speculator.propose(out)
++
++        def _dummy_run(self, n, allow_skip_drafts=False):
++            return self.execute_model(None, dummy_run=True)
++
++        def capture_model(self, profile_only=False):
++            return 7
++
++        def shutdown(self):
++            self.log.append("shutdown")
++
++    runner = Runner()
++    p = sp.maybe_install(runner, module)
++    runner.step_profile = p
++    assert p is not None and not p.dead and not p.missing, p.missing
++    assert sp.maybe_install(runner, module) is p  # a reload: the same profiler
++    # startup: passes through, nothing recorded, no eager forced
++    assert runner._dummy_run(6) == "PIECEWISE"
++    assert p.cur is None and p.count == 1
++    assert runner.capture_model() == 7 and p.armed
++    reference = Model()(torch.arange(4))
++    modes = []
++    for _ in range(8):
++        modes.append(runner.execute_model("so"))
++        assert torch.equal(runner.sample_tokens(), reference)
++    # DP syncs 1..8: no slot in the first one after arming; then 2 and 6 are
++    # the eager plain slot, 5 the eager timed one, 4 and 8 the graph timed one
++    assert modes == ["PIECEWISE", "NONE", "PIECEWISE", "PIECEWISE"] + [
++        "NONE",
++        "NONE",
++        "PIECEWISE",
++        "PIECEWISE",
++    ]
++    runner.execute_model("so")
++    classes = p.snapshot()["classes"]
++    assert set(classes) == {
++        "eager-forced+timers/decode",
++        "eager-forced/decode",
++        "piecewise/decode",
++        "piecewise+timers/decode",
++    }
++    timed = classes["eager-forced+timers/decode"]["ms_a_step"]
++    for key in (
++        "execute_model.other",
++        "host.request_state",
++        "host.batch_state",
++        "dp_sync",
++        "prep.inputs",
++        "prep.block_tables",
++        "prep.attn_metadata",
++        "forward.target",
++        "moe.mega",
++        "sample_tokens.other",
++        "sample.other",
++        "sample.lm_head",
++        "sample.postprocess",
++        "draft.other",
++    ):
++        assert key in timed, key
++    plain = classes["piecewise/decode"]["ms_a_step"]
++    assert "moe.mega" not in plain and "forward.target" in plain
++    assert classes["piecewise/decode"]["rows_a_step"]["decode_rows"] == 24
++    runner.shutdown()
++    assert runner.log[-1] == "shutdown"
++    assert os.path.exists(tmp_path / "step_profile_dp0.json")
++
++
++def test_install_refuses_what_it_cannot_serve(monkeypatch):
++    monkeypatch.setenv(sp.ENV, "1")
++    runner = types.SimpleNamespace(
++        vllm_config=types.SimpleNamespace(
++            parallel_config=types.SimpleNamespace(
++                pipeline_parallel_size=1,
++                prefill_context_parallel_size=1,
++                enable_fault_tolerance=True,
++                enable_elastic_ep=False,
++                use_ubatching=False,
++            )
++        )
++    )
++    with pytest.raises(ValueError, match="fault tolerance"):
++        sp.maybe_install(runner, types.SimpleNamespace())
++
++
++# --- the names the wrappers take hold of exist in this tree ------------------
++
++
++def _source(relative):
++    import importlib.util
++
++    root = importlib.util.find_spec("vllm").submodule_search_locations[0]
++    with open(f"{root}/{relative}") as f:
++        return f.read()
++
++
++@pytest.mark.parametrize(
++    "relative, names",
++    [
++        (
++            "v1/worker/gpu/model_runner.py",
++            (
++                "execute_model sample_tokens _dummy_run capture_model shutdown "
++                "gather_batch_req_state finish_requests free_states add_requests "
++                "update_requests prepare_inputs prepare_attn prepare_dummy_attn "
++                "sample postprocess_sampled"
++            ),
++        ),
++        (
++            "models/deepseek_v41/attention.py",
++            (
++                "_fused_wqa_wkv_gemm _split_qkv_and_norm _wq_b_proj "
++                "_fused_qnorm_rope_kv_insert forward_mqa _o_proj _wo_b_proj "
++                "_produce_k forward_q"
++            ),
++        ),
++        (
++            "models/deepseek_v41/amd/rocm.py",
++            (
++                "forward_mqa _forward_decode _forward_prefill _decode_topk_ragged "
++                "_o_proj _wo_b_after_wo_a _produce_k forward_q"
++            ),
++        ),
++        ("models/deepseek_v41/compressor.py", "insert_cache"),
++        ("models/deepseek_v4/amd/model.py", "_forward_mega_moe_routed"),
++        (
++            "models/deepseek_v41/amd/model.py",
++            "embed_input_ids engram_hashes forward_layers",
++        ),
++        (
++            "models/deepseek_v41/amd/dspark.py",
++            (
++                "embed_input_ids precompute_and_store_context_kv "
++                "combine_hidden_states compute_logits sample_sequential "
++                "sample_markov_chain"
++            ),
++        ),
++        (
++            "v1/worker/gpu/spec_decode/dflash/speculator.py",
++            (
++                "propose _prepare_graph_replay _store_hidden_states "
++                "_precompute_context_kv _run_model"
++            ),
++        ),
++        ("v1/worker/gpu/spec_decode/dspark/speculator.py", "_sample_sequential"),
++        ("v1/worker/gpu/spec_decode/speculator.py", "_build_uniform_attn_metadata"),
++        ("v1/worker/gpu/cudagraph_utils.py", "run_pw_graph run_fullgraph"),
++        ("models/deepseek_v41/amd/model_state.py", "prepare_inputs sample_logits"),
++        ("v1/worker/gpu/model_states/default.py", "prepare_attn"),
++    ],
++)
++def test_wrapped_names_exist(relative, names):
++    source = _source(relative)
++    for name in names.split():
++        assert f"    def {name}(" in source, (relative, name)
++
++
++def test_the_attributes_read_by_name_exist():
++    """Attributes the installer reaches through (not methods)."""
++    layer = _source("models/deepseek_v41/amd/model.py")
++    for name in ("self.attn = ", "self.ffn = ", "self.mhc_pre_delayed = ",
++                 "self.mhc_post = ", "self.engram", "self.attn_norm = "):
++        assert name in layer, name
++    attention = _source("models/deepseek_v41/attention.py")
++    for name in ("self.compressor", "self.indexer", "self.indexer_op = ",
++                 "self.weights_proj = ", "fused_wkv_wgate"):
++        assert name in attention + _source("models/deepseek_v41/compressor.py"), name
++    moe = _source("models/deepseek_v4/amd/model.py")
++    for name in ("self.gate = ", "self.experts = ", "self.shared_experts",
++                 "self.use_mega_moe"):
++        assert name in moe, name
++    dflash = _source("v1/worker/gpu/spec_decode/dflash/speculator.py")
++    assert "self.query_cudagraph_manager" in dflash
++
++
++def test_the_dispatch_call_sites_pass_need_eager_by_keyword():
++    """The wrappers set `need_eager` as a keyword: a positional one at the
++    call site would collide."""
++    runner = _source("v1/worker/gpu/model_runner.py")
++    assert "need_eager=is_profile or skip_compiled or step_taken," in runner
++    assert runner.count("dispatch_cg_and_sync_dp(") == 1
++    dflash = _source("v1/worker/gpu/spec_decode/dflash/speculator.py")
++    assert "need_eager=is_profile," in dflash
++    assert "dp_sync_state=batch_sync," in dflash
++
++
++def test_full_and_piecewise_graphs_are_told_apart(tmp_path):
++    p = profiler(tmp_path, every=64)
++    arm(p)
++    seen = []
++    for mode in ("FULL", "PIECEWISE", "NONE"):
++        p.count = 5
++        p.begin_step(dummy=False)
++        p.push("execute_model.other")
++        p.after_sync(desc(mode, 150), None)
++        p.pop()
++        step = p.cur
++        p.begin_step(dummy=False)
++        seen.append(step.cls)
++    assert seen == ["full/decode", "piecewise/decode", "eager/decode"]
++
++
++def test_the_candidate_selection_is_a_key(tmp_path, model_module):
++    import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
++
++    original = sparse_indexer._select_candidate_blocks
++    p = profiler(tmp_path, every=4)
++    sp.Installer(p).module_globals()
++    assert getattr(sparse_indexer._select_candidate_blocks, sp._MARK) is original
++    # the scorer imports it by that name at each call
++    assert "_select_candidate_blocks," in _source(
++        "v1/attention/ops/rocm_gfx1250_mxfp4_indexer.py"
++    )
++
++
++# --- the engine's loop --------------------------------------------------------
++
++
++class FakeEngine:
++    def __init__(self, clock):
++        self.clock = clock
++        self.vllm_config = types.SimpleNamespace(
++            parallel_config=types.SimpleNamespace(data_parallel_rank=3)
++        )
++        self.scheduler = types.SimpleNamespace(
++            schedule=self._schedule, update_from_output=self._update
++        )
++
++    def _schedule(self, throttle=False):
++        self.clock.tick(0.4)
++        return "scheduled"
++
++    def _update(self, *args):
++        self.clock.tick(0.3)
++        return "outputs"
++
++    def _process_engine_step(self):
++        self.scheduler.schedule()
++        self.clock.tick(30)  # the worker
++        self.scheduler.update_from_output()
++        return True
++
++    def execute_dummy_batch(self):
++        self.clock.tick(5)
++
++    def _has_global_unfinished_reqs(self, local_unfinished):
++        self.clock.tick(9)
++        return local_unfinished
++
++
++def test_engine_loop_off():
++    class Untouchable:
++        def __getattribute__(self, name):
++            raise AssertionError(f"the engine was read: {name}")
++
++    assert sp.maybe_install_engine(Untouchable()) is None
++
++
++def test_engine_loop_times(tmp_path, monkeypatch):
++    monkeypatch.setenv(sp.ENV, "1")
++    monkeypatch.setenv(f"{sp.ENV}_DIR", str(tmp_path))
++    monkeypatch.setenv(f"{sp.ENV}_LOG_EVERY", "8")
++    clock = Clock()
++    engine = FakeEngine(clock)
++    times = sp.maybe_install_engine(engine)
++    assert times is not None and times.rank == 3
++    times._clock = clock
++    lines = []
++    times._log = lines.append
++    assert sp.maybe_install_engine(engine) is not None  # nothing wrapped twice
++    assert getattr(
++        getattr(engine._process_engine_step, sp._MARK), sp._MARK, None
++    ) is None
++    for turn in range(8):
++        assert engine._process_engine_step() is True
++        clock.tick(1)  # the loop's own work
++        assert engine._has_global_unfinished_reqs(True) is True
++    assert engine._has_global_unfinished_reqs(False) is False  # an idle turn: not counted
++    assert times.turns == 8 and len(lines) == 1
++    line = lines[0]
++    assert "engine of DP rank 3, 8 turns: period 40.70 ms" in line
++    assert "step 30.70 (of it schedule 0.40, update_from_output 0.30)" in line
++    assert "DP state sync 9.00 (p50 9.00, p90 9.00)" in line
++    window = times.windows[-1]
++    assert window["turns"] == 8 and window["dp_state_sync"]["mean"] == pytest.approx(9)
++    engine.execute_dummy_batch()
++    engine._has_global_unfinished_reqs(True)
++    assert times.turns == 9
++
++
++def test_engine_loop_error_passes_through(tmp_path, monkeypatch):
++    monkeypatch.setenv(sp.ENV, "1")
++    monkeypatch.setenv(f"{sp.ENV}_DIR", str(tmp_path))
++    clock = Clock()
++    engine = FakeEngine(clock)
++
++    def boom(local):
++        raise SystemExit
++
++    engine._has_global_unfinished_reqs = boom
++    times = sp.maybe_install_engine(engine)
++    with pytest.raises(SystemExit):
++        engine._has_global_unfinished_reqs(True)
++    assert not times.dead
++
++
++def test_the_engine_asks_once():
++    source = _source("v1/engine/core.py")
++    assert source.count("gfx1250_step_profile.maybe_install_engine(self)") == 1
++    assert source.count("gfx1250_step_profile") == 2
++    for name in ("_process_engine_step", "execute_dummy_batch",
++                 "_has_global_unfinished_reqs"):
++        assert f"    def {name}(" in source
++    assert "self._has_global_unfinished_reqs(" in source
++    assert "self.scheduler.schedule(" in source
++    assert "self.scheduler.update_from_output(" in source
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index c87e152..f443b35 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -124,6 +124,7 @@ from vllm.v1.outputs import ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus
+ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
+ from vllm.v1.structured_output import StructuredOutputManager
++from vllm.v1.worker.gpu import gfx1250_step_profile
+ from vllm.version import __version__ as VLLM_VERSION
+ 
+ logger = init_logger(__name__)
+@@ -2774,6 +2775,9 @@ class DPEngineCoreProc(EngineCoreProc):
+             engine_index=dp_rank,
+             tensor_queue=tensor_queue,
+         )
++        # The engine loop's share of a step. None, with nothing wrapped,
++        # unless VLLM_DSV41_GFX1250_STEP_PROFILE=1.
++        self.step_profile = gfx1250_step_profile.maybe_install_engine(self)
+ 
+     def _init_data_parallel(self, vllm_config: VllmConfig):
+         # Configure GPUs and stateless process group for data parallel.
+diff --git a/vllm/v1/worker/gpu/gfx1250_step_profile.py b/vllm/v1/worker/gpu/gfx1250_step_profile.py
+new file mode 100644
+index 0000000..e6b1ca9
+--- /dev/null
++++ b/vllm/v1/worker/gpu/gfx1250_step_profile.py
+@@ -0,0 +1,1556 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""A step breakdown for DeepSeek-V4.1 on gfx1250's regular (per-layer) path.
++
++Off unless `VLLM_DSV41_GFX1250_STEP_PROFILE=1`: `maybe_install` then returns
++None, nothing is wrapped and no code of this module runs in a step.
++
++On, it answers where a step's time goes, on every DP rank:
++
++* every step: the host time of the phases of `execute_model` and
++  `sample_tokens` (request state, the DP sync, input preparation, the
++  attention metadata builds, the launch of the target forward, the draft
++  step, sampling, and what is left between), the step period, and the step's
++  GPU span from two events that nothing waits for;
++* every `EVERY` steps, three profiled steps (`SLOTS`):
++  `g`  the step as it would have run, with synchronizing timers: under the
++       breakable PIECEWISE graphs (a step with a prefill row on some rank)
++       the indexer and the attention kernels run from Python at every
++       replay, so they are timed by themselves and the captured segments are
++       what is left of `forward.target`; a FULL graph (every rank a uniform
++       decode) is one section;
++  `e`  the step forced eager, with synchronizing timers around every
++       component of every layer (CUDA graphs hide them);
++  `p`  the step forced eager without timers, so the cost of running eager
++       and the cost of the timers can be told apart.
++
++MoE calls are collective under DP/EP, so a step has to run eager on every
++rank or on none. That holds whatever this module decides: a rank asks for an
++eager step through the DP sync's own vote (the smallest `cg_mode` wins), so
++one asking rank makes the step eager everywhere. Which ranks *time* the step
++is agreed through the same collective: every rank adds one row to the sync's
++tensor with the count of syncs it has seen and the slot it asks for, and a
++slot counts only when every rank asked for it with the same count, and a rank
++asks only when every rank voted in the sync before (so a rank whose profile
++stopped, or has not started, costs the others no eager step). Ranks that ever
++disagree on the count stop voting, all of them at the same step.
++
++A failure in the bookkeeping is logged once and stops the profile of that
++rank; its row stays in the collective (other ranks still send theirs).
++"""
++
++from __future__ import annotations
++
++import atexit
++import inspect
++import json
++import os
++import signal
++import tempfile
++import threading
++import time
++from collections import deque
++from collections.abc import Callable, Mapping
++from contextlib import contextmanager
++from dataclasses import dataclass
++from typing import Any
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ENV = "VLLM_DSV41_GFX1250_STEP_PROFILE"
++
++# A step's slot: what the ranks agreed to do with it.
++SLOT_NONE = 0
++SLOT_GRAPH_TIMED = 1  # as dispatched, synchronizing timers
++SLOT_EAGER_TIMED = 2  # forced eager, synchronizing timers
++SLOT_EAGER_PLAIN = 3  # forced eager, no timers
++SLOT_LETTERS = {"g": SLOT_GRAPH_TIMED, "e": SLOT_EAGER_TIMED, "p": SLOT_EAGER_PLAIN}
++_SLOT_BITS = 2
++_COUNT_MASK = (1 << 20) - 1
++
++# How a step's target forward ran: one FULL graph (every rank a uniform
++# decode), the breakable PIECEWISE segments, or eager.
++GRAPH_MODES = {"FULL": "full", "PIECEWISE": "piecewise", "NONE": "eager"}
++
++_MARK = "_gfx1250_step_profile"
++_RECENT_PLAIN = 512
++_RECENT_TIMED = 2048
++_SERIES = 4096
++_TRIGGER_EVERY = 32
++_TRIGGER_FILE = "step_profile.dump"
++
++
++def requested(env: Mapping[str, str] | None = None) -> bool:
++    return (os.environ if env is None else env).get(ENV, "0") == "1"
++
++
++@dataclass(frozen=True)
++class Settings:
++    every: int = 64
++    slots: str = "gep"
++    log_every: int = 256
++    ranks: frozenset[int] | None = None  # None: every rank times and reports
++    detail: int = 2  # 1: a layer's components, 2: their parts too
++    draft_eager: bool = False
++    out_dir: str = "/out"
++
++    @classmethod
++    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
++        env = os.environ if env is None else env
++
++        def get(name: str, default: str) -> str:
++            return env.get(f"{ENV}_{name}", default).strip()
++
++        every = int(get("EVERY", "64"))
++        if every < 4:
++            raise ValueError(f"{ENV}_EVERY={every}: at least 4 (three slots a period)")
++        slots = get("SLOTS", "gep").lower()
++        if not slots or any(c not in SLOT_LETTERS for c in slots):
++            raise ValueError(
++                f"{ENV}_SLOTS={slots!r}: letters of 'gep' (g: as dispatched with "
++                "timers, e: eager with timers, p: eager without timers)"
++            )
++        log_every = int(get("LOG_EVERY", "256"))
++        if log_every < 1:
++            raise ValueError(f"{ENV}_LOG_EVERY={log_every}: at least 1")
++        ranks_text = get("RANKS", "all").lower()
++        ranks = (
++            None
++            if ranks_text in ("all", "")
++            else frozenset(int(r) for r in ranks_text.split(","))
++        )
++        detail = int(get("DETAIL", "2"))
++        if detail not in (1, 2):
++            raise ValueError(f"{ENV}_DETAIL={detail}: 1 or 2")
++        out_dir = get("DIR", "/out")
++        return cls(
++            every=every,
++            slots=slots,
++            log_every=log_every,
++            ranks=ranks,
++            detail=detail,
++            draft_eager=get("DRAFT_EAGER", "0") == "1",
++            out_dir=out_dir,
++        )
++
++
++def slot_of(count: int, every: int, slots: str) -> int:
++    """The slot the `count`-th DP sync asks for: a function of the count
++    alone, so ranks with the same count ask for the same slot."""
++    phase = count % every
++    if phase == 0:
++        return SLOT_GRAPH_TIMED if "g" in slots else SLOT_NONE
++    if phase == every // 3:
++        return SLOT_EAGER_TIMED if "e" in slots else SLOT_NONE
++    if phase == (2 * every) // 3:
++        return SLOT_EAGER_PLAIN if "p" in slots else SLOT_NONE
++    return SLOT_NONE
++
++
++def vote_code(count: int, slot: int) -> int:
++    """A voting rank's entry in the sync's extra row; 0 is a rank not voting."""
++    return (((count & _COUNT_MASK) + 1) << _SLOT_BITS) | slot
++
++
++def decide(codes: list[int]) -> tuple[int, bool]:
++    """(the slot every rank asked for, whether the voting ranks disagree on
++    the count). Every rank computes this from the same reduced row."""
++    voting = [c for c in codes if c != 0]
++    if not voting:
++        return SLOT_NONE, False
++    if len({c >> _SLOT_BITS for c in voting}) > 1:
++        return SLOT_NONE, True
++    if len(voting) != len(codes) or len(set(voting)) > 1:
++        return SLOT_NONE, False
++    return voting[0] & ((1 << _SLOT_BITS) - 1), False
++
++
++def forces_eager(slot: int) -> bool:
++    return slot in (SLOT_EAGER_TIMED, SLOT_EAGER_PLAIN)
++
++
++def refusal(vllm_config: Any) -> str | None:
++    """Why this deployment cannot be profiled, or None."""
++    parallel = vllm_config.parallel_config
++    if getattr(parallel, "pipeline_parallel_size", 1) > 1:
++        return "pipeline parallel"
++    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
++        return "prefill context parallel"
++    if getattr(parallel, "enable_fault_tolerance", False):
++        return "fault tolerance (a restarted rank counts DP syncs from zero)"
++    if getattr(parallel, "enable_elastic_ep", False):
++        return "elastic EP (the DP group changes while serving)"
++    if getattr(parallel, "use_ubatching", False):
++        return "microbatching (a split step runs the model twice)"
++    return None
++
++
++def _quantile(values: list[float], q: float) -> float:
++    if not values:
++        return 0.0
++    ordered = sorted(values)
++    return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
++
++
++class _Step:
++    __slots__ = (
++        "index",
++        "asked",
++        "slot",
++        "dummy",
++        "mode",
++        "forced",
++        "timed",
++        "tainted",
++        "t0",
++        "wall",
++        "keys",
++        "layers",
++        "decode_reqs",
++        "decode_rows",
++        "prefill_reqs",
++        "prefill_tokens",
++        "padded_tokens",
++        "dp_tokens",
++        "ev0",
++        "ev1",
++        "gpu_ms",
++        "period_ms",
++        "cls",
++        "rec",
++    )
++
++    def __init__(self, t0: float, asked: int, dummy: bool) -> None:
++        self.index = -1
++        self.asked = asked
++        self.slot = SLOT_NONE
++        self.dummy = dummy
++        self.mode = "none"  # no forward
++        self.forced = False
++        self.timed = False
++        self.tainted = False
++        self.t0 = t0
++        self.wall = time.time()
++        self.keys: dict[str, list[float]] = {}  # key -> [ms, calls]
++        self.layers: dict[str, float] = {}
++        self.decode_reqs = self.decode_rows = 0
++        self.prefill_reqs = self.prefill_tokens = 0
++        self.padded_tokens = 0
++        self.dp_tokens: list[int] | None = None
++        self.ev0: Any = None
++        self.ev1: Any = None
++        self.gpu_ms: float | None = None
++        self.period_ms = 0.0
++        self.cls = ""
++        self.rec: dict[str, Any] | None = None
++
++    def class_name(self) -> str:
++        mode = self.mode
++        if mode == "eager" and self.forced:
++            mode = "eager-forced"
++        kind = "dummy" if self.dummy else ("mixed" if self.prefill_reqs else "decode")
++        return f"{mode}{'+timers' if self.timed else ''}/{kind}"
++
++    def in_runner_ms(self) -> float:
++        return sum(v[0] for k, v in self.keys.items() if not k.startswith("engine."))
++
++    def record(self) -> dict[str, Any]:
++        out: dict[str, Any] = {
++            "step": self.index,
++            "class": self.cls,
++            "wall": round(self.wall, 3),
++            "period_ms": round(self.period_ms, 4),
++            "in_runner_ms": round(self.in_runner_ms(), 4),
++            "gpu_ms": None if self.gpu_ms is None else round(self.gpu_ms, 4),
++            "decode_reqs": self.decode_reqs,
++            "decode_rows": self.decode_rows,
++            "prefill_reqs": self.prefill_reqs,
++            "prefill_tokens": self.prefill_tokens,
++            "padded_tokens": self.padded_tokens,
++            "dp_tokens": self.dp_tokens,
++            "keys": {k: [round(v[0], 4), int(v[1])] for k, v in self.keys.items()},
++        }
++        if self.tainted:
++            out["tainted"] = True
++        if self.layers:
++            out["layers"] = {k: round(v, 4) for k, v in self.layers.items()}
++        return out
++
++
++class _Agg:
++    """Sums over the steps of one class."""
++
++    def __init__(self) -> None:
++        self.n = 0
++        self.keys: dict[str, list[float]] = {}
++        self.layers: dict[str, float] = {}
++        self.rows = [0, 0, 0, 0, 0]  # decode reqs, rows, prefill reqs, tokens, padded
++        self.period: deque[float] = deque(maxlen=_SERIES)
++        self.in_runner: deque[float] = deque(maxlen=_SERIES)
++        self.gpu: deque[float] = deque(maxlen=_SERIES)
++
++    def add(self, step: _Step) -> None:
++        self.n += 1
++        for key, (ms, calls) in step.keys.items():
++            mine = self.keys.get(key)
++            if mine is None:
++                self.keys[key] = [ms, calls]
++            else:
++                mine[0] += ms
++                mine[1] += calls
++        for key, ms in step.layers.items():
++            self.layers[key] = self.layers.get(key, 0.0) + ms
++        rows = self.rows
++        rows[0] += step.decode_reqs
++        rows[1] += step.decode_rows
++        rows[2] += step.prefill_reqs
++        rows[3] += step.prefill_tokens
++        rows[4] += step.padded_tokens
++        self.period.append(step.period_ms)
++        self.in_runner.append(step.in_runner_ms())
++
++    def summary(self) -> dict[str, Any]:
++        n = max(self.n, 1)
++        period, runner, gpu = list(self.period), list(self.in_runner), list(self.gpu)
++        return {
++            "steps": self.n,
++            "period_ms": {"p50": _quantile(period, 0.5), "p90": _quantile(period, 0.9)},
++            "in_runner_ms": {
++                "p50": _quantile(runner, 0.5),
++                "p90": _quantile(runner, 0.9),
++            },
++            "gpu_ms": {
++                "p50": _quantile(gpu, 0.5),
++                "p90": _quantile(gpu, 0.9),
++                "steps": len(gpu),
++            },
++            "rows_a_step": {
++                "decode_reqs": self.rows[0] / n,
++                "decode_rows": self.rows[1] / n,
++                "prefill_reqs": self.rows[2] / n,
++                "prefill_tokens": self.rows[3] / n,
++                "padded_tokens": self.rows[4] / n,
++            },
++            "ms_a_step": {
++                k: {"ms": v[0] / n, "calls": v[1] / n}
++                for k, v in sorted(self.keys.items(), key=lambda kv: -kv[1][0])
++            },
++            "layer_ms_a_step": {k: v / n for k, v in sorted(self.layers.items())},
++        }
++
++    def line(self, top: int = 12) -> str:
++        n = max(self.n, 1)
++        period, gpu = list(self.period), list(self.gpu)
++        runner = list(self.in_runner)
++        parts = [
++            f"{self.n} steps",
++            f"period {_quantile(period, 0.5):.2f} ms (p90 {_quantile(period, 0.9):.2f})",
++            f"in runner {_quantile(runner, 0.5):.2f} ms",
++        ]
++        if gpu:
++            parts.append(f"gpu span {_quantile(gpu, 0.5):.2f} ms")
++        parts.append(
++            f"rows {self.rows[1] / n:.0f} decode ({self.rows[0] / n:.1f} reqs) + "
++            f"{self.rows[3] / n:.0f} prefill, {self.rows[4] / n:.0f} padded"
++        )
++        ranked = sorted(self.keys.items(), key=lambda kv: -kv[1][0])[:top]
++        keys = ", ".join(
++            f"{k} {v[0] / n:.2f}" + (f" ({v[1] / n:.0f}x)" if v[1] / n >= 1.5 else "")
++            for k, v in ranked
++        )
++        return "; ".join(parts) + "; ms a step: " + keys
++
++
++class StepProfiler:
++    """One rank's bookkeeping. `sync` waits for the device, `clock` is seconds,
++    `event` records a timing event (`None`: no GPU spans); the host tests pass
++    their own."""
++
++    def __init__(
++        self,
++        settings: Settings,
++        rank: int = 0,
++        dp_size: int = 1,
++        *,
++        sync: Callable[[], None] | None = None,
++        clock: Callable[[], float] = time.perf_counter,
++        event: Callable[[], Any] | None = None,
++        log: Callable[[str], None] | None = None,
++    ) -> None:
++        self.settings = settings
++        self.rank = rank
++        self.dp_size = dp_size
++        self.selected = settings.ranks is None or rank in settings.ranks
++        self._sync_device = sync or (lambda: None)
++        self._clock = clock
++        self._event = event
++        self._log = log or (lambda line: logger.info("%s", line))
++        self.dead = False
++        self.armed = False
++        self.desync = False
++        self.all_voting = False  # every rank voted in the last DP sync
++        self.count = 0  # DP syncs of the runner's dispatch seen so far
++        self.cur: _Step | None = None
++        self.timers = False  # synchronizing timers in the open step
++        self.detail = settings.detail
++        self.prefix = ""
++        self._stack: list[str] = []
++        self._last = 0.0
++        self._votes: list[int] | None = None
++        self._total: dict[str, _Agg] = {}
++        self._window: dict[str, _Agg] = {}
++        self._window_first = 0
++        self._window_steps = 0
++        self._pending: deque[tuple[_Step, _Agg]] = deque()
++        self._recent_plain: deque[dict[str, Any]] = deque(maxlen=_RECENT_PLAIN)
++        self._recent_timed: deque[dict[str, Any]] = deque(maxlen=_RECENT_TIMED)
++        self._steps_seen = 0
++        self._dump_requested = False
++        self._trigger_mtime = 0.0
++        self.sync_us: float | None = None
++        self.wrapped: list[str] = []
++        self.missing: list[str] = []
++        self.started = time.time()
++
++    # -- failure ---------------------------------------------------------
++    def fail(self, error: BaseException) -> None:
++        """A bookkeeping failure: this rank's profile stops, the server not."""
++        if not self.dead:
++            self.dead = True
++            self.timers = False
++            self.cur = None
++            self._stack.clear()
++            logger.warning(
++                "gfx1250 step profile: off on DP rank %d after an error in its "
++                "bookkeeping: %r",
++                self.rank,
++                error,
++            )
++
++    # -- sections --------------------------------------------------------
++    def _sync(self) -> None:
++        self._sync_device()
++
++    def push(self, key: str) -> None:
++        try:
++            if self.timers:
++                self._sync()
++            now = self._clock()
++            self._mark(now)
++            self._stack.append(key)
++            step = self.cur
++            if step is not None:
++                entry = step.keys.get(key)
++                if entry is None:
++                    step.keys[key] = [0.0, 1]
++                else:
++                    entry[1] += 1
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def pop(self) -> None:
++        if self.dead:
++            return
++        try:
++            if self.timers:
++                self._sync()
++            self._mark(self._clock())
++            if self._stack:
++                self._stack.pop()
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def _mark(self, now: float) -> None:
++        """The time since the last mark belongs to the innermost open section,
++        or to the engine when the runner is in none."""
++        step = self.cur
++        if step is not None:
++            key = self._stack[-1] if self._stack else "engine.between_calls"
++            entry = step.keys.get(key)
++            if entry is None:
++                step.keys[key] = [(now - self._last) * 1e3, 0]
++            else:
++                entry[0] += (now - self._last) * 1e3
++        self._last = now
++
++    def layer_done(self, label: str, entered: float) -> None:
++        step = self.cur
++        if step is not None:
++            step.layers[label] = step.layers.get(label, 0.0) + (
++                self._last - entered
++            ) * 1e3
++
++    # -- a step ----------------------------------------------------------
++    def voting(self) -> bool:
++        return self.armed and not (self.dead or self.desync)
++
++    def asked_slot(self) -> int:
++        """The slot this rank asks for at the next DP sync. None while a rank
++        was silent in the last one (startup, a stopped profile): every rank
++        saw that same row, so none of them forces an eager step for a slot
++        that could not be agreed."""
++        if not self.voting() or not self.all_voting:
++            return SLOT_NONE
++        return slot_of(self.count, self.settings.every, self.settings.slots)
++
++    def vote(self) -> int:
++        """This rank's entry in the sync's extra row."""
++        if not self.voting():
++            return 0
++        return vote_code(self.count, self.asked_slot())
++
++    def begin_step(self, dummy: bool) -> None:
++        if self.dead:
++            return
++        try:
++            if self.cur is not None:
++                self._close(self._clock())
++            self._stack.clear()
++            if not self.armed or not self.selected:
++                # Startup steps are not profiled; a rank left out of _RANKS
++                # only votes.
++                return
++            now = self._clock()
++            asked = self.asked_slot()
++            step = _Step(now, asked, dummy)
++            self.cur = step
++            self._last = now
++            self.timers = asked in (SLOT_GRAPH_TIMED, SLOT_EAGER_TIMED)
++            step.timed = self.timers
++            if self.timers:
++                # What earlier steps left queued is not this step's.
++                self._sync()
++                self._last = step.t0 = self._clock()
++            elif self._event is not None:
++                step.ev0 = self._event()
++            self._steps_seen += 1
++            self._resolve_events()
++            if self._steps_seen % _TRIGGER_EVERY == 0:
++                self._check_trigger()
++            if self._dump_requested:
++                self._dump_requested = False
++                self.dump()
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def end_step_gpu(self) -> None:
++        """After the step's last launch: the end of its GPU span."""
++        step = self.cur
++        if self.dead or step is None or step.ev0 is None or step.ev1 is not None:
++            return
++        try:
++            assert self._event is not None
++            step.ev1 = self._event()
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def note_batch(self, batch_req_state: Any) -> None:
++        step = self.cur
++        if self.dead or step is None or batch_req_state is None:
++            return
++        try:
++            prefilling = batch_req_state.is_prefilling_np
++            tokens = batch_req_state.num_scheduled_tokens
++            step.prefill_reqs = int(prefilling.sum())
++            step.prefill_tokens = int(tokens[prefilling].sum())
++            step.decode_reqs = int(len(tokens)) - step.prefill_reqs
++            step.decode_rows = int(tokens.sum()) - step.prefill_tokens
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def after_sync(self, batch_desc: Any, dp_sync_state: Any) -> None:
++        """The runner's dispatch returned. `self._votes` holds the reduced
++        extra row when the collective ran (`None`: no collective)."""
++        votes, self._votes = self._votes, None
++        if self.dp_size <= 1:
++            votes = [self.vote()]
++        index = -1
++        if votes is not None:
++            index = self.count
++            # Every rank counts every collective, a stopped profile's too.
++            self.count += 1
++        if self.dead:
++            return
++        try:
++            slot, desync = decide(votes) if votes is not None else (SLOT_NONE, False)
++            if desync and not self.desync:
++                self.desync = True
++                logger.warning(
++                    "gfx1250 step profile: the DP ranks disagree on the count of "
++                    "DP syncs (%s); no more profiled steps.",
++                    votes,
++                )
++            if votes is not None:
++                all_voting = all(code != 0 for code in votes)
++                if self.all_voting and not all_voting and self.voting():
++                    logger.warning(
++                        "gfx1250 step profile: a DP rank stopped voting (%s); no "
++                        "profiled steps while it is silent.",
++                        votes,
++                    )
++                self.all_voting = all_voting
++            step = self.cur
++            if step is None:
++                return
++            step.index = index
++            step.slot = slot
++            step.forced = forces_eager(step.asked)
++            if slot != step.asked or slot not in (SLOT_GRAPH_TIMED, SLOT_EAGER_TIMED):
++                self.timers = False
++            step.timed = self.timers
++            mode = getattr(getattr(batch_desc, "cg_mode", None), "name", "NONE")
++            num_tokens = int(getattr(batch_desc, "num_tokens", 0) or 0)
++            step.padded_tokens = num_tokens
++            step.mode = "none" if num_tokens == 0 else GRAPH_MODES.get(mode, "eager")
++            across = getattr(dp_sync_state, "num_tokens_across_dp", None)
++            if across is not None:
++                step.dp_tokens = [int(t) for t in across.tolist()]
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++    def draft_eager(self) -> bool:
++        """Whether this step's draft dispatch runs eager too: only in a slot
++        every rank agreed on (the draft MoE is collective as well)."""
++        step = self.cur
++        return (
++            self.settings.draft_eager
++            and not self.dead
++            and step is not None
++            and step.slot == SLOT_EAGER_TIMED
++        )
++
++    def _close(self, now: float) -> None:
++        step = self.cur
++        assert step is not None
++        # The engine's time since the runner returned belongs to this step.
++        self._stack.clear()
++        if step.keys:
++            entry = step.keys.setdefault("engine.between_steps", [0.0, 0])
++            entry[0] += (now - self._last) * 1e3
++        self._last = now
++        step.period_ms = (now - step.t0) * 1e3
++        self.cur = None
++        self.timers = False
++        if step.mode == "none" and not step.keys:
++            return
++        step.cls = step.class_name()
++        total = self._total.get(step.cls)
++        if total is None:
++            total = self._total[step.cls] = _Agg()
++        total.add(step)
++        window = self._window.get(step.cls)
++        if window is None:
++            window = self._window[step.cls] = _Agg()
++        window.add(step)
++        record = step.record()
++        (self._recent_timed if step.timed else self._recent_plain).append(record)
++        if step.ev0 is not None and step.ev1 is not None:
++            step.rec = record  # takes the GPU span when the events resolve
++            self._pending.append((step, window))
++        if not self._window_steps:
++            self._window_first = step.index
++        self._window_steps += 1
++        if self._window_steps >= self.settings.log_every:
++            self.log_window(step.index)
++
++    def _resolve_events(self) -> None:
++        pending = self._pending
++        while pending:
++            step, window = pending[0]
++            if not step.ev1.query():
++                break
++            pending.popleft()
++            gpu_ms = float(step.ev0.elapsed_time(step.ev1))
++            if step.rec is not None:
++                step.rec["gpu_ms"] = round(gpu_ms, 4)
++            self._total[step.cls].gpu.append(gpu_ms)
++            window.gpu.append(gpu_ms)
++            step.ev0 = step.ev1 = None
++
++    # -- reporting -------------------------------------------------------
++    def log_window(self, last_index: int) -> None:
++        window, self._window = self._window, {}
++        first, self._window_steps = self._window_first, 0
++        if not self.selected:
++            return
++        for name in sorted(window, key=lambda c: -window[c].n):
++            self._log(
++                f"gfx1250 step profile: rank {self.rank} steps {first}-{last_index} "
++                f"{name}: {window[name].line()}"
++            )
++        self.dump(background=True)
++
++    def snapshot(self) -> dict[str, Any]:
++        return {
++            "meta": {
++                "rank": self.rank,
++                "dp_size": self.dp_size,
++                "pid": os.getpid(),
++                "started": self.started,
++                "written": time.time(),
++                "dp_syncs": self.count,
++                "armed": self.armed,
++                "dead": self.dead,
++                "desync": self.desync,
++                "all_voting": self.all_voting,
++                "settings": {
++                    "every": self.settings.every,
++                    "slots": self.settings.slots,
++                    "log_every": self.settings.log_every,
++                    "detail": self.settings.detail,
++                    "draft_eager": self.settings.draft_eager,
++                    "ranks": (
++                        "all"
++                        if self.settings.ranks is None
++                        else sorted(self.settings.ranks)
++                    ),
++                },
++                "sync_us": self.sync_us,
++                "wrapped": self.wrapped,
++                "missing": self.missing,
++                "keys": KEY_NOTES,
++            },
++            "classes": {name: agg.summary() for name, agg in self._total.items()},
++            "timed_steps": list(self._recent_timed),
++            "recent_steps": list(self._recent_plain),
++        }
++
++    def dump_path(self) -> str:
++        directory = self.settings.out_dir
++        if not (os.path.isdir(directory) and os.access(directory, os.W_OK)):
++            directory = tempfile.gettempdir()
++        return os.path.join(directory, f"step_profile_dp{self.rank}.json")
++
++    def dump(self, background: bool = False) -> str | None:
++        """Write the JSON (whole file, replaced atomically). Never raises.
++        `background`: a thread serializes it, so a step does not wait."""
++        if not self.selected:
++            return None
++        try:
++            path = self.dump_path()
++            snapshot = self.snapshot()
++            if background:
++                threading.Thread(
++                    target=_write_json, args=(path, snapshot), daemon=True
++                ).start()
++            else:
++                _write_json(path, snapshot)
++            return path
++        except Exception as error:  # noqa: BLE001
++            logger.warning_once("gfx1250 step profile: no JSON written: %r", error)
++            return None
++
++    def request_dump(self, *_: Any) -> None:
++        self._dump_requested = True
++
++    def _check_trigger(self) -> None:
++        """`touch <dir>/step_profile.dump` asks every rank for its JSON."""
++        try:
++            mtime = os.stat(
++                os.path.join(self.settings.out_dir, _TRIGGER_FILE)
++            ).st_mtime
++        except OSError:
++            return
++        if mtime != self._trigger_mtime:
++            self._trigger_mtime = mtime
++            self._dump_requested = True
++
++    def arm(self) -> None:
++        """Startup is over: this rank starts asking for slots."""
++        if self.dead or self.armed:
++            return
++        try:
++            self.cur = None
++            self._stack.clear()
++            self.timers = False
++            if self.selected and self.sync_us is None:
++                start = self._clock()
++                for _ in range(64):
++                    self._sync()
++                self.sync_us = (self._clock() - start) / 64 * 1e6
++            self.armed = True
++            self._log(
++                f"gfx1250 step profile: rank {self.rank} armed after "
++                f"{self.count} DP syncs (every {self.settings.every} steps, slots "
++                f"'{self.settings.slots}'"
++                + (
++                    f", an idle device sync {self.sync_us:.1f} us)"
++                    if self.sync_us is not None
++                    else ")"
++                )
++            )
++        except Exception as error:  # noqa: BLE001
++            self.fail(error)
++
++
++def _write_json(path: str, snapshot: dict[str, Any]) -> None:
++    try:
++        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
++        with open(tmp, "w") as f:
++            json.dump(snapshot, f)
++        os.replace(tmp, path)
++    except Exception as error:  # noqa: BLE001
++        logger.warning_once("gfx1250 step profile: no JSON written: %r", error)
++
++
++KEY_NOTES = {
++    "engine.between_steps": "from sample_tokens' return to the next execute_model",
++    "engine.between_calls": "between execute_model's return and sample_tokens",
++    "execute_model.other": "execute_model outside the phases below",
++    "sample_tokens.other": "sample_tokens outside the phases below (the output copy)",
++    "host.request_state": "finish/free/add/update requests",
++    "host.batch_state": "gather_batch_req_state",
++    "dp_sync": "dispatch_cg_and_sync_dp: the CPU all-reduce across DP ranks",
++    "prep.inputs": "prepare_inputs",
++    "prep.block_tables": "the runner's prepare_attn (block tables, slot mappings)",
++    "prep.attn_metadata": "model_state.prepare_attn (the attention metadata builds)",
++    "prep.model_inputs": "model_state.prepare_inputs",
++    "forward.target": "the target forward; under graphs: the captured segments",
++    "sample.lm_head": "model_state.sample_logits",
++    "sample.other": "sample() without the LM head: sampler / rejection sampler",
++    "sample.postprocess": "postprocess_sampled",
++    "draft.other": "propose() outside the phases below (prepare_dflash_inputs)",
++    "draft.graph_replay": "the draft step's FULL graph",
++    "draft.*": "the same keys as the target's, of the draft model (eager only)",
++    "layer.other": "a decoder layer outside the components below",
++    "mhc.seam": "the mHC pre (+ post + norm) seams",
++    "attn.*": "attention: the input GEMM, norms, wq_b, RoPE + KV insert, "
++    "compressor, the kernels (decode / prefill), top-k packing, wo_a, wo_b; "
++    "attn.mqa_other holds the standalone inverse RoPE",
++    "indexer.*": "K store, Q, weights, the op (scorer, top-k, the candidate "
++    "source layer's block selection)",
++    "engine.*": "outside the worker: the engine's scheduling, its own DP state "
++    "all-reduce and the calls to the worker; split by the engine's own lines",
++    "moe.*": "router GEMM, top-k (moe.topk), MegaMoE (moe.mega), shared expert",
++}
++
++
++# -- wrapping ------------------------------------------------------------
++def _host_section(profiler: StepProfiler, fn: Callable, key: str) -> Callable:
++    """Timed in every step (the host's clock; with the device in timed steps)."""
++
++    def wrapper(*args: Any, **kwargs: Any) -> Any:
++        if profiler.cur is None:
++            return fn(*args, **kwargs)
++        profiler.push(key)
++        try:
++            return fn(*args, **kwargs)
++        finally:
++            profiler.pop()
++
++    setattr(wrapper, _MARK, fn)
++    return wrapper
++
++
++def _model_section(
++    profiler: StepProfiler, fn: Callable, key: str, level: int
++) -> Callable:
++    """Timed in a timed step only; otherwise one attribute read and a call."""
++
++    def wrapper(*args: Any, **kwargs: Any) -> Any:
++        if not profiler.timers or level > profiler.detail:
++            return fn(*args, **kwargs)
++        profiler.push(profiler.prefix + key)
++        try:
++            return fn(*args, **kwargs)
++        finally:
++            profiler.pop()
++
++    setattr(wrapper, _MARK, fn)
++    return wrapper
++
++
++def _layer_section(profiler: StepProfiler, fn: Callable, label: str) -> Callable:
++    def wrapper(*args: Any, **kwargs: Any) -> Any:
++        if not profiler.timers:
++            return fn(*args, **kwargs)
++        prefix = profiler.prefix
++        profiler.push(prefix + "layer.other")
++        entered = profiler._last
++        try:
++            return fn(*args, **kwargs)
++        finally:
++            profiler.pop()
++            if not profiler.dead:
++                profiler.layer_done(prefix + label, entered)
++
++    setattr(wrapper, _MARK, fn)
++    return wrapper
++
++
++class Installer:
++    """Replaces attributes of the runner's objects with timed wrappers."""
++
++    def __init__(self, profiler: StepProfiler) -> None:
++        self.p = profiler
++
++    def _set(
++        self,
++        obj: Any,
++        name: str,
++        make: Callable[[Callable], Callable],
++        required: bool = False,
++    ) -> bool:
++        where = f"{type(obj).__name__}.{name}"
++        if isinstance(obj, type(os)):
++            where = f"{obj.__name__}.{name}"
++        fn = getattr(obj, name, None)
++        if fn is None or not callable(fn):
++            if required and where not in self.p.missing:
++                self.p.missing.append(where)
++            return False
++        if hasattr(fn, _MARK):
++            return True
++        try:
++            object.__setattr__(obj, name, make(fn))
++        except Exception as error:  # noqa: BLE001
++            self.p.missing.append(f"{where} ({error!r})")
++            return False
++        self.p.wrapped.append(where)
++        return True
++
++    def host(self, obj: Any, name: str, key: str, required: bool = False) -> bool:
++        return obj is not None and self._set(
++            obj, name, lambda fn: _host_section(self.p, fn, key), required
++        )
++
++    def model(
++        self, obj: Any, name: str, key: str, level: int = 2, required: bool = False
++    ) -> bool:
++        return obj is not None and self._set(
++            obj, name, lambda fn: _model_section(self.p, fn, key, level), required
++        )
++
++    # -- the model -------------------------------------------------------
++    def decoder_layer(self, layer: Any, label: str) -> None:
++        if not hasattr(layer, "attn") or not hasattr(layer, "ffn"):
++            return
++        self._set(
++            layer, "forward", lambda fn: _layer_section(self.p, fn, label), True
++        )
++        self.model(getattr(layer, "mhc_pre_delayed", None), "forward", "mhc.seam", 1)
++        self.model(getattr(layer, "mhc_post", None), "forward", "mhc.post", 1)
++        self.model(getattr(layer, "engram", None), "forward", "engram.inject", 1)
++        self.model(getattr(layer, "attn_norm", None), "forward", "norm", 1)
++        self.model(getattr(layer, "ffn_norm", None), "forward", "norm", 1)
++        self.attention(layer.attn)
++        self.moe(layer.ffn)
++
++    def attention(self, attn: Any) -> None:
++        self.model(attn, "forward", "attn.other", 1, required=True)
++        self.model(attn, "_fused_wqa_wkv_gemm", "attn.wqa_wkv_gemm")
++        self.model(attn, "_split_qkv_and_norm", "attn.qkv_norm")
++        self.model(attn, "_wq_b_proj", "attn.wq_b")
++        self.model(attn, "_fused_qnorm_rope_kv_insert", "attn.q_rope_kv_insert")
++        self.model(attn, "forward_mqa", "attn.mqa_other", required=True)
++        self.model(attn, "_forward_decode", "attn.decode_kernel")
++        self.model(attn, "_forward_prefill", "attn.prefill_kernel")
++        self.model(attn, "_decode_topk_ragged", "attn.topk_ragged")
++        self.model(attn, "_o_proj", "attn.wo_a")
++        self.model(attn, "_wo_b_after_wo_a", "attn.wo_b")
++        self.model(attn, "_wo_b_proj", "attn.wo_b")
++        compressor = getattr(attn, "compressor", None)
++        if compressor is not None:
++            self.model(compressor, "forward", "attn.compressor")
++            self.model(compressor, "insert_cache", "attn.compressor")
++            self.model(
++                getattr(compressor, "fused_wkv_wgate", None),
++                "forward",
++                "attn.compressor_gemm",
++            )
++        indexer = getattr(attn, "indexer", None)
++        if indexer is not None:
++            self.model(indexer, "forward", "indexer.other")
++            self.model(indexer, "_produce_k", "indexer.k_store")
++            self.model(indexer, "forward_q", "indexer.q")
++            self.model(
++                getattr(indexer, "weights_proj", None), "forward", "indexer.weights"
++            )
++            self.model(
++                getattr(indexer, "indexer_op", None), "forward", "indexer.op", 1
++            )
++
++    def moe(self, ffn: Any) -> None:
++        self.model(ffn, "forward", "moe.other", 1, required=True)
++        self.model(getattr(ffn, "gate", None), "forward", "moe.router_gemm")
++        self.model(ffn, "_forward_mega_moe_routed", "moe.topk")
++        mega = bool(getattr(ffn, "use_mega_moe", False))
++        self.model(
++            getattr(ffn, "experts", None),
++            "forward",
++            "moe.mega" if mega else "moe.experts",
++            required=True,
++        )
++        self.model(
++            getattr(ffn, "shared_experts", None), "forward", "moe.shared_expert"
++        )
++
++    def backbone(self, backbone: Any, tail_fn: str) -> None:
++        """A `DeepseekV4Model` / `DSparkDeepseekV4Model`: its layers and what
++        runs around them."""
++        if backbone is None:
++            return
++        self.model(backbone, "embed_input_ids", "embed", 1)
++        self.model(backbone, "engram_hashes", "engram.hash", 1)
++        self.model(backbone, tail_fn, "model.tail", 1)
++        self.model(getattr(backbone, "mhc_post", None), "forward", "mhc.post", 1)
++        self.model(backbone, "precompute_and_store_context_kv", "context_kv", 1)
++        self.model(backbone, "combine_hidden_states", "main_proj", 1)
++        for index, layer in enumerate(getattr(backbone, "layers", None) or []):
++            self.decoder_layer(layer, f"L{index:02d}")
++
++    def module_globals(self) -> None:
++        """Functions the layers call by their module-level name."""
++        import importlib
++
++        for module_name, names in (
++            (
++                "vllm.models.deepseek_v41.amd.model",
++                (("mhc_pre_delayed_mxfp8", "mhc.seam", 1),),
++            ),
++            (
++                "vllm.v1.attention.ops.rocm_gfx1250_mxfp4_indexer",
++                (
++                    ("native_paged_logits", "indexer.scorer", 2),
++                    ("candidate_logits", "indexer.scorer", 2),
++                    ("_top_k_rows", "indexer.topk", 2),
++                    ("remap_candidate_topk", "indexer.topk", 2),
++                ),
++            ),
++            (
++                # the candidate source layer's block selection
++                "vllm.model_executor.layers.sparse_attn_indexer",
++                (("_select_candidate_blocks", "indexer.candidates", 2),),
++            ),
++        ):
++            try:
++                module = importlib.import_module(module_name)
++            except Exception as error:  # noqa: BLE001
++                self.p.missing.append(f"{module_name} ({error!r})")
++                continue
++            for name, key, level in names:
++                self.model(module, name, key, level, required=True)
++
++    def models(self, runner: Any) -> None:
++        model = getattr(runner, "model", None)
++        self.host(model, "forward", "forward.target", required=True)
++        self.backbone(getattr(model, "model", None), "forward_layers")
++        speculator = getattr(runner, "speculator", None)
++        draft = getattr(speculator, "model", None)
++        if draft is not None:
++            self.backbone(getattr(draft, "model", None), "forward")
++            self.model(draft, "compute_logits", "lm_head", 1)
++            self.model(draft, "sample_sequential", "sample", 1)
++            self.model(draft, "sample_markov_chain", "sample", 1)
++        self.module_globals()
++
++    # -- the runner ------------------------------------------------------
++    def phases(self, runner: Any) -> None:
++        for name in (
++            "finish_requests",
++            "free_states",
++            "add_requests",
++            "update_requests",
++        ):
++            self.host(runner, name, "host.request_state", True)
++        self.host(runner, "prepare_inputs", "prep.inputs", True)
++        self.host(runner, "prepare_attn", "prep.block_tables", True)
++        self.host(runner, "prepare_dummy_attn", "prep.block_tables")
++        self.host(runner, "sample", "sample.other", True)
++        self.host(runner, "postprocess_sampled", "sample.postprocess", True)
++        state = getattr(runner, "model_state", None)
++        self.host(state, "prepare_attn", "prep.attn_metadata", True)
++        self.host(state, "prepare_inputs", "prep.model_inputs", True)
++        self.host(state, "sample_logits", "sample.lm_head", True)
++        speculator = getattr(runner, "speculator", None)
++        if speculator is not None:
++            self.host(speculator, "prepare_propose", "draft.other")
++            self.host(speculator, "_prepare_graph_replay", "draft.graph_prep")
++            self.host(speculator, "_store_hidden_states", "draft.store_hidden")
++            self.host(speculator, "_precompute_context_kv", "draft.context_kv")
++            self.host(
++                speculator, "_build_uniform_attn_metadata", "draft.attn_metadata"
++            )
++            self.host(speculator, "_run_model", "draft.forward")
++            for name in (
++                "_sample_sequential",
++                "_sample_sequential_sharded",
++                "_sample_sequential_topk",
++            ):
++                self.host(speculator, name, "draft.sample")
++
++    def graph_managers(self, runner: Any) -> None:
++        """Created after the runner (with the KV cache): wrapped on first use."""
++        manager = getattr(runner, "cudagraph_manager", None)
++        if manager is not None and not hasattr(manager.run_pw_graph, _MARK):
++            self.host(manager, "run_pw_graph", "forward.target")
++            self.host(manager, "run_fullgraph", "forward.target")
++        speculator = getattr(runner, "speculator", None)
++        draft_manager = getattr(speculator, "query_cudagraph_manager", None)
++        if draft_manager is not None and not hasattr(
++            draft_manager.run_fullgraph, _MARK
++        ):
++            self.host(draft_manager, "run_fullgraph", "draft.graph_replay")
++
++
++@contextmanager
++def _vote_row(profiler: StepProfiler, code: int, dp_rank: int):
++    """Carry `code` through the DP sync's CPU all-reduce as one more row.
++
++    Not bookkeeping: every rank with the switch on extends the tensor, whatever
++    the state of its profile, or the ranks' tensors would differ in shape.
++    """
++    if profiler.dp_size <= 1:
++        yield
++        return
++    import torch
++
++    from vllm.distributed.parallel_state import get_dp_group
++
++    group = get_dp_group()
++    reduce = group.cpu_all_reduce_
++    dp_size = profiler.dp_size
++
++    def reduce_with_vote(tensor: torch.Tensor) -> torch.Tensor:
++        if tensor.dim() != 2 or tensor.shape[1] != dp_size:
++            return reduce(tensor)
++        extended = torch.zeros(
++            tensor.shape[0] + 1, dp_size, dtype=tensor.dtype, device=tensor.device
++        )
++        extended[:-1] = tensor
++        extended[-1, dp_rank] = code
++        reduce(extended)
++        tensor.copy_(extended[:-1])
++        profiler._votes = [int(v) for v in extended[-1].tolist()]
++        return tensor
++
++    group.cpu_all_reduce_ = reduce_with_vote
++    try:
++        yield
++    finally:
++        del group.cpu_all_reduce_
++
++
++def _runner_dispatch(profiler: StepProfiler, dispatch: Callable, runner: Any):
++    """The runner's `dispatch_cg_and_sync_dp`: the vote, the forced eager
++    steps and the sync's time."""
++
++    def wrapper(*args: Any, **kwargs: Any) -> Any:
++        if kwargs.get("dp_sync_state") is not None:
++            return dispatch(*args, **kwargs)
++        code = profiler.vote()
++        if forces_eager(code & ((1 << _SLOT_BITS) - 1)):
++            kwargs["need_eager"] = True
++        timed = profiler.cur is not None
++        if timed:
++            profiler.push("dp_sync")
++        try:
++            with _vote_row(profiler, code, runner.dp_rank):
++                out = dispatch(*args, **kwargs)
++        finally:
++            if timed:
++                profiler.pop()
++        profiler.after_sync(out[0], out[1])
++        return out
++
++    setattr(wrapper, _MARK, dispatch)
++    return wrapper
++
++
++def _draft_dispatch(profiler: StepProfiler, dispatch: Callable):
++    def wrapper(*args: Any, **kwargs: Any) -> Any:
++        if profiler.draft_eager():
++            kwargs["need_eager"] = True
++        return dispatch(*args, **kwargs)
++
++    setattr(wrapper, _MARK, dispatch)
++    return wrapper
++
++
++def _install_runner_calls(profiler: StepProfiler, runner: Any, installer: Installer):
++    execute_model = runner.execute_model
++    sample_tokens = runner.sample_tokens
++    dummy_run = runner._dummy_run
++    capture_model = runner.capture_model
++    gather = runner.gather_batch_req_state
++    shutdown = runner.shutdown
++    speculator = getattr(runner, "speculator", None)
++
++    def timed_execute_model(scheduler_output: Any, *args: Any, **kwargs: Any) -> Any:
++        profiler.begin_step(bool(kwargs.get("dummy_run", False)))
++        if profiler.cur is None:
++            return execute_model(scheduler_output, *args, **kwargs)
++        try:
++            installer.graph_managers(runner)
++        except Exception as error:  # noqa: BLE001
++            profiler.fail(error)
++        profiler.push("execute_model.other")
++        try:
++            return execute_model(scheduler_output, *args, **kwargs)
++        finally:
++            profiler.pop()
++
++    def timed_sample_tokens(*args: Any, **kwargs: Any) -> Any:
++        if profiler.cur is None:
++            return sample_tokens(*args, **kwargs)
++        profiler.push("sample_tokens.other")
++        try:
++            return sample_tokens(*args, **kwargs)
++        finally:
++            profiler.pop()
++            profiler.end_step_gpu()
++
++    def timed_dummy_run(*args: Any, **kwargs: Any) -> Any:
++        if kwargs.get("allow_skip_drafts") and not profiler.armed:
++            # The engine's idle dummy batch: serving has started.
++            profiler.arm()
++        try:
++            return dummy_run(*args, **kwargs)
++        finally:
++            profiler.end_step_gpu()
++
++    def timed_capture_model(*args: Any, **kwargs: Any) -> Any:
++        # No section is open while graphs are captured.
++        profiler.cur = None
++        profiler.timers = False
++        out = capture_model(*args, **kwargs)
++        if not kwargs.get("profile_only", False):
++            profiler.arm()
++        return out
++
++    def timed_gather(*args: Any, **kwargs: Any) -> Any:
++        if profiler.cur is None:
++            return gather(*args, **kwargs)
++        profiler.push("host.batch_state")
++        try:
++            out = gather(*args, **kwargs)
++        finally:
++            profiler.pop()
++        profiler.note_batch(out[0])
++        return out
++
++    def timed_shutdown(*args: Any, **kwargs: Any) -> Any:
++        profiler.dump()
++        return shutdown(*args, **kwargs)
++
++    for name, fn in (
++        ("execute_model", timed_execute_model),
++        ("sample_tokens", timed_sample_tokens),
++        ("_dummy_run", timed_dummy_run),
++        ("capture_model", timed_capture_model),
++        ("gather_batch_req_state", timed_gather),
++        ("shutdown", timed_shutdown),
++    ):
++        setattr(fn, _MARK, getattr(runner, name))
++        object.__setattr__(runner, name, fn)
++        profiler.wrapped.append(f"{type(runner).__name__}.{name}")
++
++    if speculator is not None and hasattr(speculator, "propose"):
++        propose = speculator.propose
++
++        def timed_propose(*args: Any, **kwargs: Any) -> Any:
++            if profiler.cur is None:
++                return propose(*args, **kwargs)
++            profiler.push("draft.other")
++            profiler.prefix = "draft."
++            try:
++                return propose(*args, **kwargs)
++            finally:
++                profiler.prefix = ""
++                profiler.pop()
++
++        setattr(timed_propose, _MARK, propose)
++        object.__setattr__(speculator, "propose", timed_propose)
++        profiler.wrapped.append(f"{type(speculator).__name__}.propose")
++
++
++def _device_sync() -> Callable[[], None]:
++    import torch
++
++    synchronize = torch.cuda.synchronize
++    capturing = torch.cuda.is_current_stream_capturing
++
++    def sync() -> None:
++        # A graph captured lazily inside a timed step cannot be waited for.
++        if not capturing():
++            synchronize()
++
++    return sync
++
++
++def _device_event() -> Callable[[], Any] | None:
++    import torch
++
++    def event() -> Any:
++        mark = torch.cuda.Event(enable_timing=True)
++        mark.record()
++        return mark
++
++    return event
++
++
++def install_dispatch(profiler: StepProfiler, runner: Any, runner_module: Any) -> None:
++    """The part every rank must have or none: the vote's row in the DP sync.
++    A failure here stops the server at startup, alike on every rank."""
++    dispatch = runner_module.dispatch_cg_and_sync_dp
++    if hasattr(dispatch, _MARK):
++        dispatch = getattr(dispatch, _MARK)
++    parameters = inspect.signature(dispatch).parameters
++    if "need_eager" not in parameters or "dp_sync_state" not in parameters:
++        raise RuntimeError(
++            f"{ENV}=1: dispatch_cg_and_sync_dp has no need_eager / dp_sync_state "
++            "argument in this vLLM"
++        )
++    runner_module.dispatch_cg_and_sync_dp = _runner_dispatch(
++        profiler, dispatch, runner
++    )
++
++
++def maybe_install(runner: Any, runner_module: Any = None) -> StepProfiler | None:
++    """Called by the runner after its model and speculator loaded. Returns
++    None, having done nothing, unless the switch is set."""
++    if not requested():
++        return None
++    existing = getattr(runner, "step_profile", None)
++    if existing is not None:
++        # The weights were loaded again: the new modules' call sites.
++        try:
++            installer = Installer(existing)
++            installer.phases(runner)
++            installer.models(runner)
++        except Exception as error:  # noqa: BLE001
++            existing.fail(error)
++        return existing
++    if runner_module is None:
++        import vllm.v1.worker.gpu.model_runner as runner_module
++    settings = Settings.from_env()
++    why = refusal(runner.vllm_config)
++    if why is not None:
++        raise ValueError(f"{ENV}=1 does not serve {why}; unset it.")
++    use_device = True
++    try:
++        import torch
++
++        use_device = torch.cuda.is_available()
++    except Exception:  # noqa: BLE001
++        use_device = False
++    profiler = StepProfiler(
++        settings,
++        rank=runner.dp_rank,
++        dp_size=runner.dp_size,
++        sync=_device_sync() if use_device else None,
++        event=_device_event() if use_device else None,
++    )
++    install_dispatch(profiler, runner, runner_module)
++    try:
++        installer = Installer(profiler)
++        _install_runner_calls(profiler, runner, installer)
++        installer.phases(runner)
++        installer.models(runner)
++        if settings.draft_eager:
++            import importlib
++
++            dflash = importlib.import_module(
++                "vllm.v1.worker.gpu.spec_decode.dflash.speculator"
++            )
++            if not hasattr(dflash.dispatch_cg_and_sync_dp, _MARK):
++                dflash.dispatch_cg_and_sync_dp = _draft_dispatch(
++                    profiler, dflash.dispatch_cg_and_sync_dp
++                )
++        if profiler.selected:
++            atexit.register(profiler.dump)
++            try:
++                if signal.getsignal(signal.SIGUSR1) in (signal.SIG_DFL, None):
++                    signal.signal(signal.SIGUSR1, profiler.request_dump)
++            except (ValueError, OSError, AttributeError):
++                pass  # not the main thread: the trigger file still works
++    except Exception as error:  # noqa: BLE001
++        profiler.fail(error)
++    logger.info(
++        "gfx1250 step profile (%s=1): DP rank %d of %d%s, every %d steps slots "
++        "'%s', detail %d, draft eager %s, %d call sites wrapped, %d not found%s; "
++        "JSON: %s (also on SIGUSR1 or `touch %s`)",
++        ENV,
++        profiler.rank,
++        profiler.dp_size,
++        "" if profiler.selected else " (votes only: not in _RANKS)",
++        settings.every,
++        settings.slots,
++        settings.detail,
++        settings.draft_eager,
++        len(profiler.wrapped),
++        len(profiler.missing),
++        f" ({', '.join(profiler.missing[:6])})" if profiler.missing else "",
++        profiler.dump_path(),
++        os.path.join(settings.out_dir, _TRIGGER_FILE),
++    )
++    return profiler
++
++
++# -- the engine's loop -----------------------------------------------------
++class EngineLoopTimes:
++    """The DP engine's turn around the worker's step: scheduling, the calls to
++    the worker (the step itself, seen from the engine), the output update, and
++    the engine's own DP state all-reduce, in which a rank also waits for the
++    slowest rank's turn. Host clock only; the engine has no device."""
++
++    KEYS = ("step", "schedule", "update_from_output", "dummy_batch", "dp_state_sync")
++
++    def __init__(
++        self,
++        settings: Settings,
++        rank: int,
++        *,
++        clock: Callable[[], float] = time.perf_counter,
++        log: Callable[[str], None] | None = None,
++    ) -> None:
++        self.settings = settings
++        self.rank = rank
++        self.selected = settings.ranks is None or rank in settings.ranks
++        self._clock = clock
++        self._log = log or (lambda line: logger.info("%s", line))
++        self.dead = False
++        self.turns = 0
++        self._turn: dict[str, float] = {}
++        self._last_turn = 0.0
++        self._series: dict[str, list[float]] = {k: [] for k in (*self.KEYS, "period")}
++        self.windows: deque[dict[str, Any]] = deque(maxlen=256)
++
++    def section(self, fn: Callable, key: str) -> Callable:
++        def wrapper(*args: Any, **kwargs: Any) -> Any:
++            if self.dead:
++                return fn(*args, **kwargs)
++            start = self._clock()
++            try:
++                return fn(*args, **kwargs)
++            finally:
++                self._turn[key] = self._turn.get(key, 0.0) + (
++                    self._clock() - start
++                ) * 1e3
++
++        setattr(wrapper, _MARK, fn)
++        return wrapper
++
++    def turn_end(self, fn: Callable) -> Callable:
++        """Around the DP state sync, the last thing of a turn."""
++        timed = self.section(fn, "dp_state_sync")
++
++        def wrapper(*args: Any, **kwargs: Any) -> Any:
++            try:
++                return timed(*args, **kwargs)
++            finally:
++                if not self.dead:
++                    try:
++                        self._close_turn()
++                    except Exception as error:  # noqa: BLE001
++                        self.dead = True
++                        logger.warning(
++                            "gfx1250 step profile: the engine's timers of DP rank "
++                            "%d are off after an error: %r",
++                            self.rank,
++                            error,
++                        )
++
++        setattr(wrapper, _MARK, fn)
++        return wrapper
++
++    def _close_turn(self) -> None:
++        now = self._clock()
++        turn, self._turn = self._turn, {}
++        if "step" in turn or "dummy_batch" in turn:
++            for key in self.KEYS:
++                self._series[key].append(turn.get(key, 0.0))
++            if self._last_turn:
++                self._series["period"].append((now - self._last_turn) * 1e3)
++            self.turns += 1
++        self._last_turn = now
++        if len(self._series["step"]) >= self.settings.log_every:
++            self.log_window()
++
++    def log_window(self) -> None:
++        series, self._series = self._series, {k: [] for k in self._series}
++        n = len(series["step"])
++        window = {
++            "turns": n,
++            **{
++                key: {
++                    "mean": sum(values) / max(len(values), 1),
++                    "p50": _quantile(values, 0.5),
++                    "p90": _quantile(values, 0.9),
++                }
++                for key, values in series.items()
++            },
++        }
++        self.windows.append(window)
++        if not self.selected:
++            return
++        self._log(
++            f"gfx1250 step profile: engine of DP rank {self.rank}, {n} turns: "
++            f"period {window['period']['p50']:.2f} ms (p90 "
++            f"{window['period']['p90']:.2f}); ms a turn (mean): step "
++            f"{window['step']['mean']:.2f} (of it schedule "
++            f"{window['schedule']['mean']:.2f}, update_from_output "
++            f"{window['update_from_output']['mean']:.2f}), dummy batch "
++            f"{window['dummy_batch']['mean']:.2f}, DP state sync "
++            f"{window['dp_state_sync']['mean']:.2f} (p50 "
++            f"{window['dp_state_sync']['p50']:.2f}, p90 "
++            f"{window['dp_state_sync']['p90']:.2f})"
++        )
++        directory = self.settings.out_dir
++        if not (os.path.isdir(directory) and os.access(directory, os.W_OK)):
++            directory = tempfile.gettempdir()
++        snapshot = {
++            "meta": {"kind": "engine", "rank": self.rank, "turns": self.turns},
++            "windows": list(self.windows),
++        }
++        threading.Thread(
++            target=_write_json,
++            args=(
++                os.path.join(directory, f"step_profile_engine_dp{self.rank}.json"),
++                snapshot,
++            ),
++            daemon=True,
++        ).start()
++
++
++def maybe_install_engine(engine: Any) -> EngineLoopTimes | None:
++    """Called by the DP engine after it is built. None, having done nothing,
++    unless the switch is set. Timers only: no vote, no forced step."""
++    if not requested():
++        return None
++    try:
++        settings = Settings.from_env()
++        rank = int(engine.vllm_config.parallel_config.data_parallel_rank)
++        times = EngineLoopTimes(settings, rank)
++        for obj, name, key in (
++            (engine, "_process_engine_step", "step"),
++            (engine, "execute_dummy_batch", "dummy_batch"),
++            (getattr(engine, "scheduler", None), "schedule", "schedule"),
++            (
++                getattr(engine, "scheduler", None),
++                "update_from_output",
++                "update_from_output",
++            ),
++        ):
++            fn = getattr(obj, name, None)
++            if fn is not None and not hasattr(fn, _MARK):
++                object.__setattr__(obj, name, times.section(fn, key))
++        sync = engine._has_global_unfinished_reqs
++        if not hasattr(sync, _MARK):
++            object.__setattr__(
++                engine, "_has_global_unfinished_reqs", times.turn_end(sync)
++            )
++        logger.info(
++            "gfx1250 step profile: the engine loop of DP rank %d is timed "
++            "(one line every %d turns)",
++            rank,
++            settings.log_every,
++        )
++        return times
++    except Exception as error:  # noqa: BLE001
++        logger.warning(
++            "gfx1250 step profile: the engine loop is not timed: %r", error
++        )
++        return None
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index d4e91ca..85f2ce5 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -106,6 +106,7 @@ from vllm.v1.worker.extensible_kv_cache import (
+     ExtensibleKVCache,
+     kv_cache_export_handle_types,
+ )
++from vllm.v1.worker.gpu import gfx1250_step_profile
+ from vllm.v1.worker.gpu import pcp_manager as pcp
+ from vllm.v1.worker.gpu.async_utils import (
+     AsyncOutput,
+@@ -633,6 +634,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
+             compile_model_with_stock_torch(self.model, self.vllm_config)
+ 
++        # A step breakdown of DeepSeek-V4.1 on gfx1250's regular path. None,
++        # with nothing wrapped, unless VLLM_DSV41_GFX1250_STEP_PROFILE=1.
++        self.step_profile = gfx1250_step_profile.maybe_install(self)
++
+     @property
+     def dp_size(self) -> int:
+         # Not cached: elastic EP rewrites parallel_config in place on reconfigure.
+-- 
+2.53.0
+
