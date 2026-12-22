@@ -1,7 +1,7 @@
-From 0be06976aff5a79e7cb7379d0e57587ff66e3cd6 Mon Sep 17 00:00:00 2001
+From b0625aca9f495fe758b2565efbc0ec5017766fa3 Mon Sep 17 00:00:00 2001
 From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
 Date: Mon, 21 Dec 2026 23:36:58 +0000
-Subject: [PATCH 1/2] gfx1250 DSpark draft step: SWA metadata in the draft
+Subject: [PATCH 35/36] gfx1250 DSpark draft step: SWA metadata in the draft
  graph, fused decode metadata, grouped-GEMM rows for the draft MoE (three
  switches)
 
@@ -43,8 +43,8 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  vllm/models/deepseek_v41/amd/dspark.py        |  15 +-
  vllm/models/deepseek_v41/amd/gfx1250_draft.py | 229 ++++++++++++++
  .../deepseek_v41/amd/ops/swa_decode_meta.py   |  17 +-
- vllm/models/deepseek_v41/amd/rocm.py          |   6 +-
- 5 files changed, 545 insertions(+), 7 deletions(-)
+ vllm/models/deepseek_v41/amd/rocm.py          |  12 +-
+ 5 files changed, 551 insertions(+), 7 deletions(-)
  create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_draft.py
  create mode 100644 vllm/models/deepseek_v41/amd/gfx1250_draft.py
 
@@ -658,19 +658,25 @@ index 0cf9694..5b07bea 100644
      if num_tokens == 0:
          return
 diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
-index 885f2e7..f5feeea 100644
+index 9783251..e3459e5 100644
 --- a/vllm/models/deepseek_v41/amd/rocm.py
 +++ b/vllm/models/deepseek_v41/amd/rocm.py
-@@ -33,7 +33,7 @@ from vllm.models.deepseek_v4.amd.rocm import (
+@@ -33,7 +33,13 @@ from vllm.models.deepseek_v4.amd.rocm import (
      _plain_fp8_sparse_mla,
      _register_plain_fp8_kv_scales,
  )
--from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
-+from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla, gfx1250_draft
+-from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla, gfx1250_mla
++from vllm.models.deepseek_v41.amd import (
++    akr_attn,
++    akr_indexer,
++    akr_mla,
++    gfx1250_draft,
++    gfx1250_mla,
++)
  from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
  from vllm.models.deepseek_v41.attention import (
      DeepseekV4Attention,
-@@ -500,8 +500,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
+@@ -502,8 +508,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
          return super().get_cudagraph_support(vllm_config, kv_cache_spec)
  
      # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too

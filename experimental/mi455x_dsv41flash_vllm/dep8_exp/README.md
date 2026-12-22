@@ -2,13 +2,12 @@
 
 DEP8 is TP1 with 8 data-parallel ranks and expert-parallel MoE, here over two 4-GPU MI455X hosts in one UALink pod.
 It runs on the same image and patch series as the concurrency-1 results (`../README.md`, `../README_TP8.md`), with
-eight more patches (`../patches_dep8/`, 0027–0034) that are all off unless their switch is set.
+ten more patches (`../patches_dep8/`, 0027–0036) that are all off unless their switch is set.
 
-**State (2026-12-22):** the server runs with five gfx1250 fast paths ported from what ATOM uses, and reaches 2.5
-times the interactivity and 1.7 times the throughput of vLLM's unported path. It is still about half of the MI355X
-vLLM and ATOM-on-MI455X throughput, and further behind on interactivity. Accuracy has not been measured with the
-new switches. The one-hour run of this build was in progress when this page was written; its first 20 minutes are
-below.
+**State (2026-12-22):** the server runs with five gfx1250 fast paths ported from what ATOM uses. Its one-hour
+AgentX run gave interactivity P90 61.2 tok/s and 154,262 tok/s per GPU with no errors: 2.7 times the interactivity
+and 2.1 times the throughput of vLLM's unported path (a 20-minute run). That is about 70% of the MI355X vLLM and
+ATOM-on-MI455X throughput and 20–30% of their interactivity. Accuracy has not been measured with the new switches.
 
 ## Results
 
@@ -19,7 +18,8 @@ AgentX, concurrency 256, forced acceptance 3.51, 8 x MI455X. Interactivity P90 i
 | Unfused MoE, no router | 10 min, stopped | 10 / – | – | 25 / – | 866, 0 |
 | Unfused MoE (baseline) | 20 min run | 27.8 / 22.9 | 74,857 (570) | 2.66 / 9.30 | 6,431, 0 |
 | MegaMoE only | first 19 min of a stopped 1 h run | 28 / – | about 81,000 (590) | 2.56 / – | 7,013, 1 |
-| **All five ports** | first 20 min of a 1 h run | **65.9 / 56.7** | **126,930 (952)** | **1.41 / 4.72** | 10,236, 0 |
+| All five ports | first 20 min of the 1 h run | 65.9 / 56.7 | 126,930 (952) | 1.41 / 4.72 | 10,236, 0 |
+| **All five ports** | **1 h run** | **83.9 / 61.2** | **154,262 (1,087)** | **1.40 / 3.53** | 31,774, 0 |
 | Reference: MI355X vLLM, 1 h | SemiAnalysisAI/InferenceX run 50246232215 | 239.6 / 213.8 | 213,952 (1,456) | 1.04 / 2.09 | 41,667, 11 |
 | Reference: ATOM on MI455X, 1 h | `dsv41_455_vs_sa_agentic_recipe_20261220` | – / 327.9 | 232,752 (1,556) | | |
 
@@ -33,7 +33,7 @@ The server's own estimates (the `DP prefill hold` log lines) at the steady state
 |---|---|---|
 | Unfused baseline | 79–100 ms | 31–41 ms |
 | MegaMoE only | 93 ms | 31–38 ms |
-| All five | 50 ms | 7–9 ms |
+| All five | 38–50 ms | 7–9 ms |
 | MI355X vLLM (reference log) | 13.4 ms, at about 8 requests a rank | 9.2 ms |
 
 ## What was wrong, in order of what it cost
@@ -68,8 +68,11 @@ default; with all of them off the concurrency-1 paths are unchanged.
 | 0032 | `VLLM_DSV41_GFX1250_MLA_SPLITK=1`, `VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS=1` | Decode attention on the split-K kernels with the inverse RoPE fused; prefill attention on aiter OPUS. Cache format unchanged | `port_checks/mla/` 46/46 | last-bit |
 | 0033 | `VLLM_DSV41_GFX1250_MLA_AITER=1` | Decode and prefill on ATOM's kernel (`mla_sparse_prefill_v41`) over the V4.1 528-byte KV record, no prefill gather. **Not used in any run yet** | kernels pass; serving wiring never run | changes (MXFP8 queries, other key scales) |
 | 0034 | `VLLM_DSV41_GFX1250_INDEXER_NATIVE=1`, `VLLM_DSV41_GFX1250_INDEXER_CANDIDATES=1` | Indexer scorers that read the MXFP4 key cache in place; candidate layers score only their candidate keys | `port_checks/indexer/` all pass, top-512 sets identical | same selections |
+| 0035 | `VLLM_DSV41_GFX1250_DRAFT_META=1`, `VLLM_DSV41_GFX1250_DECODE_META=1`, `VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG=1` | Draft and target SWA metadata in fewer launches; grouped-GEMM rows for the 16-expert draft MoE. **In no run yet** | `port_checks/draft/` all pass | metadata identical; draft MoE last-bit |
+| 0036 | `VLLM_MEGA_MOE_RECV_BOUND_COARSE=1` | The MegaMoE receive bound rounded to four significant bits, which stops a 1.2 ms config-table scan on eager MoE steps. **In no run yet** | none (no numeric change) | same |
 
-The run above used a 0034 that differs from the committed one by a comment and a line wrap.
+The one-hour run used 0027–0034, with a 0034 that differs from the committed one by a comment and a line wrap.
+The whole series passes the host test folders in the image without a GPU (378 passed, 36 skipped).
 
 Host-only tests ship in the patches (`tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py`,
 `tests/models/deepseek_v41/amd/test_gfx1250_*.py`, `test_mhc_fused_gfx1250.py`); each port's `report.md` under
@@ -111,15 +114,13 @@ scheduler settings (128 sequences a rank, 32,768 batched tokens, the cross-DP pr
 
 ## Pending
 
-1. **The one-hour number** of the all-five build (in progress), then its accuracy: GSM8K and `recall.py` with real
+1. **Accuracy** of the all-five build: GSM8K and `recall.py` with real
    verification (`SYNTHETIC=0`). Every port except the indexer changes numerics at least in the last bit, and
    MegaMoE moves the experts to FP4 activations. No accuracy has been measured on any DEP8 build.
 2. **`VLLM_DSV41_GFX1250_MLA_AITER=1` (0033)**: its check shows decode attention 4.6x faster at 256 rows (a step
    carries about 150 rows a rank with the draft rows) and no prefill gather. Its cache planning, graph capture and
    draft steps have never run in a server; first start with `VLLM_DSV41_GFX1250_MLA_AITER_CHECK=1`.
-3. **The draft-step patches** (`pending_patches/0001`, `0002`; GPU check passed, `port_checks/draft/`): draft and
-   target SWA metadata in fewer launches, grouped-GEMM rows for the 16-expert draft MoE, and a coarse receive bound
-   that stops a 1.2 ms config-table scan patch 0028 causes on eager MoE steps. Estimated 1–3 ms a step.
+3. **The draft-step patches** (0035, 0036; GPU check passed, in no server run yet). Estimated 1–3 ms a step.
 4. **S1F** (aiter's stage-1 fused dispatch + GEMM1). At 8 ranks x 32,768 tokens its plan kernel asks for more
    shared memory than a workgroup may have (`port_checks/s1f_ep8.md`); `MAX_BATCHED=16384` avoids that, but the
    one-host reproducer (two ranks a GPU) then hit a hardware exception at 1,024 tokens, so it needs a test on eight
@@ -141,8 +142,8 @@ scheduler settings (128 sequences a rank, 32,768 batched tokens, the cross-DP pr
 |---|---|
 | `../dep8_serve.sh` | One host's container: the patches, `vllm serve` with DP and EP, and the router on the head |
 | `../dep8.sh` | Both hosts: `sync`, `check`, `start`, `status`, `stop` |
-| `../patches_dep8/` | Patches 0027–0034 |
-| `pending_patches/` | Patches that passed a GPU check but are in no run yet, and the aiter S1F backport draft |
+| `../patches_dep8/` | Patches 0027–0036 |
+| `pending_patches/` | The unapplied aiter S1F backport draft |
 | `port_checks/<port>/` | Each port's standalone GPU check (`gpu_check.sh`, written for `/tmp/rb_port/<port>`: set `TREE` to a patched vLLM checkout) and its report |
 | `port_checks/atom_vs_vllm_kernels.md`, `port_checks/s1f_ep8.md` | The two investigations |
 | `tools/mori_epv2_repro.*` | MoRI EPv2 dispatch and combine round trip on four GPUs, without vLLM |
