@@ -1,0 +1,202 @@
+From 0a2a6f242267bcd42d7635ffbeea34816e424b35 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:36:58 +0000
+Subject: [PATCH 2/2] MegaMoE on gfx1250: a coarse recv bound
+ (VLLM_MEGA_MOE_RECV_BOUND_COARSE=1); the draft MoE rows join what the ranks
+ agree on
+
+With VLLM_MEGA_MOE_RECV_BOUND=1 each step passes MegaMoE the rows the group
+sends (the sum of the DP ranks' tokens). AITER looks the grouped-GEMM tiles up
+by that bound (_find_grouped_config, split_m) behind an lru_cache of 1024
+entries: an exact bound is a new key on most steps that run in Python, and
+each new key scans the tuned table on the host (1.2 ms for the target's 48
+experts a rank, 2.0 ms for the draft's 16, measured in the image on a CPU) and
+logs a "[aiter] grouped CSV config selected" line. That is where the tens of
+thousands of such lines in a MegaMoE server log come from.
+
+VLLM_MEGA_MOE_RECV_BOUND_COARSE=1 rounds the bound up to four significant
+bits: at most 1/8 more rows shown to the GEMM grids (their device-side row
+count still skips the tail), 8 values a power of two, so the lookups hit the
+cache. It stays a function of the counts the DP group agreed on, so every
+rank passes the same bound. Off by default: the exact count, as before.
+
+VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG changes the draft MoE's tiles and with
+them its compact layout, so MegaMoE's settings check now refuses EP ranks
+that set it, or the coarse bound, differently.
+
+Host-only tests added to tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py.
+Not run on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../deepseek_v4/amd/test_mega_moe_gfx1250.py  | 44 +++++++++++++++++++
+ vllm/models/deepseek_v4/amd/mega_moe.py       |  1 +
+ .../deepseek_v4/amd/mega_moe_gfx1250.py       | 36 ++++++++++++++-
+ 3 files changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+index 5ec7467..5875efe 100644
+--- a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
++++ b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+@@ -14,6 +14,8 @@ _ENV = (
+     "VLLM_MEGA_MOE_STAGE1_FUSED",
+     "VLLM_MEGA_MOE_STAGE2_FUSED",
+     "VLLM_MEGA_MOE_RECV_BOUND",
++    "VLLM_MEGA_MOE_RECV_BOUND_COARSE",
++    "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG",
+ )
+ 
+ 
+@@ -164,3 +166,45 @@ def test_the_recipes_are_ones_aiter_builds(aiter_on_gfx1250):
+             max_tokens_per_rank=32768,
+         )
+         assert geometry.experts_per_rank * 8 == experts
++
++
++def test_coarse_bound_is_a_close_upper_bound():
++    values = set()
++    for bound in range(1, 70000):
++        coarse = mm.coarse_bound(bound)
++        assert bound <= coarse <= bound + bound // 8
++        assert coarse <= 1 << (bound - 1).bit_length() or bound <= 16
++        assert mm.coarse_bound(coarse) == coarse
++        values.add(coarse)
++    assert len(values) < 130
++    assert [mm.coarse_bound(b) for b in (1, 15, 16, 17, 110, 1000, 4097)] == [
++        1,
++        15,
++        16,
++        18,
++        112,
++        1024,
++        4608,
++    ]
++
++
++def test_recv_bound_is_exact_unless_coarse():
++    arena = 8 * 32768
++    assert mm.recv_token_bound([3, 100, 0, 7], 1, 100, 1, arena) == 110
++    for rank, own in enumerate([3, 100, 0, 7]):
++        assert mm.recv_token_bound([3, 100, 0, 7], rank, own, 1, arena, True) == 112
++    # a coarse bound that reaches the arena is the full arena
++    assert mm.recv_token_bound([1000, 1000], 0, 1000, 1, 2040, False) == 2000
++    assert mm.recv_token_bound([1000, 1000], 0, 1000, 1, 2040, True) is None
++
++
++def test_settings_carry_the_new_switches(monkeypatch):
++    default = mm.MegaMoESettings.from_env()
++    assert (default.recv_bound_coarse, default.draft_moe_config) == (False, False)
++    assert default == mm.MegaMoESettings(True, True, "fp4", True)
++    monkeypatch.setenv("VLLM_MEGA_MOE_RECV_BOUND_COARSE", "1")
++    monkeypatch.setenv("VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG", "1")
++    on = mm.MegaMoESettings.from_env()
++    assert (on.recv_bound_coarse, on.draft_moe_config) == (True, True)
++    with pytest.raises(RuntimeError, match="same on every EP rank"):
++        mm.check_settings_agree([default, on])
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe.py b/vllm/models/deepseek_v4/amd/mega_moe.py
+index 817de38..896247f 100644
+--- a/vllm/models/deepseek_v4/amd/mega_moe.py
++++ b/vllm/models/deepseek_v4/amd/mega_moe.py
+@@ -403,6 +403,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+                     hidden_states.shape[0],
+                     self.ep_size // len(tokens),
+                     self.ep_size * self.max_num_tokens,
++                    settings.recv_bound_coarse,
+                 )
+         return runtime(
+             hidden_states.contiguous(),
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+index ad0d3d7..8b22487 100644
+--- a/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
++++ b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+@@ -18,6 +18,18 @@ rank:
+   VLLM_MEGA_MOE_RECV_BOUND    1: each step tells MegaMoE how many rows the
+                               group sent, so its GEMM grids follow the step and
+                               not the arena. 0: the full arena.
++  VLLM_MEGA_MOE_RECV_BOUND_COARSE
++                              1: that row count is rounded up to four
++                              significant bits (at most 1/8 more rows). AITER
++                              looks its GEMM tiles up by the bound and keeps
++                              the answer per value: an exact bound is a new
++                              value on most steps, each a scan of the tuned
++                              table on the host (1 to 2 ms measured) and a log
++                              line. 0 (default): the exact count.
++
++VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG (deepseek_v41/amd/gfx1250_draft.py) sets
++the draft MoE's tiles and with them its compact layout, so it is part of what
++the ranks have to agree on.
+ """
+ 
+ import os
+@@ -45,6 +57,8 @@ class MegaMoESettings:
+     stage2_fused: bool
+     dispatch_wire: str
+     recv_bound: bool
++    recv_bound_coarse: bool = False
++    draft_moe_config: bool = False
+ 
+     @classmethod
+     def from_env(cls) -> "MegaMoESettings":
+@@ -66,6 +80,8 @@ class MegaMoESettings:
+             stage2_fused=stage2,
+             dispatch_wire=wire,
+             recv_bound=_flag("VLLM_MEGA_MOE_RECV_BOUND", "1"),
++            recv_bound_coarse=_flag("VLLM_MEGA_MOE_RECV_BOUND_COARSE", "0"),
++            draft_moe_config=_flag("VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG", "0"),
+         )
+ 
+ 
+@@ -75,17 +91,29 @@ def check_settings_agree(per_rank: list) -> None:
+     if any(settings != per_rank[0] for settings in per_rank):
+         raise RuntimeError(
+             "VLLM_MEGA_MOE_STAGE1_FUSED, VLLM_MEGA_MOE_STAGE2_FUSED, "
+-            "MEGA_DISPATCH_WIRE and VLLM_MEGA_MOE_RECV_BOUND must be the same on "
++            "MEGA_DISPATCH_WIRE, VLLM_MEGA_MOE_RECV_BOUND, "
++            "VLLM_MEGA_MOE_RECV_BOUND_COARSE and "
++            "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG must be the same on "
+             f"every EP rank; per rank: {per_rank}"
+         )
+ 
+ 
++def coarse_bound(bound: int) -> int:
++    """The smallest count of at most four significant bits that is not below
++    `bound`: 8 values a power of two, at most 1/8 above it."""
++    shift = bound.bit_length() - 4
++    if shift <= 0:
++        return bound
++    return ((bound + (1 << shift) - 1) >> shift) << shift
++
++
+ def recv_token_bound(
+     tokens_across_dp: list[int] | None,
+     dp_rank: int,
+     num_tokens: int,
+     dispatchers_per_dp_rank: int,
+     arena_rows: int,
++    coarse: bool = False,
+ ) -> int | None:
+     """The rows the group sends this step, or None for the full arena.
+ 
+@@ -94,6 +122,10 @@ def recv_token_bound(
+     compact dispatch lays its rows out by it), so it is taken only from the
+     counts the DP group agreed on; counts that do not cover this rank's own
+     batch would give ranks different bounds, and are refused.
++
++    `coarse` rounds the bound up (`coarse_bound`): still a bound on what any
++    rank receives and still the same on every rank, since it is a function of
++    the agreed counts alone.
+     """
+     if tokens_across_dp is None:
+         return None
+@@ -103,6 +135,8 @@ def recv_token_bound(
+             f"is not covered by the DP group's counts {tokens_across_dp}"
+         )
+     bound = max(1, dispatchers_per_dp_rank * sum(tokens_across_dp))
++    if coarse:
++        bound = coarse_bound(bound)
+     return bound if bound < arena_rows else None
+ 
+ 
+-- 
+2.53.0
+

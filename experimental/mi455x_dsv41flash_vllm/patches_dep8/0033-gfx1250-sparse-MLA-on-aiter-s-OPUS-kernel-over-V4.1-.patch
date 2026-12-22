@@ -1,0 +1,1190 @@
+From 88e531fc65a4de5ada027fab2a1e7c383c3f0b5f Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:48:36 +0000
+Subject: [PATCH 33/34] gfx1250 sparse MLA on aiter's OPUS kernel over V4.1 KV
+ records (VLLM_DSV41_GFX1250_MLA_AITER=1)
+
+ATOM runs DeepSeek-V4.1's sparse attention on gfx1250, decode and prefill, on
+aiter's mla_sparse_prefill_v41 (opus_mla_v41_prefill_a8w8_gfx1250): MXFP8
+queries against MXFP8 keys read in place. vLLM on gfx1250 runs its own Triton
+kernels with bf16 queries over the 584-byte V4 record, and prefill first
+dequantizes and gathers every key of the context to bf16, for every layer. No
+gfx1250 kernel of the image's aiter (0.1.31.post1) reads the V4 record, so the
+kernel needs another record.
+
+VLLM_DSV41_GFX1250_MLA_AITER=1 (off by default) switches both:
+
+- The record. The sliding-window and compressed caches hold the V4.1 record
+  vLLM already writes for its NVIDIA kernels (kv_mxfp8: 528 bytes, all 512
+  dims as e4m3 with a UE8M0 scale per 32, RoPE dims included). The writers are
+  the shared ones: the C++ fused insert (kv_mxfp8=True; the image's build
+  takes 528-byte rows), the Triton compressed insert and gather.
+  _use_v41_mxfp8_kv_record() answers for ROCm from the switch.
+- The kernel (gfx1250_mla.py). A cache is handed to aiter as a data plane
+  [rows, 512] and a scale plane [rows, 16], two strided views of the record
+  bytes: the launcher takes row strides in bytes. The records of every block
+  sit on one lattice (its pitch the gcd of the block stride and the record;
+  the record itself with the V4.1 cache specs), and the layer's ragged slot
+  lists become row ids of it, converted once per list. The queries are
+  quantized to MXFP8 by a Triton kernel with mxfp8_e4m3_quantize's rounding.
+  Decode and prefill both go through the plumbing gfx950's aiter path has
+  (both caches in place, ragged lists), so prefill has no gather. The output
+  is bf16 without the inverse RoPE; the standalone pass rotates every row.
+
+Refused at startup: --monokernel (the gfx1250 step kernel reads the V4 records
+in place), any cache dtype but fp8, context parallelism, a KV connector that
+may load foreign KV, a head count that is not a multiple of 16, an aiter
+without the op. A cache whose block stride would put the records past int32
+row ids is refused on first use. The kernel masks no index, so the lists must
+hold no negative slot (vLLM's builders fill them exactly);
+VLLM_DSV41_GFX1250_MLA_AITER_CHECK=1 verifies that on the host, for
+validation runs.
+
+Numerics change with the switch: MXFP8 queries (bf16 today), keys with a scale
+per 32 dims and quantized RoPE dims (per 64 and bf16 RoPE dims today). Accuracy
+has to be measured again. With the switch off nothing changes.
+
+Tests (host): the refusals, the planes over contiguous, record-aligned and
+off-lattice block strides, the slot -> row arithmetic, the query quantization
+against mxfp8_e4m3_quantize, and the call into aiter against a host
+re-implementation of its launcher checks and its attention. The module's
+kernels and vLLM's V4.1 writers compile for gfx1250 (gfx1250_mla_compile.py).
+Nothing here has run on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../deepseek_v41/amd/gfx1250_mla_compile.py   |  53 +-
+ .../deepseek_v41/amd/test_gfx1250_mla.py      | 432 ++++++++++++++++
+ .../amd/test_gfx1250_mla_compile.py           |   2 +-
+ vllm/models/deepseek_v41/amd/gfx1250_mla.py   | 475 ++++++++++++++++++
+ vllm/models/deepseek_v41/amd/rocm.py          |  43 +-
+ vllm/models/deepseek_v41/attention.py         |   6 +
+ 6 files changed, 1004 insertions(+), 7 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_mla.py
+ create mode 100644 vllm/models/deepseek_v41/amd/gfx1250_mla.py
+
+diff --git a/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py b/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
+index 46726db..edec899 100644
+--- a/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
++++ b/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
+@@ -38,6 +38,11 @@ class _Gfx1250:
+ 
+ driver.set_active(_Gfx1250())
+ 
++from vllm.models.deepseek_v41.amd import gfx1250_mla  # noqa: E402
++from vllm.models.deepseek_v41.common.ops import (  # noqa: E402
++    cache_utils,
++    fused_compress_quant_cache,
++)
+ from vllm.triton_utils import HAS_TRITON  # noqa: E402
+ from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops  # noqa: E402
+ 
+@@ -48,9 +53,10 @@ bf16, f32, u8, i32, i64 = (
+     torch.int32,
+     torch.int64,
+ )
++fp8 = torch.float8_e4m3fn
+ HEADS, NOPE, ROPE, D = 64, 448, 64, 512
+ ROWS = 32  # decode rows of the launch (a runtime value)
+-V4_STRIDE = 64 * 576 + 64 * 8
++V4_STRIDE, V41_STRIDE = 64 * 576 + 64 * 8, 100 * 528
+ 
+ 
+ def _decode_partial(has_extra, splits):
+@@ -80,6 +86,43 @@ def _decode_reduce(fuse_inv_rope, splits):
+     )  # fmt: skip
+ 
+ 
++def _slots_to_rows():
++    gfx1250_mla._slots_to_rows_kernel.warmup(
++        i32, i32, ROWS * 512, 5, 31, 100, 1, BLOCK=1024, num_warps=1, grid=(16,)
++    )
++
++
++def _quantize_q():
++    gfx1250_mla._quantize_q_kernel.warmup(
++        bf16, fp8, u8, HEADS * D, D, HEADS,
++        BLOCK_H=gfx1250_mla._Q_BLOCK_H, D=D, num_warps=4, grid=(ROWS, HEADS // 16),
++    )  # fmt: skip
++
++
++def _insert_k_v41():
++    cache_utils._quantize_and_insert_k_mxfp8_kernel.warmup(
++        bf16, i64, u8, ROWS,
++        head_dim=D, scale_dim=16, quant_block=32, cache_block_size=32,
++        block_stride=V41_STRIDE, fp8_max=448.0, use_fnuz=False, grid=(ROWS,),
++    )  # fmt: skip
++
++
++def _gather_k_v41():
++    cache_utils._dequantize_and_gather_k_mxfp8_kernel.warmup(
++        bf16, 4096 * D, D, u8, i32, i32, 0, i32,
++        max_blocks_per_seq=128, head_dim=D, scale_dim=16, quant_block=32,
++        cache_block_size=32, block_stride=V41_STRIDE, use_fnuz=False, grid=(4, 128),
++    )  # fmt: skip
++
++
++def _compressed_insert_v41(ratio):
++    fused_compress_quant_cache._rope_quant_insert_mxfp8_kernel.warmup(
++        bf16, i64, f32, u8, i64,
++        COS_STRIDE=ROPE, CACHE_STRIDE=V41_STRIDE, CACHE_BLOCK=64 // ratio,
++        COMPRESS_RATIO=ratio, SANITIZE_CACHE_NANS=False, num_warps=4, grid=(ROWS,),
++    )  # fmt: skip
++
++
+ KERNELS = [
+     # VLLM_DSV41_GFX1250_MLA_SPLITK=1
+     ("decode partial, SWA + top-k, 2 splits", lambda: _decode_partial(True, 2)),
+@@ -87,6 +130,14 @@ KERNELS = [
+     ("decode reduce with the inverse RoPE", lambda: _decode_reduce(True, 2)),
+     ("decode reduce with the inverse RoPE, 8", lambda: _decode_reduce(True, 8)),
+     ("decode reduce without it", lambda: _decode_reduce(False, 1)),
++    # VLLM_DSV41_GFX1250_MLA_AITER=1: this module's kernels, and vLLM's
++    # writers of the V4.1 record, which gfx1250 has not run before
++    ("slots to rows", _slots_to_rows),
++    ("MXFP8 queries", _quantize_q),
++    ("V4.1 record insert (bf16 K)", _insert_k_v41),
++    ("V4.1 record gather to bf16", _gather_k_v41),
++    ("V4.1 compressed record insert, ratio 1", lambda: _compressed_insert_v41(1)),
++    ("V4.1 compressed record insert, ratio 2", lambda: _compressed_insert_v41(2)),
+ ]
+ 
+ 
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_mla.py b/tests/models/deepseek_v41/amd/test_gfx1250_mla.py
+new file mode 100644
+index 0000000..0df29a5
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_mla.py
+@@ -0,0 +1,432 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek-V4.1 sparse MLA on gfx1250: the switches, the refusals, the planes
++aiter's OPUS kernel reads the V4.1 KV records through and the MXFP8 query
++arithmetic. Host only: the kernels themselves run in the GPU check."""
++
++import types
++
++import pytest
++import torch
++
++from vllm.models.deepseek_v41.amd import gfx1250_mla as g
++
++_ENV = (g.ENV, g.ENV_CHECK)
++
++
++@pytest.fixture(autouse=True)
++def _clean_env(monkeypatch):
++    for name in _ENV:
++        monkeypatch.delenv(name, raising=False)
++
++
++# ---- the switch --------------------------------------------------------------
++
++
++def test_it_is_off_by_default():
++    assert not g.requested() and not g.enabled()
++
++
++def test_the_record_switch_needs_gfx1250(monkeypatch):
++    monkeypatch.setenv(g.ENV, "1")
++    monkeypatch.setattr(g, "_on_gfx1250", lambda: False)
++    assert g.requested() and not g.enabled()
++    monkeypatch.setattr(g, "_on_gfx1250", lambda: True)
++    assert g.enabled()
++
++
++# ---- refusals ---------------------------------------------------------------
++
++_OK = dict(
++    monokernel=False,
++    kv_cache_dtype="fp8_ds_mla",
++    head_dim=512,
++    num_heads=64,
++    pcp_size=1,
++    dcp_size=1,
++    foreign_kv_writer=False,
++    aiter_error=None,
++)
++
++
++def test_the_dep8_deployment_is_served():
++    assert g.refusals(**_OK) == []
++    assert g.refusals(**{**_OK, "num_heads": 16}) == []
++
++
++@pytest.mark.parametrize(
++    "change, word",
++    [
++        ({"monokernel": True}, "--monokernel"),
++        ({"kv_cache_dtype": "fp8_e4m3"}, "fp8_e4m3"),
++        ({"kv_cache_dtype": "nvfp4_ds_mla"}, "nvfp4_ds_mla"),
++        ({"head_dim": 576}, "head_dim"),
++        ({"num_heads": 8}, "heads"),
++        ({"pcp_size": 2}, "context parallelism"),
++        ({"dcp_size": 2}, "context parallelism"),
++        ({"foreign_kv_writer": True}, "connector"),
++        ({"aiter_error": "ImportError: no"}, "aiter"),
++    ],
++)
++def test_what_cannot_be_served_is_refused(change, word):
++    why = g.refusals(**{**_OK, **change})
++    assert len(why) == 1 and word in why[0]
++
++
++def _layer(**kw):
++    base = dict(kv_cache_dtype="fp8_ds_mla", head_dim=512, n_local_heads=64)
++    return types.SimpleNamespace(**{**base, "kv_mxfp8": True, **kw})
++
++
++def _config(monokernel=False, pcp=1, dcp=1):
++    return types.SimpleNamespace(
++        kernel_config=types.SimpleNamespace(monokernel=monokernel),
++        parallel_config=types.SimpleNamespace(
++            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
++        ),
++    )
++
++
++def test_check_config_raises_with_monokernel(monkeypatch):
++    monkeypatch.setattr(g, "_aiter_error", lambda: None)
++    g.check_config(_config(), _layer(), False)
++    with pytest.raises(ValueError, match="--monokernel"):
++        g.check_config(_config(monokernel=True), _layer(), False)
++    with pytest.raises(ValueError, match="connector"):
++        g.check_config(_config(), _layer(), True)
++
++
++# ---- the planes -------------------------------------------------------------
++
++
++def test_plane_geometry_of_contiguous_blocks():
++    assert g.plane_geometry(10, 32, 32 * 528) == (528, 32, 1, 10 * 32)
++
++
++def test_plane_geometry_of_blocks_holding_whole_records():
++    # a physical block of 100 records, this cache's 32 of them at its start
++    stride, block_rows, record_rows, rows = g.plane_geometry(7, 32, 100 * 528)
++    assert (stride, block_rows, record_rows) == (528, 100, 1)
++    assert rows == 6 * 100 + 32
++
++
++def test_plane_geometry_of_blocks_off_the_record_lattice():
++    # 528 = 16 * 33; a 512-aligned stride shares only the 16 with it
++    stride, block_rows, record_rows, rows = g.plane_geometry(3, 32, 17408)
++    assert stride == 16 and block_rows == 17408 // 16 and record_rows == 33
++    assert rows == 2 * block_rows + 31 * 33 + 1
++
++
++def test_plane_geometry_refusals():
++    with pytest.raises(ValueError, match="power of two"):
++        g.plane_geometry(4, 48, 48 * 528)
++    with pytest.raises(ValueError, match="under"):
++        g.plane_geometry(4, 32, 31 * 528)
++    with pytest.raises(ValueError, match="lattice"):
++        g.plane_geometry(4, 32, 32 * 528 + 8)
++    with pytest.raises(ValueError, match="int32"):
++        # 16-byte rows over a 200 GiB cache
++        g.plane_geometry(200 * 2**30 // 17408, 32, 17408)
++    # the same cache on whole records fits
++    g.plane_geometry(200 * 2**30 // (33 * 528), 32, 33 * 528)
++
++
++def _cache(num_blocks, block_size, block_stride, page_offset, seed=0):
++    """A layer's cache as vLLM binds it: its page of every physical block."""
++    gen = torch.Generator().manual_seed(seed)
++    buf = torch.randint(
++        0, 256, (num_blocks * block_stride,), dtype=torch.uint8, generator=gen
++    )
++    cache = torch.as_strided(
++        buf,
++        (num_blocks, block_size, g.RECORD),
++        (block_stride, g.RECORD, 1),
++        page_offset,
++    )
++    return buf, cache
++
++
++@pytest.mark.parametrize(
++    "block_size, block_stride, page_offset",
++    [
++        (32, 32 * 528, 0),  # contiguous
++        (32, 100 * 528, 40 * 528),  # whole records, the page inside the block
++        (16, 17408, 512),  # off the record lattice
++    ],
++)
++def test_planes_address_every_record(block_size, block_stride, page_offset):
++    num_blocks = 5
++    _, cache = _cache(num_blocks, block_size, block_stride, page_offset)
++    p = g.Planes(cache)
++    slots = torch.arange(num_blocks * block_size, dtype=torch.int32)
++    rows = g.slots_to_rows_reference(slots, p).long()
++    assert int(rows.max()) < p.rows and torch.unique(rows).numel() == rows.numel()
++    records = cache.reshape(-1, g.RECORD)
++    assert torch.equal(p.data.view(torch.uint8)[rows], records[:, : g.HEAD_DIM])
++    assert torch.equal(p.scale[rows], records[:, g.HEAD_DIM :])
++    assert p.data.dtype == torch.float8_e4m3fn and p.scale.dtype == torch.uint8
++    assert p.data.shape == (p.rows, 512) and p.scale.shape == (p.rows, 16)
++    # the layout aiter's launcher checks: unit inner stride, a row stride of
++    # whole 16-byte (data) and 4-byte (scale) lanes
++    assert p.data.stride(1) == 1 and p.data.stride(0) % g.DATA_ALIGN == 0
++    assert p.scale.stride(1) == 1 and p.scale.stride(0) % g.SCALE_ALIGN == 0
++
++
++def test_planes_are_views_and_cached_by_cache():
++    buf, cache = _cache(3, 32, 40 * 528, 528)
++    p = g.planes(cache)
++    assert g.planes(cache) is p
++    buf.zero_()
++    assert int(p.data.view(torch.uint8).sum()) == 0 and int(p.scale.sum()) == 0
++    _, other = _cache(3, 32, 40 * 528, 528)
++    assert g.planes(other) is not p
++
++
++def test_planes_refuse_other_records():
++    with pytest.raises(ValueError, match="V4.1 cache"):
++        g.Planes(torch.zeros((2, 32, 584), dtype=torch.uint8))
++    with pytest.raises(ValueError, match="V4.1 cache"):
++        g.Planes(torch.zeros((2, 32, 528), dtype=torch.float8_e4m3fn))
++
++
++def test_a_slot_is_its_row_on_contiguous_blocks():
++    _, cache = _cache(4, 32, 32 * 528, 0)
++    slots = torch.tensor([0, 5, 127], dtype=torch.int32)
++    assert g.slots_to_rows(slots, g.planes(cache)) is slots
++
++
++def test_negative_slots_stay_negative():
++    _, cache = _cache(4, 32, 100 * 528, 0)
++    slots = torch.tensor([33, -1, 2], dtype=torch.int32)
++    rows = g.slots_to_rows_reference(slots, g.planes(cache))
++    assert rows.tolist() == [100 + 1, -1, 2]
++
++
++# ---- MXFP8 queries and records ----------------------------------------------
++
++
++def test_query_quantization_matches_vllms_mxfp8():
++    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
++
++    gen = torch.Generator().manual_seed(1)
++    q = (torch.randn((3, 4, 512), generator=gen) * 3).to(torch.bfloat16)
++    q[0, 0, :32] = 0  # an all-zero block
++    q[1, 2, 40] = 300.0  # a block with one large value
++    scaled, bits = g.quantize_q_reference(q)
++    assert bits.shape == (3, 4, 16) and bits.dtype == torch.uint8
++    assert float(scaled.abs().max()) <= 448.0
++    # every block uses the top binade of e4m3 unless it is zero
++    amax = scaled.reshape(3, 4, 16, 32).abs().amax(-1)
++    assert bool(((amax > 224.0) | (amax == 0)).all())
++    data = scaled.to(torch.float8_e4m3fn)
++    back = data.to(torch.float32) * torch.exp2(
++        bits.float() - 127.0
++    ).repeat_interleave(32, dim=-1)
++    err = (back - q.float()).abs()
++    # e4m3 rounds within 1/14 of the block's largest value (half a step of 32 at 224)
++    bound = q.float().reshape(3, 4, 16, 32).abs().amax(-1).repeat_interleave(32, -1)
++    assert bool((err <= bound / 8 + 1e-6).all())
++    ref_data, ref_scale = mxfp8_utils._mxfp8_e4m3_quantize_torch(
++        q.reshape(-1, 512).float()
++    )
++    assert torch.equal(ref_scale.reshape(3, 4, 16).view(torch.uint8), bits)
++    assert torch.equal(
++        ref_data.reshape(3, 4, 512).view(torch.uint8), data.view(torch.uint8)
++    )
++
++
++def test_records_dequantize_to_their_rows():
++    gen = torch.Generator().manual_seed(2)
++    k = (torch.randn((6, 512), generator=gen) * 2).to(torch.bfloat16)
++    scaled, bits = g.quantize_q_reference(k)
++    records = torch.cat(
++        (scaled.to(torch.float8_e4m3fn).view(torch.uint8), bits), dim=-1
++    )
++    assert records.shape == (6, g.RECORD)
++    back = g.dequantize_records(records)
++    bound = k.float().reshape(6, 16, 32).abs().amax(-1).repeat_interleave(32, -1)
++    assert bool(((back - k.float()).abs() <= bound / 8 + 1e-6).all())
++
++
++# ---- the call into aiter ----------------------------------------------------
++
++
++def _launcher_checks(
++    q, q_scale, unified_kv, unified_kv_scale, idx_p, ptr_p, kv, kv_scale, idx_e, ptr_e,
++    sink, out,
++):  # fmt: skip
++    """What aiter's launcher checks of its arguments (v41_prefill_kargs in
++    csrc/kernels/mla/opus_mla_prefill_fwd.cu of aiter 0.1.31.post1)."""
++    fp8 = torch.float8_e4m3fn
++    n, h, d = q.shape
++    assert q.dtype == fp8 and d == 512
++    assert q_scale.dtype == torch.uint8 and q_scale.shape == (n, h, 16)
++    assert unified_kv.dtype == fp8 and kv.dtype == fp8
++    assert unified_kv_scale.dtype == torch.uint8 and kv_scale.dtype == torch.uint8
++    assert unified_kv.ndim == kv.ndim == 2
++    assert unified_kv.shape[1] == kv.shape[1] == 512
++    assert unified_kv_scale.shape == (unified_kv.shape[0], 16)
++    assert kv_scale.shape == (kv.shape[0], 16)
++    assert out.dtype == torch.bfloat16 and out.shape == (n, h, 512)
++    for t in (idx_p, ptr_p, idx_e, ptr_e):
++        assert t.dtype == torch.int32 and t.ndim == 1 and t.is_contiguous()
++    assert ptr_p.numel() == ptr_e.numel() == n + 1
++    assert sink.dtype == torch.float32 and sink.shape == (h,) and sink.is_contiguous()
++    for t in (q, q_scale, out, unified_kv, unified_kv_scale, kv, kv_scale):
++        assert t.stride(-1) == 1
++    for t, lane in (
++        (q, 16), (out, 16), (unified_kv, 16), (kv, 16),
++        (q_scale, 4), (unified_kv_scale, 4), (kv_scale, 4),
++    ):  # fmt: skip
++        assert all(st * t.element_size() % lane == 0 for st in t.stride()[:-1])
++
++
++def _dequant(data, scale):
++    return data.to(torch.float32) * torch.exp2(
++        scale.to(torch.float32) - 127.0
++    ).repeat_interleave(32, dim=-1)
++
++
++def _attend(qf, keys, sink, scale):
++    logits = qf @ keys.T * scale  # [H, K]
++    m = torch.maximum(logits.amax(-1), sink) if keys.shape[0] else sink
++    w = torch.exp(logits - m[:, None])
++    return (w @ keys) / (w.sum(-1) + torch.exp(sink - m))[:, None]
++
++
++def _fake_v41(calls):
++    """aiter's mla_sparse_prefill_v41 on the host: the launcher's checks, then
++    the attention its doc describes, reading rows as the kernel addresses them."""
++
++    def run(
++        q, q_scale, unified_kv, unified_kv_scale, idx_p, ptr_p, kv, kv_scale, idx_e,
++        ptr_e, sink, softmax_scale, out=None, num_kv_splits=None, backend=None,
++    ):  # fmt: skip
++        _launcher_checks(
++            q, q_scale, unified_kv, unified_kv_scale, idx_p, ptr_p, kv, kv_scale,
++            idx_e, ptr_e, sink, out,
++        )  # fmt: skip
++        calls.append((unified_kv.shape[0], kv.shape[0], int(ptr_p[-1]), int(ptr_e[-1])))
++        qf = _dequant(q, q_scale)
++        for t in range(q.shape[0]):
++            rows_p = idx_p[ptr_p[t] : ptr_p[t + 1]].long()
++            rows_e = idx_e[ptr_e[t] : ptr_e[t + 1]].long()
++            assert rows_p.numel() == 0 or 0 <= int(rows_p.min())
++            assert rows_p.numel() == 0 or int(rows_p.max()) < unified_kv.shape[0]
++            assert 0 <= int(rows_e.min()) and int(rows_e.max()) < kv.shape[0]
++            keys = torch.cat(
++                (
++                    _dequant(unified_kv[rows_p], unified_kv_scale[rows_p]),
++                    _dequant(kv[rows_e], kv_scale[rows_e]),
++                )
++            )
++            out[t] = _attend(qf[t], keys, sink, softmax_scale).to(out.dtype)
++        return out
++
++    return run
++
++
++def _write_records(cache, rows_bf16):
++    """Records of `rows_bf16` [slots, 512] at every slot of `cache`."""
++    scaled, bits = g.quantize_q_reference(rows_bf16)
++    rec = torch.cat((scaled.to(torch.float8_e4m3fn).view(torch.uint8), bits), dim=-1)
++    cache.copy_(rec.reshape(cache.shape))
++
++
++@pytest.fixture
++def host_kernels(monkeypatch):
++    """The module's two Triton kernels as their torch references, and aiter's
++    op as `_fake_v41`."""
++    import sys
++
++    calls = []
++    fake = types.ModuleType("aiter.ops.mla_sparse_prefill")
++    fake.mla_sparse_prefill_v41 = _fake_v41(calls)
++    for name in ("aiter", "aiter.ops"):
++        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setitem(sys.modules, "aiter.ops.mla_sparse_prefill", fake)
++
++    def quantize_q(q):
++        scaled, bits = g.quantize_q_reference(q)
++        return scaled.to(torch.float8_e4m3fn).contiguous(), bits.contiguous()
++
++    monkeypatch.setattr(g, "quantize_q", quantize_q)
++    monkeypatch.setattr(g, "_launch_slots_to_rows", g.slots_to_rows_reference)
++    return calls
++
++
++def _ragged(gen, num, width, slots, lens=None):
++    dense = torch.randint(0, slots, (num, width), generator=gen, dtype=torch.int32)
++    if lens is None:
++        lens = torch.randint(1, width + 1, (num,), generator=gen)
++    live = torch.arange(width)[None] < lens[:, None]
++    indptr = torch.zeros(num + 1, dtype=torch.int32)
++    indptr[1:] = torch.cumsum(lens, 0)
++    return dense, lens, dense[live].contiguous(), indptr
++
++
++@pytest.mark.parametrize("with_compressed", [True, False])
++def test_sparse_mla_hands_aiter_the_layers_keys(
++    host_kernels, monkeypatch, with_compressed
++):
++    monkeypatch.setenv(g.ENV_CHECK, "1")
++    gen = torch.Generator().manual_seed(3)
++    heads, tokens, bs = 16, 5, 16
++    stride = (bs + bs + 3) * g.RECORD  # two pages and three other records
++    buf = torch.zeros(6 * stride, dtype=torch.uint8)
++    swa_cache = torch.as_strided(buf, (6, bs, g.RECORD), (stride, g.RECORD, 1), 0)
++    comp_cache = torch.as_strided(
++        buf, (6, bs, g.RECORD), (stride, g.RECORD, 1), bs * g.RECORD
++    )
++    k_swa = torch.randn((6 * bs, 512), generator=gen).to(torch.bfloat16)
++    k_comp = torch.randn((6 * bs, 512), generator=gen).to(torch.bfloat16)
++    _write_records(swa_cache, k_swa)
++    _write_records(comp_cache, k_comp)
++    q = torch.randn((tokens, heads, 512), generator=gen).to(torch.bfloat16)
++    sink = torch.randn((heads,), generator=gen)
++    swa, swa_len, swa_flat, swa_ptr = _ragged(gen, tokens, 8, 6 * bs)
++    lens = torch.tensor([0, 12, 3, 12, 1])  # a token without compressed keys
++    topk, topk_len, topk_flat, topk_ptr = _ragged(gen, tokens, 12, 6 * bs, lens)
++    out = torch.zeros((tokens, heads, 512), dtype=torch.bfloat16)
++    scale = 512**-0.5
++    g.sparse_mla(
++        q,
++        out,
++        swa_cache,
++        swa_flat,
++        swa_ptr,
++        comp_cache if with_compressed else None,
++        topk_flat if with_compressed else None,
++        topk_ptr if with_compressed else None,
++        sink,
++        scale,
++    )
++    nnz_p, nnz_e = host_kernels[0][2:]
++    assert nnz_e == int(swa_len.sum())
++    assert nnz_p == (int(topk_len.sum()) if with_compressed else 0)
++    # the same attention from the rows themselves, by slot
++    qs, qb = g.quantize_q_reference(q)
++    qf = _dequant(qs.to(torch.float8_e4m3fn), qb)
++    ks = g.dequantize_records(swa_cache.reshape(-1, g.RECORD))
++    kc = g.dequantize_records(comp_cache.reshape(-1, g.RECORD))
++    for t in range(tokens):
++        keys = ks[swa[t, : swa_len[t]].long()]
++        if with_compressed:
++            keys = torch.cat((kc[topk[t, : topk_len[t]].long()], keys))
++        want = _attend(qf[t], keys, sink, scale).to(torch.bfloat16)
++        assert torch.equal(out[t], want), t
++
++
++def test_the_check_mode_finds_a_slot_out_of_range(host_kernels, monkeypatch):
++    monkeypatch.setenv(g.ENV_CHECK, "1")
++    stride = 40 * g.RECORD
++    buf = torch.zeros(4 * stride, dtype=torch.uint8)
++    cache = torch.as_strided(buf, (4, 32, g.RECORD), (stride, g.RECORD, 1), 0)
++    q = torch.zeros((1, 16, 512), dtype=torch.bfloat16)
++    out = torch.zeros_like(q)
++    slots = torch.tensor([3, -1, 7], dtype=torch.int32)
++    indptr = torch.tensor([0, 3], dtype=torch.int32)
++    with pytest.raises(RuntimeError, match="1 of 3 sliding-window row ids"):
++        g.sparse_mla(
++            q, out, cache, slots, indptr, None, None, None, torch.zeros(16), 1.0
++        )
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py b/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
+index 65093e2..e913f00 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
+@@ -19,4 +19,4 @@ def test_kernels_compile_for_gfx1250():
+     if done.returncode == 2:
+         pytest.skip(done.stdout.strip().splitlines()[-1])
+     assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-6000:]
+-    assert "5 of 5 kernels compiled for gfx1250" in done.stdout
++    assert "11 of 11 kernels compiled for gfx1250" in done.stdout
+diff --git a/vllm/models/deepseek_v41/amd/gfx1250_mla.py b/vllm/models/deepseek_v41/amd/gfx1250_mla.py
+new file mode 100644
+index 0000000..82fcd36
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/gfx1250_mla.py
+@@ -0,0 +1,475 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek-V4.1 sparse MLA on gfx1250 through aiter's OPUS kernel.
++
++`VLLM_DSV41_GFX1250_MLA_AITER=1` (off by default) changes two things together:
++
++- The KV record. The sliding-window and compressed caches hold the V4.1
++  record (528 bytes a token: all 512 dims as e4m3, RoPE dims included, then a
++  UE8M0 scale per 32 dims) in place of the V4 one (584 bytes: 448 e4m3 dims
++  with a scale per 64, 64 bf16 RoPE dims). vLLM already writes this record for
++  its NVIDIA kernels; the writers are shared (`kv_mxfp8`).
++- The attention kernel. Decode and prefill both run aiter's
++  `mla_sparse_prefill_v41` (`opus_mla_v41_prefill_a8w8_gfx1250`, a prebuilt
++  code object) on MXFP8 queries, reading both caches in place: a cache is
++  handed over as a data plane `[rows, 512]` and a scale plane `[rows, 16]`,
++  two strided views of the record bytes, and the kernel's CSR lists hold row
++  ids of those views. The output is bf16 without the inverse RoPE, which the
++  layer applies afterwards as it does today.
++
++The gfx1250 step kernel (`--monokernel`) reads the V4 records in place, so the
++two are refused together; so are the cache dtypes and deployments this path
++does not serve (`check_config`).
++"""
++
++import math
++import os
++import weakref
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++ENV = "VLLM_DSV41_GFX1250_MLA_AITER"
++# Verify on the host that every row id handed to the kernel is in range, which
++# syncs: for validation runs only.
++ENV_CHECK = "VLLM_DSV41_GFX1250_MLA_AITER_CHECK"
++
++RECORD = 528  # a V4.1 record: HEAD_DIM e4m3 bytes, then SCALES UE8M0 bytes
++HEAD_DIM = 512
++SCALES = HEAD_DIM // 32
++# The kernel moves data rows 16 bytes and scale rows 4 bytes a lane.
++DATA_ALIGN = 16
++SCALE_ALIGN = 4
++MAX_ROWS = 2**31 - 1
++
++
++def requested() -> bool:
++    return os.environ.get(ENV, "0") == "1"
++
++
++def _on_gfx1250() -> bool:
++    from vllm.platforms.rocm import on_gfx1250
++
++    return on_gfx1250()
++
++
++def enabled() -> bool:
++    """Whether this process runs the V4.1 records and the OPUS kernel."""
++    if not requested():
++        return False
++    if not _on_gfx1250():
++        logger.warning_once("%s is set, but this is not gfx1250; ignoring it.", ENV)
++        return False
++    return True
++
++
++def refusals(
++    *,
++    monokernel: bool,
++    kv_cache_dtype: str,
++    head_dim: int,
++    num_heads: int,
++    pcp_size: int,
++    dcp_size: int,
++    foreign_kv_writer: bool,
++    aiter_error: str | None,
++) -> list[str]:
++    """Why this deployment cannot run the OPUS path (empty: it can)."""
++    why = []
++    if monokernel:
++        why.append(
++            "--monokernel (the gfx1250 step kernel reads the 584-byte V4 KV "
++            "records in place)"
++        )
++    if kv_cache_dtype != "fp8_ds_mla":
++        why.append(
++            f"--kv-cache-dtype {kv_cache_dtype} (the kernel reads MXFP8 "
++            "records: use fp8)"
++        )
++    if head_dim != HEAD_DIM:
++        why.append(f"head_dim {head_dim} (the kernel is built for {HEAD_DIM})")
++    if num_heads % 16:
++        why.append(
++            f"{num_heads} attention heads a rank (the kernel's workgroups take "
++            "16 heads; only multiples of 16 are validated)"
++        )
++    if pcp_size > 1 or dcp_size > 1:
++        why.append("context parallelism (not wired on this path)")
++    if foreign_kv_writer:
++        why.append(
++            "a KV connector that may load KV another writer produced (the "
++            "kernel does not scrub NaNs, and the records differ)"
++        )
++    if aiter_error is not None:
++        why.append(f"this aiter (mla_sparse_prefill_v41: {aiter_error})")
++    return why
++
++
++def _aiter_error() -> str | None:
++    try:
++        from aiter.ops.mla_sparse_prefill import (  # noqa: F401
++            mla_sparse_prefill_v41,
++        )
++    except Exception as e:  # ImportError, or aiter's own arch probe
++        return f"{type(e).__name__}: {e}"
++    return None
++
++
++def check_config(vllm_config: Any, layer: Any, foreign_kv_writer: bool) -> None:
++    """Refuse at startup what the OPUS path cannot serve."""
++    parallel = vllm_config.parallel_config
++    why = refusals(
++        monokernel=bool(getattr(vllm_config.kernel_config, "monokernel", False)),
++        kv_cache_dtype=str(layer.kv_cache_dtype),
++        head_dim=int(layer.head_dim),
++        num_heads=int(layer.n_local_heads),
++        pcp_size=int(parallel.prefill_context_parallel_size),
++        dcp_size=int(parallel.decode_context_parallel_size),
++        foreign_kv_writer=foreign_kv_writer,
++        aiter_error=_aiter_error(),
++    )
++    if why:
++        raise ValueError(f"{ENV}=1 does not support: " + "; ".join(why))
++    assert layer.kv_mxfp8, "the layer must write the V4.1 records"
++    logger.info_once(
++        "DeepSeek-V4.1 sparse MLA on gfx1250: aiter OPUS mla_sparse_prefill_v41 "
++        "on MXFP8 queries and V4.1 KV records (528 B), decode and prefill (%s=1)",
++        ENV,
++    )
++
++
++# ---------------------------------------------------------------------------
++# A cache as the kernel's planes
++# ---------------------------------------------------------------------------
++
++
++def plane_geometry(
++    num_blocks: int, block_size: int, block_stride: int
++) -> tuple[int, int, int, int]:
++    """`(row_stride, block_rows, record_rows, rows)` of a cache
++    `[num_blocks, block_size, RECORD]` uint8 whose blocks are `block_stride`
++    bytes apart.
++
++    The kernel addresses row `r` at `base + r * row_stride`, so the records of
++    every block have to sit on one lattice: its pitch is the gcd of the block
++    stride and the record (the record itself where blocks hold whole records,
++    which the V4.1 cache specs ask for). Record `slot` is then row
++    `(slot // block_size) * block_rows + (slot % block_size) * record_rows`.
++    """
++    if block_size <= 0 or block_size & (block_size - 1):
++        raise ValueError(f"block size {block_size} must be a power of two")
++    if block_stride < block_size * RECORD:
++        raise ValueError(
++            f"block stride {block_stride} is under {block_size} records of {RECORD} B"
++        )
++    row_stride = math.gcd(block_stride, RECORD)
++    if row_stride % DATA_ALIGN:
++        raise ValueError(
++            f"block stride {block_stride} puts the records on a {row_stride}-byte "
++            f"lattice; the kernel needs a multiple of {DATA_ALIGN}"
++        )
++    block_rows = block_stride // row_stride
++    record_rows = RECORD // row_stride
++    rows = (num_blocks - 1) * block_rows + (block_size - 1) * record_rows + 1
++    if rows > MAX_ROWS:
++        raise ValueError(
++            f"a cache of {num_blocks} blocks {block_stride} B apart spans {rows} "
++            f"rows of {row_stride} B, past the kernel's int32 row ids; the block "
++            f"stride must be a multiple of {RECORD} (it is not: the V4.1 cache "
++            "specs did not reach the KV cache layout)"
++        )
++    return row_stride, block_rows, record_rows, rows
++
++
++class Planes:
++    """A cache's data and scale planes, and its slot -> row arithmetic."""
++
++    __slots__ = ("data", "scale", "block_size", "block_rows", "record_rows", "rows")
++
++    def __init__(self, cache: torch.Tensor) -> None:
++        if (
++            cache.dtype != torch.uint8
++            or cache.ndim != 3
++            or cache.shape[-1] != RECORD
++            or cache.stride(2) != 1
++            or cache.stride(1) != RECORD
++        ):
++            raise ValueError(
++                f"expected a V4.1 cache [blocks, block, {RECORD}] uint8 of "
++                f"contiguous records, got {tuple(cache.shape)} {cache.dtype} "
++                f"strides {cache.stride()}"
++            )
++        num_blocks, block_size, _ = cache.shape
++        row_stride, self.block_rows, self.record_rows, self.rows = plane_geometry(
++            num_blocks, block_size, cache.stride(0)
++        )
++        self.block_size = block_size
++        offset = cache.storage_offset()
++        self.data = torch.as_strided(
++            cache.view(torch.float8_e4m3fn),
++            (self.rows, HEAD_DIM),
++            (row_stride, 1),
++            offset,
++        )
++        self.scale = torch.as_strided(
++            cache, (self.rows, SCALES), (row_stride, 1), offset + HEAD_DIM
++        )
++        if cache.is_cuda and cache.data_ptr() % DATA_ALIGN:
++            raise ValueError(
++                f"the cache starts at {cache.data_ptr():#x}; the kernel needs "
++                f"{DATA_ALIGN}-byte aligned records"
++            )
++
++
++# id(cache) -> (weakref to the cache, its planes). A layer's cache tensor is
++# bound once, so this is one entry a cache.
++_PLANES: dict[int, tuple[weakref.ref, Planes]] = {}
++
++
++def planes(cache: torch.Tensor) -> Planes:
++    key = id(cache)
++    entry = _PLANES.get(key)
++    if entry is not None and entry[0]() is cache:
++        return entry[1]
++    built = Planes(cache)
++    _PLANES[key] = (weakref.ref(cache, lambda _, k=key: _PLANES.pop(k, None)), built)
++    return built
++
++
++@triton.jit
++def _slots_to_rows_kernel(
++    slots_ptr,
++    rows_ptr,
++    num_entries,
++    block_shift,
++    block_mask,
++    block_rows,
++    record_rows,
++    BLOCK: tl.constexpr,
++):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offsets < num_entries
++    slots = tl.load(slots_ptr + offsets, mask=mask, other=0)
++    rows = (slots >> block_shift) * block_rows + (slots & block_mask) * record_rows
++    # A negative slot stays negative, for the check mode to find: the kernel
++    # masks nothing, and its lists must not hold one.
++    tl.store(rows_ptr + offsets, tl.where(slots < 0, -1, rows), mask=mask)
++
++
++def slots_to_rows_reference(slots: torch.Tensor, p: Planes) -> torch.Tensor:
++    """`_slots_to_rows_kernel` in torch, for the host tests and the check."""
++    slots = slots.to(torch.int64)
++    rows = (slots // p.block_size) * p.block_rows + (
++        slots % p.block_size
++    ) * p.record_rows
++    return torch.where(slots < 0, torch.full_like(rows, -1), rows).to(torch.int32)
++
++
++# id(slots) -> (weakref to slots, the planes' arithmetic, rows). The layers of
++# a step that share a ragged list (one per index source and compress ratio, one
++# per sliding-window group) convert it once; a list is a new tensor every step.
++_ROWS: dict[int, tuple[weakref.ref, tuple[int, int, int], torch.Tensor]] = {}
++
++
++def slots_to_rows(slots: torch.Tensor, p: Planes) -> torch.Tensor:
++    """Row ids of `p`'s planes for the ragged list of slot ids `slots`."""
++    arith = (p.block_size, p.block_rows, p.record_rows)
++    if arith == (p.block_size, p.block_size, 1):
++        return slots  # blocks are contiguous records: a slot is its row
++    key = id(slots)
++    entry = _ROWS.get(key)
++    if entry is not None and entry[0]() is slots and entry[1] == arith:
++        return entry[2]
++    assert slots.dtype == torch.int32 and slots.ndim == 1 and slots.is_contiguous()
++    rows = _launch_slots_to_rows(slots, p)
++    _ROWS[key] = (weakref.ref(slots, lambda _, k=key: _ROWS.pop(k, None)), arith, rows)
++    return rows
++
++
++def _launch_slots_to_rows(slots: torch.Tensor, p: Planes) -> torch.Tensor:
++    rows = torch.empty_like(slots)
++    n = slots.numel()
++    if n > 0:
++        block = 1024
++        _slots_to_rows_kernel[(triton.cdiv(n, block),)](
++            slots,
++            rows,
++            n,
++            p.block_size.bit_length() - 1,
++            p.block_size - 1,
++            p.block_rows,
++            p.record_rows,
++            BLOCK=block,
++            num_warps=1,
++        )
++    return rows
++
++
++# ---------------------------------------------------------------------------
++# MXFP8 queries
++# ---------------------------------------------------------------------------
++
++_Q_BLOCK_H = 16
++
++
++@triton.jit
++def _quantize_q_kernel(
++    q_ptr,  # [T, H, D] bf16
++    data_ptr,  # [T, H, D] e4m3
++    scale_ptr,  # [T, H, D // 32] uint8 (E8M0)
++    q_stride0,
++    q_stride1,
++    num_heads,
++    BLOCK_H: tl.constexpr,
++    D: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
++    head_mask = heads < num_heads
++    lanes = tl.arange(0, D)
++    x = tl.load(
++        q_ptr + token * q_stride0 + heads[:, None] * q_stride1 + lanes[None, :],
++        mask=head_mask[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    # One scale per 32 lanes, with the rounding of mxfp8_e4m3_quantize (the
++    # decode reduce's MXFP8 epilogue uses the same two steps).
++    blocks = tl.reshape(x, (BLOCK_H, D // 32, 32))
++    amax = tl.maximum(tl.max(tl.abs(blocks), axis=2), 1.1754943508222875e-38)
++    bits = tl.minimum(tl.maximum(tl.ceil(tl.log2(amax / 448.0)) + 127.0, 0.0), 254.0)
++    xq = tl.reshape(blocks * tl.exp2(127.0 - bits)[:, :, None], (BLOCK_H, D))
++    row = token * num_heads + heads
++    tl.store(
++        data_ptr + row[:, None] * D + lanes[None, :],
++        xq.to(data_ptr.dtype.element_ty),
++        mask=head_mask[:, None],
++    )
++    scale_lanes = tl.arange(0, D // 32)
++    tl.store(
++        scale_ptr + row[:, None] * (D // 32) + scale_lanes[None, :],
++        bits.to(tl.uint8),
++        mask=head_mask[:, None],
++    )
++
++
++def quantize_q(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """`q` [T, H, 512] bf16 as MXFP8: e4m3 values and `[T, H, 16]` E8M0 scales."""
++    assert q.ndim == 3 and q.shape[2] == HEAD_DIM and q.stride(2) == 1, q.shape
++    assert q.dtype == torch.bfloat16, q.dtype
++    num_tokens, num_heads, _ = q.shape
++    data = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
++    scale = torch.empty(
++        (num_tokens, num_heads, SCALES), dtype=torch.uint8, device=q.device
++    )
++    if num_tokens > 0:
++        _quantize_q_kernel[(num_tokens, triton.cdiv(num_heads, _Q_BLOCK_H))](
++            q,
++            data,
++            scale,
++            q.stride(0),
++            q.stride(1),
++            num_heads,
++            BLOCK_H=_Q_BLOCK_H,
++            D=HEAD_DIM,
++            num_warps=4,
++        )
++    return data, scale
++
++
++def quantize_q_reference(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """`_quantize_q_kernel` in torch: `(scaled fp32 values, E8M0 codes)`; the
++    kernel's e4m3 bytes are these values rounded to e4m3."""
++    x = q.to(torch.float32).reshape(*q.shape[:-1], SCALES, 32)
++    amax = x.abs().amax(dim=-1).clamp_min(1.1754943508222875e-38)
++    bits = (torch.ceil(torch.log2(amax / 448.0)) + 127.0).clamp(0.0, 254.0)
++    scaled = x * torch.exp2(127.0 - bits)[..., None]
++    return scaled.reshape(q.shape), bits.to(torch.uint8)
++
++
++def dequantize_records(records: torch.Tensor) -> torch.Tensor:
++    """V4.1 records `[..., 528]` uint8 as fp32 rows `[..., 512]` (host tests
++    and the GPU check)."""
++    data = records[..., :HEAD_DIM].contiguous().view(torch.float8_e4m3fn)
++    code = records[..., HEAD_DIM:].to(torch.float32)
++    scale = torch.exp2(code - 127.0).repeat_interleave(32, dim=-1)
++    return data.to(torch.float32) * scale
++
++
++# ---------------------------------------------------------------------------
++# The attention call
++# ---------------------------------------------------------------------------
++
++
++def _check_rows(name: str, rows: torch.Tensor, indptr: torch.Tensor, p: Planes) -> None:
++    if rows.is_cuda and torch.cuda.is_current_stream_capturing():
++        return  # no host read inside a capture
++    nnz = int(indptr[-1].item())
++    live = rows[:nnz]
++    bad = int(((live < 0) | (live >= p.rows)).sum().item())
++    if bad:
++        raise RuntimeError(
++            f"{ENV_CHECK}: {bad} of {nnz} {name} row ids are outside "
++            f"[0, {p.rows}); the OPUS kernel masks nothing"
++        )
++
++
++def sparse_mla(
++    q: torch.Tensor,
++    output: torch.Tensor,
++    swa_k_cache: torch.Tensor,
++    swa_indices: torch.Tensor,
++    swa_indptr: torch.Tensor,
++    compressed_k_cache: torch.Tensor | None,
++    topk_indices: torch.Tensor | None,
++    topk_indptr: torch.Tensor | None,
++    attn_sink: torch.Tensor,
++    scale: float,
++) -> None:
++    """Sparse MLA of `q` [T, H, 512] bf16 into `output` [T, H, 512] bf16, not
++    inverse-RoPE'd.
++
++    Every token attends to its sliding-window records (`swa_indices` /
++    `swa_indptr`, ragged slot ids of `swa_k_cache`) and, on a layer with
++    compressed keys, to its top-k compressed records (`topk_*`, slot ids of
++    `compressed_k_cache`). The lists must hold no negative slot.
++    """
++    from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
++
++    assert output.shape == q.shape and output.dtype == torch.bfloat16
++    swa = planes(swa_k_cache)
++    swa_rows = slots_to_rows(swa_indices, swa)
++    if compressed_k_cache is None:
++        # No compressed keys: an empty prefix list over any valid plane.
++        prefix = swa
++        prefix_rows = swa_rows[:0]
++        prefix_indptr = torch.zeros_like(swa_indptr)
++    else:
++        assert topk_indices is not None and topk_indptr is not None
++        prefix = planes(compressed_k_cache)
++        prefix_rows = slots_to_rows(topk_indices, prefix)
++        prefix_indptr = topk_indptr
++    if os.environ.get(ENV_CHECK, "0") == "1":
++        _check_rows("sliding-window", swa_rows, swa_indptr, swa)
++        if compressed_k_cache is not None:
++            _check_rows("top-k", prefix_rows, prefix_indptr, prefix)
++    q_data, q_scale = quantize_q(q)
++    mla_sparse_prefill_v41(
++        q_data,
++        q_scale,
++        prefix.data,
++        prefix.scale,
++        prefix_rows,
++        prefix_indptr,
++        swa.data,
++        swa.scale,
++        swa_rows,
++        swa_indptr,
++        attn_sink,
++        float(scale),
++        out=output,
++    )
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index a186f88..d25640b 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -33,7 +33,7 @@ from vllm.models.deepseek_v4.amd.rocm import (
+     _plain_fp8_sparse_mla,
+     _register_plain_fp8_kv_scales,
+ )
+-from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
++from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla, gfx1250_mla
+ from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
+ from vllm.models.deepseek_v41.attention import (
+     DeepseekV4Attention,
+@@ -525,8 +525,13 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
+         self.decode_swa_ragged_counts_buffer = torch.empty(
+             max_tokens, dtype=torch.int32, device=self.device
+         )
+-        self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
+-            kv_connector_may_load_foreign_kv(self.vllm_config)
++        # gfx1250's OPUS path (gfx1250_mla) reads the caches in place too, so
++        # it takes the same ragged prefill lists.
++        self._use_aiter_sparse_mla = (
++            _aiter_sparse_mla_enabled(
++                kv_connector_may_load_foreign_kv(self.vllm_config)
++            )
++            or gfx1250_mla.enabled()
+         )
+         # Set while this step's causal decode SWA metadata is already written.
+         self.decode_meta_prelaunched = False
+@@ -877,6 +882,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
+             self._has_foreign_kv_writer
+         )
++        # gfx1250, VLLM_DSV41_GFX1250_MLA_AITER=1: decode and prefill on aiter's
++        # OPUS kernel over the V4.1 KV records (gfx1250_mla). It shares the
++        # aiter path's plumbing (both caches read in place through ragged
++        # lists) but leaves the inverse RoPE to the standalone pass.
++        self._gfx1250_opus_mla = gfx1250_mla.enabled()
++        if self._gfx1250_opus_mla:
++            gfx1250_mla.check_config(vllm_config, self, self._has_foreign_kv_writer)
++            self._use_aiter_sparse_mla = True
+         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
+         if self._plain_fp8_kv:
+             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
+@@ -1534,7 +1547,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+         # standalone pass. Settle that here rather than in _o_proj: the split
+         # is batch-dependent and _o_proj runs compiled, where such a value
+         # freezes at its trace-time value.
+-        end = num_decode_tokens if self._use_aiter_sparse_mla else output.shape[0]
++        end = (
++            num_decode_tokens
++            if self._use_aiter_sparse_mla and not self._gfx1250_opus_mla
++            else output.shape[0]
++        )
+         rocm_inverse_rope_rows_(
+             output[rotated:end, : self.n_local_heads, :],
+             positions[rotated:end],
+@@ -1667,7 +1684,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+                 positions=positions,
+                 output_mxfp8=output_mxfp8,
+             )
+-            return q.shape[0]
++            # The OPUS kernel has no epilogue: its rows owe the inverse RoPE.
++            return 0 if self._gfx1250_opus_mla else q.shape[0]
+ 
+         # gfx1250's single-pass decode kernel has no epilogue; its split-K
+         # kernels (VLLM_DSV41_GFX1250_MLA_SPLITK=1) rotate in the reduce.
+@@ -1986,6 +2004,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+         from vllm._aiter_ops import rocm_aiter_ops
+ 
+         assert (output is None) != (output_mxfp8 is None)
++        if self._gfx1250_opus_mla:
++            assert output is not None, "gfx1250 attention output is bf16"
++            gfx1250_mla.sparse_mla(
++                q,
++                output,
++                swa_k_cache,
++                swa_indices,
++                swa_indptr,
++                compressed_k_cache,
++                topk_indices,
++                topk_indptr,
++                self.attn_sink[: q.shape[1]],
++                self.scale,
++            )
++            return
+         if self._plain_fp8_kv:
+             _plain_fp8_sparse_mla(
+                 self,
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index 9d6ade7..a1d1927 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -206,6 +206,12 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
+ def _use_v41_mxfp8_kv_record() -> bool:
+     if current_platform.is_device_capability_family(100):
+         return True
++    if current_platform.is_rocm():
++        # gfx1250 with VLLM_DSV41_GFX1250_MLA_AITER=1: aiter's OPUS sparse MLA
++        # reads the V4.1 records.
++        from vllm.models.deepseek_v41.amd import gfx1250_mla
++
++        return gfx1250_mla.enabled()
+     if not current_platform.is_cuda():
+         return False
+     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
+-- 
+2.53.0
+

@@ -1,0 +1,790 @@
+From 30eaf86d0b77fe2f26f9809805de566d334919c0 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:29:17 +0000
+Subject: [PATCH 31/31] gfx1250 mHC seam: AITER Mega-MHC with the RMSNorm
+ folded in (VLLM_DSV41_GFX1250_MHC_FUSED=1)
+
+On gfx1250 every delayed mHC seam of DeepSeek-V4.1 runs unfused: aiter's
+module_mhc for the gates, the Triton pre-mix collapse, a separate RMSNorm and
+the MXFP8 quantization of the first GEMM, about 80 seams a step. vLLM has the
+one-launch path (aiter.ops.mega_mhc: post-mix, gates with Sinkhorn, collapse
+with the carried pre-mix, RMSNorm, optionally the MXFP8 layer input) but
+gates it to gfx950. The image's AITER (0.1.31.post1) ships the gfx1250 kernels
+of the same function with the same arguments (mega_mhc_gfx1250.cu and the
+hsa/gfx1250/mega_mhc asm kernels for hidden 5120), which is what ATOM runs.
+
+VLLM_DSV41_GFX1250_MHC_FUSED=1 lets gfx1250 take that path:
+- layers/mhc.py: the fused delayed seam is available on gfx950, or on gfx1250
+  with the switch.
+- deepseek_v41/amd: a layer with the switch always uses Mega-MHC (packed fn
+  weights); a deployment it cannot serve (hc_mult, hidden size, dtype,
+  microbatching, an AITER without scale_row_major) does not start. Mega-MHC
+  keeps one scratch per device and stream and cannot grow it under graph
+  capture, so the scratch is allocated once per stream ahead of its first
+  seam: at load (which also builds AITER's modules, so a failure stops the
+  server) and in the eager forward before a stream's captures.
+- VLLM_DSV41_GFX1250_MHC_FUSED_MXFP8=1 (needs the first) also takes the
+  layer input as MXFP8 from the same launch where the first GEMM reads
+  row-major scales (fused wq_a + wkv; the shared expert under aiter_mega_moe).
+
+Without the switch nothing changes: the constants are False on gfx1250, the
+layer packs nothing and its forward takes the same branches. gfx950 does not
+read the switch. Not run on a GPU yet.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../amd/test_mhc_fused_gfx1250.py             | 495 ++++++++++++++++++
+ vllm/model_executor/layers/mhc.py             |  23 +-
+ vllm/models/deepseek_v41/amd/mhc.py           |  80 +++
+ vllm/models/deepseek_v41/amd/model.py         |  43 +-
+ 4 files changed, 637 insertions(+), 4 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/test_mhc_fused_gfx1250.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_mhc_fused_gfx1250.py b/tests/models/deepseek_v41/amd/test_mhc_fused_gfx1250.py
+new file mode 100644
+index 0000000..ba5ac3e
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_mhc_fused_gfx1250.py
+@@ -0,0 +1,495 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-only tests of the gfx1250 fused mHC seam switch (no GPU).
++
++VLLM_DSV41_GFX1250_MHC_FUSED=1 runs DeepSeek-V4.1's delayed mHC seams as
++AITER's Mega-MHC on gfx1250; these cover the gating, the refusals, the scratch
++warm-up and the dispatch, and what the port assumes of the installed AITER.
++"""
++
++import inspect
++import os
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++
++def _import_on_a_host():
++    """vllm.platforms.rocm asks the GPU for its arch when it is imported (amdsmi,
++    then torch.cuda). Answer gfx1250 for that import on a host without one."""
++    from unittest import mock
++
++    answer = mock.patch.object(
++        torch.cuda,
++        "get_device_properties",
++        lambda *args, **kwargs: SimpleNamespace(gcnArchName="gfx1250"),
++    )
++    if torch.cuda.is_available():
++        answer = mock.MagicMock()
++    with answer:
++        import vllm.model_executor.layers.mhc as layer_mhc
++        import vllm.platforms.rocm as rocm
++        from vllm.models.deepseek_v41.amd import mhc as v41_mhc
++    return layer_mhc, rocm, v41_mhc
++
++
++layer_mhc, rocm, v41_mhc = _import_on_a_host()
++
++SWITCH = "VLLM_DSV41_GFX1250_MHC_FUSED"
++MXFP8_SWITCH = "VLLM_DSV41_GFX1250_MHC_FUSED_MXFP8"
++FUSED_SEAM = "HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM"
++
++
++@pytest.fixture(autouse=True)
++def _clean_env(monkeypatch):
++    monkeypatch.delenv(SWITCH, raising=False)
++    monkeypatch.delenv(MXFP8_SWITCH, raising=False)
++    monkeypatch.setattr(v41_mhc, "_gfx1250_scratch_streams", set())
++
++
++@pytest.fixture
++def aiter_on_gfx1250(monkeypatch, tmp_path):
++    """AITER asks rocminfo for the GPU when it is imported; answer for it on a
++    host without one."""
++    tool = tmp_path / "rocminfo"
++    tool.write_text("#!/bin/sh\necho '  Name:                    gfx1250'\n")
++    tool.chmod(0o755)
++    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
++    pytest.importorskip("aiter")
++
++
++def _arch(monkeypatch, name):
++    monkeypatch.setattr(layer_mhc, "HAS_AITER_MHC", True)
++    monkeypatch.setattr(rocm, "_ON_GFX950", name == "gfx950")
++    monkeypatch.setattr(rocm, "_ON_GFX1250", name == "gfx1250")
++    monkeypatch.setattr(rocm, "_ON_GFX942", name == "gfx942")
++    monkeypatch.setattr(rocm, "_ON_GFX90A", False)
++
++
++def _fused_seam(monkeypatch) -> bool:
++    """The module constants as an import on this arch and env would set them."""
++    monkeypatch.setattr(layer_mhc, "GFX1250_MHC_FUSED", layer_mhc._gfx1250_mhc_fused())
++    return layer_mhc._has_aiter_mhc_fused_post_pre_delayed_rms_norm()
++
++
++def _config(**over):
++    values = dict(hc_mult=4, hidden_size=5120, dtype=torch.bfloat16, ubatch=False)
++    values.update(over)
++    return SimpleNamespace(
++        model_config=SimpleNamespace(
++            hf_config=SimpleNamespace(
++                hc_mult=values["hc_mult"], hidden_size=values["hidden_size"]
++            ),
++            dtype=values["dtype"],
++        ),
++        parallel_config=SimpleNamespace(use_ubatching=values["ubatch"]),
++    )
++
++
++# --- the switch -----------------------------------------------------------
++
++
++@pytest.mark.parametrize("value", [None, "", "0", "true", "2"])
++def test_gfx1250_keeps_the_unfused_seam_without_the_switch(monkeypatch, value):
++    _arch(monkeypatch, "gfx1250")
++    if value is not None:
++        monkeypatch.setenv(SWITCH, value)
++    assert layer_mhc._gfx1250_mhc_fused() is False
++    assert _fused_seam(monkeypatch) is False
++
++
++def test_gfx1250_runs_the_fused_seam_with_the_switch(monkeypatch):
++    _arch(monkeypatch, "gfx1250")
++    monkeypatch.setenv(SWITCH, "1")
++    assert layer_mhc._gfx1250_mhc_fused() is True
++    assert _fused_seam(monkeypatch) is True
++
++
++@pytest.mark.parametrize("value", [None, "1"])
++def test_gfx950_does_not_read_the_switch(monkeypatch, value):
++    _arch(monkeypatch, "gfx950")
++    if value is not None:
++        monkeypatch.setenv(SWITCH, value)
++    assert layer_mhc._gfx1250_mhc_fused() is False
++    assert _fused_seam(monkeypatch) is True
++
++
++def test_gfx942_and_no_aiter_stay_off(monkeypatch):
++    _arch(monkeypatch, "gfx942")
++    monkeypatch.setenv(SWITCH, "1")
++    assert _fused_seam(monkeypatch) is False
++    _arch(monkeypatch, "gfx1250")
++    monkeypatch.setattr(layer_mhc, "HAS_AITER_MHC", False)
++    assert layer_mhc._gfx1250_mhc_fused() is False
++    assert _fused_seam(monkeypatch) is False
++
++
++def test_the_image_default_is_off():
++    # nothing set: the constants the model reads at import
++    if not rocm.on_gfx950():
++        assert layer_mhc.GFX1250_MHC_FUSED is False
++        assert layer_mhc.HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM is False
++    assert v41_mhc.gfx1250_mhc_fused_mxfp8() is False
++
++
++# --- what the model asks --------------------------------------------------
++
++
++def test_layers_stay_unfused_without_the_switch(monkeypatch):
++    monkeypatch.setattr(v41_mhc, "GFX1250_MHC_FUSED", False)
++    # no refusal is even evaluated
++    monkeypatch.setattr(
++        v41_mhc, "gfx1250_mhc_fused_refusal", lambda c: pytest.fail("evaluated")
++    )
++    assert v41_mhc.gfx1250_mhc_fused(_config(hc_mult=2)) is False
++
++
++def test_mxfp8_switch_alone_is_refused_on_gfx1250(monkeypatch):
++    monkeypatch.setattr(v41_mhc, "GFX1250_MHC_FUSED", False)
++    monkeypatch.setenv(MXFP8_SWITCH, "1")
++    monkeypatch.setattr(v41_mhc, "get_cdna_version", lambda: 5)
++    with pytest.raises(ValueError, match="needs VLLM_DSV41_GFX1250_MHC_FUSED=1"):
++        v41_mhc.gfx1250_mhc_fused(_config())
++    # other GPUs do not read it
++    monkeypatch.setattr(v41_mhc, "get_cdna_version", lambda: 4)
++    assert v41_mhc.gfx1250_mhc_fused(_config()) is False
++
++
++def test_the_model_is_served(monkeypatch, aiter_on_gfx1250):
++    monkeypatch.setattr(v41_mhc, "GFX1250_MHC_FUSED", True)
++    assert v41_mhc.gfx1250_mhc_fused_refusal(_config()) is None
++    assert v41_mhc.gfx1250_mhc_fused(_config()) is True
++
++
++@pytest.mark.parametrize(
++    "over, why",
++    [
++        ({"hc_mult": 2}, "hc_mult 4"),
++        ({"hidden_size": 5000}, "divisible by 256"),
++        ({"dtype": torch.float16}, "bf16 model"),
++        ({"ubatch": True}, "microbatching"),
++    ],
++)
++def test_deployments_it_cannot_serve_do_not_start(monkeypatch, over, why):
++    monkeypatch.setattr(v41_mhc, "GFX1250_MHC_FUSED", True)
++    assert why in v41_mhc.gfx1250_mhc_fused_refusal(_config(**over))
++    with pytest.raises(ValueError, match="VLLM_DSV41_GFX1250_MHC_FUSED=1 "):
++        v41_mhc.gfx1250_mhc_fused(_config(**over))
++
++
++def test_an_aiter_without_the_row_major_scales_is_refused(
++    monkeypatch, aiter_on_gfx1250
++):
++    import aiter.ops.mega_mhc as aiter_mega
++
++    monkeypatch.setattr(aiter_mega, "mega_mhc", lambda residual, fn: None)
++    assert "scale_row_major" in v41_mhc.gfx1250_mhc_fused_refusal(_config())
++
++
++def test_mxfp8_switch_reads_one(monkeypatch):
++    for value, want in (("1", True), ("0", False), ("", False), ("yes", False)):
++        monkeypatch.setenv(MXFP8_SWITCH, value)
++        assert v41_mhc.gfx1250_mhc_fused_mxfp8() is want
++
++
++# --- the scratch ----------------------------------------------------------
++
++
++class _Stream:
++    def __init__(self, handle):
++        self.cuda_stream = handle
++
++
++@pytest.fixture
++def prepared(monkeypatch):
++    """Record Mega-MHC scratch preparations, on a settable current stream."""
++    state = SimpleNamespace(calls=[], stream=_Stream(1), capturing=False, fail=None)
++
++    def prepare(tokens, hidden, device):
++        if state.fail is not None:
++            raise state.fail
++        state.calls.append((state.stream.cuda_stream, tokens, hidden, str(device)))
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: state.stream)
++    monkeypatch.setattr(
++        torch.cuda, "is_current_stream_capturing", lambda: state.capturing
++    )
++    monkeypatch.setattr(
++        v41_mhc.rocm_aiter_ops, "mega_mhc_prepare_stream", staticmethod(prepare)
++    )
++    return state
++
++
++def test_scratch_is_prepared_once_a_stream(prepared):
++    device = torch.device("cuda:0")
++    for _ in range(3):
++        v41_mhc.gfx1250_mega_mhc_scratch(5120, device)
++    assert prepared.calls == [(1, 128, 5120, "cuda:0"), (1, 2048, 5120, "cuda:0")]
++    prepared.stream = _Stream(2)
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, device, 1024)
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, device, 1024)
++    assert prepared.calls[2:] == [(2, 128, 5120, "cuda:0"), (2, 2048, 5120, "cuda:0")]
++    # another device's default stream is another scratch
++    prepared.stream = _Stream(1)
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, torch.device("cuda:1"))
++    assert len(prepared.calls) == 6
++
++
++def test_scratch_covers_the_largest_captured_graph(prepared):
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, torch.device("cuda:0"), 4096)
++    assert [call[1] for call in prepared.calls] == [128, 4096]
++
++
++def test_scratch_is_not_allocated_under_capture(prepared):
++    device = torch.device("cuda:0")
++    prepared.capturing = True
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, device)
++    assert prepared.calls == []
++    # and the stream is not marked: the next eager forward prepares it
++    prepared.capturing = False
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, device)
++    assert len(prepared.calls) == 2
++
++
++def test_a_kernel_that_does_not_build_stops_the_server(prepared):
++    prepared.fail = OSError("hipcc: no such file")
++    with pytest.raises(RuntimeError, match="VLLM_DSV41_GFX1250_MHC_FUSED=1.*hipcc"):
++        v41_mhc.gfx1250_mega_mhc_scratch(5120, torch.device("cuda:0"))
++    prepared.fail = None
++    v41_mhc.gfx1250_mega_mhc_scratch(5120, torch.device("cuda:0"))
++    assert len(prepared.calls) == 2
++
++
++# --- the dispatch ---------------------------------------------------------
++
++
++def _seam_args(tokens=3, hidden=512, post=True):
++    residual = torch.zeros(tokens, 4, hidden, dtype=torch.bfloat16)
++    args = (
++        residual,
++        torch.zeros(24, 4 * hidden),
++        torch.zeros(3),
++        torch.zeros(24),
++        1e-6,
++        1e-6,
++        1e-6,
++        2.0,
++        20,
++    )
++    kwargs = dict(
++        pre_mix=torch.zeros(tokens, 4),
++        norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
++        norm_eps=1e-6,
++        fn_packed=torch.zeros(hidden // 32, 4, 3, 4, 16, 4, dtype=torch.int32),
++    )
++    if post:
++        kwargs.update(
++            sublayer_out=torch.zeros(tokens, hidden, dtype=torch.bfloat16),
++            post_layer_mix=torch.zeros(tokens, 4, 1),
++            comb_res_mix=torch.zeros(tokens, 4, 4),
++        )
++    return args, kwargs
++
++
++@pytest.fixture
++def mega_calls(monkeypatch):
++    """Stand in for AITER's Mega-MHC wrappers and record what reaches them."""
++    calls = []
++
++    def seam(mxfp8):
++        def run(residual, fn_packed, *rest):
++            calls.append(("mxfp8" if mxfp8 else "bf16", residual, fn_packed, rest))
++            tokens, _, hidden = residual.shape
++            out = (
++                torch.zeros(tokens, 4, 1),
++                torch.zeros(tokens, 4, 4),
++                torch.full((tokens, hidden), 7, dtype=torch.bfloat16),
++                torch.zeros(tokens, 4),
++            )
++            if mxfp8:
++                out += (
++                    torch.zeros(tokens, hidden, dtype=torch.float8_e4m3fn),
++                    torch.zeros(tokens, hidden // 32, dtype=torch.uint8),
++                )
++            return out
++
++        return staticmethod(run)
++
++    ops = v41_mhc.rocm_aiter_ops
++    monkeypatch.setattr(ops, "mhc_mega_post_pre_delayed_rms_norm", seam(False))
++    monkeypatch.setattr(ops, "mhc_mega_post_pre_delayed_rms_norm_mxfp8", seam(True))
++    monkeypatch.setattr(layer_mhc, "HAS_AITER_MHC", True)
++    return calls
++
++
++def _op():
++    op = layer_mhc.MHCPreDelayedOp.__new__(layer_mhc.MHCPreDelayedOp)
++    torch.nn.Module.__init__(op)
++    return op
++
++
++def test_a_seam_with_the_switch_is_one_mega_mhc_call(monkeypatch, mega_calls):
++    monkeypatch.setattr(layer_mhc, FUSED_SEAM, True)
++    args, kwargs = _seam_args()
++    residual, _post, _comb, layer_input, _pre = _op().forward_hip(*args, **kwargs)
++    (kind, got_residual, got_fn, rest), = mega_calls
++    assert kind == "bf16"
++    assert got_residual is args[0] and got_fn is kwargs["fn_packed"]
++    # the post is folded in: the new residual is the buffer handed to the kernel
++    assert rest[8] is kwargs["sublayer_out"] and residual is rest[-1]
++    assert residual is not args[0]
++    assert rest[11] is kwargs["norm_weight"]
++    assert bool((layer_input == 7).all())
++
++
++def test_a_seam_without_a_post_keeps_its_residual(monkeypatch, mega_calls):
++    monkeypatch.setattr(layer_mhc, FUSED_SEAM, True)
++    args, kwargs = _seam_args(post=False)
++    residual, *_ = _op().forward_hip(*args, **kwargs)
++    assert residual is args[0] and len(mega_calls) == 1
++    assert mega_calls[0][3][-1] is None
++
++
++def test_the_mxfp8_seam_attaches_the_quantized_layer_input(monkeypatch, mega_calls):
++    from vllm.models.deepseek_v4.amd.model import mxfp8_input
++
++    monkeypatch.setattr(v41_mhc, FUSED_SEAM, True)
++    args, kwargs = _seam_args()
++    out = v41_mhc.mhc_pre_delayed_mxfp8(
++        lambda *a, **k: pytest.fail("left to the bf16 seam"), *args, **kwargs
++    )
++    assert [call[0] for call in mega_calls] == ["mxfp8"]
++    qa = mxfp8_input(out[3])
++    assert qa is not None and qa.data.dtype == torch.float8_e4m3fn
++    assert qa.scale.shape == (3, 512 // 32) and qa.scale.dtype == torch.uint8
++
++
++def test_without_the_switch_no_seam_reaches_mega_mhc(monkeypatch, mega_calls):
++    """Off: the model passes no norm weight and the seam helpers decline."""
++    monkeypatch.setattr(layer_mhc, FUSED_SEAM, False)
++    monkeypatch.setattr(v41_mhc, FUSED_SEAM, False)
++    args, kwargs = _seam_args()
++    seen = []
++    v41_mhc.mhc_pre_delayed_mxfp8(
++        lambda *a, **k: seen.append(k) or (None,) * 5, *args, **kwargs
++    )
++    assert len(seen) == 1 and mega_calls == []
++
++
++# --- what the port assumes of the installed AITER -------------------------
++
++
++def test_aiter_mega_mhc_takes_what_vllm_passes(aiter_on_gfx1250):
++    from aiter.ops import mega_mhc as aiter_mega
++
++    params = inspect.signature(aiter_mega.mega_mhc).parameters
++    for name in (
++        "norm_weight",
++        "norm_eps",
++        "residual_out",
++        "w_preshuffle_bf16",
++        "out_dtype",
++        "scale_row_major",
++    ):
++        assert name in params
++    assert 5120 in aiter_mega._STREAM_HIDDEN_SIZES
++    # gfx1250 kernels for every token count of this model's hidden size
++    for tokens in (1, 6, 32, 256, 1024, 1536, 4096, 32768):
++        variant, _ = aiter_mega._select_gfx1250_variant(tokens, 256, 5120)
++        assert variant.startswith("gfx1250_")
++
++
++def test_scratch_tokens_cover_every_count_up_to_the_larger(aiter_on_gfx1250):
++    """The split-K partials AITER sizes for 128 tokens, and the counters for
++    2048, are the most any count up to 2048 needs (256 CUs, hidden 5120)."""
++    from aiter.ops import mega_mhc as aiter_mega
++
++    def words(tokens):
++        _, split = aiter_mega._select_gfx1250_variant(tokens, 256, 5120)
++        return split * ((tokens + 15) // 16) * 16 * 32
++
++    small, large = v41_mhc.GFX1250_MEGA_MHC_SCRATCH_TOKENS
++    assert max(words(t) for t in range(1, large + 1)) == words(small)
++    assert words(large) <= words(small)
++    assert all(
++        aiter_mega._asm_partial_words(t) <= aiter_mega._asm_partial_words(large)
++        for t in range(1, large + 1)
++    )
++
++
++# --- the layer's load step ------------------------------------------------
++
++
++@pytest.fixture
++def load_step(monkeypatch):
++    """`DeepseekV4DecoderLayer.process_weights_after_loading` on a stand-in
++    layer whose first GEMMs read row-major MXFP8."""
++    from vllm.models.deepseek_v41.amd import model as v41_model
++
++    scratch = []
++    monkeypatch.setattr(
++        v41_model.rocm_aiter_ops,
++        "mega_mhc_pack_fn",
++        staticmethod(lambda fn: torch.zeros(4, dtype=torch.int32)),
++    )
++    monkeypatch.setattr(v41_model, "takes_rocm_mxfp8_input", lambda linear: True)
++    monkeypatch.setattr(
++        v41_model, "gfx1250_mega_mhc_scratch", lambda *args: scratch.append(args)
++    )
++
++    def run(gfx1250_fused, use_mega_mhc=True):
++        fn = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"))
++        layer = SimpleNamespace(
++            mono=None,
++            use_mega_mhc=use_mega_mhc,
++            gfx1250_mhc_fused=gfx1250_fused,
++            gfx1250_mhc_scratch_tokens=1024,
++            hc_attn_fn=fn,
++            hc_ffn_fn=fn,
++            hc_attn_fn_packed=None,
++            hc_ffn_fn_packed=None,
++            attn_seam_mxfp8=False,
++            ffn_seam_mxfp8=False,
++            use_sequence_parallel=False,
++            hidden_size=5120,
++            mhc_overlap=None,
++            attn=SimpleNamespace(fused_wqa_wkv=object()),
++            ffn=SimpleNamespace(
++                use_mega_moe=True,
++                shared_experts=SimpleNamespace(gate_up_proj=object()),
++            ),
++        )
++        v41_model.DeepseekV4DecoderLayer.process_weights_after_loading(layer)
++        return layer, scratch
++
++    return run
++
++
++def test_load_without_the_switch_is_the_gfx950_load(monkeypatch, load_step):
++    monkeypatch.setenv(MXFP8_SWITCH, "1")  # not read off gfx1250's switch
++    layer, scratch = load_step(gfx1250_fused=False)
++    assert layer.hc_attn_fn_packed is not None and layer.hc_ffn_fn_packed is not None
++    assert (layer.attn_seam_mxfp8, layer.ffn_seam_mxfp8) == (True, True)
++    assert scratch == []
++
++
++def test_load_of_an_unfused_layer_packs_nothing(load_step):
++    layer, scratch = load_step(gfx1250_fused=False, use_mega_mhc=False)
++    assert layer.hc_attn_fn_packed is None and layer.hc_ffn_fn_packed is None
++    assert (layer.attn_seam_mxfp8, layer.ffn_seam_mxfp8) == (False, False)
++    assert scratch == []
++
++
++def test_load_with_the_switch_packs_fn_and_keeps_bf16_layer_inputs(load_step):
++    layer, scratch = load_step(gfx1250_fused=True)
++    assert layer.hc_attn_fn_packed is not None and layer.hc_ffn_fn_packed is not None
++    assert (layer.attn_seam_mxfp8, layer.ffn_seam_mxfp8) == (False, False)
++    assert scratch == [(5120, torch.device("cuda:0"), 1024)]
++
++
++def test_load_with_both_switches_hands_mxfp8_to_the_gemms(monkeypatch, load_step):
++    monkeypatch.setenv(MXFP8_SWITCH, "1")
++    layer, scratch = load_step(gfx1250_fused=True)
++    assert (layer.attn_seam_mxfp8, layer.ffn_seam_mxfp8) == (True, True)
++    assert len(scratch) == 1
+diff --git a/vllm/model_executor/layers/mhc.py b/vllm/model_executor/layers/mhc.py
+index 5070e1d..295d65c 100644
+--- a/vllm/model_executor/layers/mhc.py
++++ b/vllm/model_executor/layers/mhc.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import inspect
++import os
+ from functools import cache
+ 
+ import torch
+@@ -62,13 +63,31 @@ def _aiter_mhc_op_accepts_norm(op_name: str) -> bool:
+     return False
+ 
+ 
++def _gfx1250_mhc_fused() -> bool:
++    """`VLLM_DSV41_GFX1250_MHC_FUSED=1` on gfx1250 (MI455X): the delayed mHC
++    seam with its RMSNorm runs as AITER's Mega-MHC, as on gfx950. Off unless
++    asked for: the seam is not validated there, and its layer input differs
++    from the unfused chain's in the last bf16 bit. The model that passes a
++    norm weight to `MHCPreDelayedOp` decides whether it can serve the switch
++    (DeepSeek-V4.1: `gfx1250_mhc_fused_refusal`)."""
++    if not HAS_AITER_MHC:
++        return False
++    from vllm.platforms.rocm import on_gfx1250
++
++    return on_gfx1250() and os.environ.get("VLLM_DSV41_GFX1250_MHC_FUSED", "0") == "1"
++
++
++GFX1250_MHC_FUSED = _gfx1250_mhc_fused()
++
++
+ def _has_aiter_mhc_fused_post_pre_delayed_rms_norm() -> bool:
+     if not HAS_AITER_MHC:
+         return False
+     from vllm.platforms.rocm import on_gfx950
+ 
+-    # The fused delayed seam kernel is only validated on gfx950.
+-    return on_gfx950()
++    # The fused delayed seam kernel is only validated on gfx950; gfx1250 runs
++    # it behind VLLM_DSV41_GFX1250_MHC_FUSED=1.
++    return on_gfx950() or GFX1250_MHC_FUSED
+ 
+ 
+ HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM = (
+diff --git a/vllm/models/deepseek_v41/amd/mhc.py b/vllm/models/deepseek_v41/amd/mhc.py
+index 83feca6..9c4382d 100644
+--- a/vllm/models/deepseek_v41/amd/mhc.py
++++ b/vllm/models/deepseek_v41/amd/mhc.py
+@@ -11,6 +11,8 @@ have a post block and no fused norm.
+ """
+ 
+ import functools
++import inspect
++import os
+ 
+ import torch
+ 
+@@ -19,6 +21,7 @@ from vllm.config import VllmConfig
+ from vllm.model_executor.kernels.mhc.triton import mhc_post_collapse_rms_norm_triton
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.mhc import (
++    GFX1250_MHC_FUSED,
+     HAS_AITER_MHC,
+     HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM,
+     MHCPreDelayedOp,
+@@ -31,6 +34,83 @@ from vllm.utils.torch_utils import aux_stream
+ 
+ MHC_OVERLAP_MAX_TOKENS = 128
+ 
++# gfx1250 (MI455X), behind VLLM_DSV41_GFX1250_MHC_FUSED=1 (read in
++# vllm.model_executor.layers.mhc): every delayed seam with its RMSNorm is one
++# launch of AITER's Mega-MHC, as on gfx950. With
++# VLLM_DSV41_GFX1250_MHC_FUSED_MXFP8=1 as well, that launch also writes the
++# layer input as MXFP8 for a first GEMM that reads row-major scales.
++GFX1250_MHC_FUSED_MXFP8_ENV = "VLLM_DSV41_GFX1250_MHC_FUSED_MXFP8"
++# Token counts whose Mega-MHC scratch is allocated before a stream's first
++# seam. AITER keeps one scratch per device and stream and cannot grow it under
++# graph capture. On 256 CUs, 128 tokens need the most split-K partials of any
++# count up to 2048; the larger count (or the largest captured graph, if that
++# is larger) covers the counters and the asm kernels' partials.
++GFX1250_MEGA_MHC_SCRATCH_TOKENS = (128, 2048)
++_gfx1250_scratch_streams: set[tuple[str, int]] = set()
++
++
++def gfx1250_mhc_fused_mxfp8() -> bool:
++    """Whether the gfx1250 fused seam may also write its layer input as MXFP8."""
++    return os.environ.get(GFX1250_MHC_FUSED_MXFP8_ENV, "0") == "1"
++
++
++def gfx1250_mhc_fused_refusal(vllm_config: VllmConfig) -> str | None:
++    """Why this deployment cannot run the gfx1250 fused seam, or None."""
++    config = vllm_config.model_config.hf_config
++    if config.hc_mult != 4:
++        return f"needs hc_mult 4, the model has {config.hc_mult}"
++    if config.hidden_size % 256:
++        return f"needs a hidden size divisible by 256, not {config.hidden_size}"
++    if vllm_config.model_config.dtype != torch.bfloat16:
++        return f"needs a bf16 model, not {vllm_config.model_config.dtype}"
++    if vllm_config.parallel_config.use_ubatching:
++        return "cannot run with microbatching (Mega-MHC's scratch is per stream)"
++    try:
++        from aiter.ops.mega_mhc import mega_mhc
++    except Exception as err:  # noqa: BLE001
++        return f"needs aiter.ops.mega_mhc ({err})"
++    if "scale_row_major" not in inspect.signature(mega_mhc).parameters:
++        return "needs an AITER whose mega_mhc takes scale_row_major"
++    return None
++
++
++def gfx1250_mhc_fused(vllm_config: VllmConfig) -> bool:
++    """Whether the layers run the gfx1250 fused seam. Off without the switch;
++    a deployment that sets it and cannot run it does not start."""
++    if not GFX1250_MHC_FUSED:
++        if get_cdna_version() == 5 and gfx1250_mhc_fused_mxfp8():
++            raise ValueError(
++                f"{GFX1250_MHC_FUSED_MXFP8_ENV}=1 needs VLLM_DSV41_GFX1250_MHC_FUSED=1."
++            )
++        return False
++    why = gfx1250_mhc_fused_refusal(vllm_config)
++    if why is not None:
++        raise ValueError(f"VLLM_DSV41_GFX1250_MHC_FUSED=1 {why}.")
++    return True
++
++
++def gfx1250_mega_mhc_scratch(
++    hidden_size: int, device: torch.device, max_tokens: int = 0
++) -> None:
++    """Allocate Mega-MHC's scratch on the current stream once, ahead of its
++    first seam there: at load on the default stream (which also builds the
++    AITER modules, so a failure stops the server) and in the eager forward
++    that precedes a stream's graph captures."""
++    stream = torch.cuda.current_stream(device)
++    key = (str(device), stream.cuda_stream)
++    if key in _gfx1250_scratch_streams or torch.cuda.is_current_stream_capturing():
++        return
++    try:
++        small, large = GFX1250_MEGA_MHC_SCRATCH_TOKENS
++        for tokens in (small, max(large, max_tokens)):
++            rocm_aiter_ops.mega_mhc_prepare_stream(tokens, hidden_size, device)
++    except Exception as err:
++        raise RuntimeError(
++            "VLLM_DSV41_GFX1250_MHC_FUSED=1: AITER's Mega-MHC did not build or "
++            f"run on this GPU ({err}). Unset the switch to keep the unfused seam."
++        ) from err
++    _gfx1250_scratch_streams.add(key)
++
+ 
+ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
+     config = vllm_config.model_config.hf_config
+diff --git a/vllm/models/deepseek_v41/amd/model.py b/vllm/models/deepseek_v41/amd/model.py
+index 592362c..0e8a75a 100644
+--- a/vllm/models/deepseek_v41/amd/model.py
++++ b/vllm/models/deepseek_v41/amd/model.py
+@@ -78,6 +78,9 @@ from vllm.models.deepseek_v41.amd.mhc import (
+     MHC_OVERLAP_MAX_TOKENS,
+     MHC_SEAM_MIN_TOKENS,
+     MHCOverlapStream,
++    gfx1250_mega_mhc_scratch,
++    gfx1250_mhc_fused,
++    gfx1250_mhc_fused_mxfp8,
+     mhc_pre_delayed_mxfp8,
+     mhc_pre_delayed_overlap,
+     mhc_pre_delayed_seam,
+@@ -365,11 +368,19 @@ class DeepseekV4DecoderLayer(nn.Module):
+         # Mega-MHC runs those seams in one launch from packed copies of the fn
+         # weights. Its scratch is per stream and must exist before capture,
+         # which DBO's ubatch streams do not guarantee.
++        # gfx1250 runs them behind VLLM_DSV41_GFX1250_MHC_FUSED=1 only, and
++        # always as Mega-MHC; a deployment that cannot is refused here.
++        self.gfx1250_mhc_fused = gfx1250_mhc_fused(vllm_config)
++        self.gfx1250_mhc_scratch_tokens = (
++            vllm_config.compilation_config.max_cudagraph_capture_size or 0
++        )
+         self.use_mega_mhc = (
+             self.fuse_seam_norm
+             and self.hc_mult == 4
+             and not vllm_config.parallel_config.use_ubatching
+-            and bool(rocm_aiter_ops.is_mega_mhc_available())
++            and (
++                self.gfx1250_mhc_fused or bool(rocm_aiter_ops.is_mega_mhc_available())
++            )
+         )
+         self.hc_attn_fn_packed: torch.Tensor | None = None
+         self.hc_ffn_fn_packed: torch.Tensor | None = None
+@@ -415,7 +426,11 @@ class DeepseekV4DecoderLayer(nn.Module):
+         # Quantizing inside Mega-MHC is cheaper than a separate quant launch,
+         # but only where the GEMM reads row-major MXFP8 as is. Sequence
+         # parallel gathers the layer input first, which drops the copy.
+-        if not self.use_sequence_parallel:
++        # gfx1250 asks for the MXFP8 copy separately
++        # (VLLM_DSV41_GFX1250_MHC_FUSED_MXFP8=1).
++        if not self.use_sequence_parallel and (
++            not self.gfx1250_mhc_fused or gfx1250_mhc_fused_mxfp8()
++        ):
+             self.attn_seam_mxfp8 = takes_rocm_mxfp8_input(self.attn.fused_wqa_wkv)
+             shared = self.ffn.shared_experts
+             self.ffn_seam_mxfp8 = (
+@@ -425,6 +440,21 @@ class DeepseekV4DecoderLayer(nn.Module):
+             )
+         if self.mhc_overlap is not None:
+             self.mhc_overlap.prepare_mega_mhc(self.hidden_size, self.hc_ffn_fn.device)
++        if self.gfx1250_mhc_fused:
++            logger.info_once(
++                "mhc_seam on gfx1250: AITER Mega-MHC with the RMSNorm folded in "
++                "(VLLM_DSV41_GFX1250_MHC_FUSED=1); MXFP8 layer input: "
++                "attention %s, FFN %s",
++                self.attn_seam_mxfp8,
++                self.ffn_seam_mxfp8,
++            )
++            # Builds AITER's modules and allocates the default stream's scratch
++            # now, so a failure stops the server rather than the first request.
++            gfx1250_mega_mhc_scratch(
++                self.hidden_size,
++                self.hc_ffn_fn.device,
++                self.gfx1250_mhc_scratch_tokens,
++            )
+ 
+     @staticmethod
+     def _hc_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+@@ -461,6 +491,11 @@ class DeepseekV4DecoderLayer(nn.Module):
+         # kernel exists (gfx950), that seam projects the 2-D embedding with the
+         # folded hc_attn_fn_broadcast, which the fused kernel does not take.
+         fuse_attn_norm = self.fuse_seam_norm and not (residual is None and x.dim() == 2)
++        if self.gfx1250_mhc_fused:
++            # Mega-MHC's scratch on this stream, before a capture needs it.
++            gfx1250_mega_mhc_scratch(
++                self.hidden_size, positions.device, self.gfx1250_mhc_scratch_tokens
++            )
+         mhc_overlap = self.mhc_overlap
+         if mhc_overlap is not None and (
+             in_piecewise_cudagraph()
+@@ -728,6 +763,10 @@ class DeepseekV4DecoderLayer(nn.Module):
+         # The replay batch rules out Engram and sequence parallel here.
+         assert self.engram is None and not self.use_sequence_parallel
+         fuse_attn_norm = self.fuse_seam_norm
++        if self.gfx1250_mhc_fused:
++            gfx1250_mega_mhc_scratch(
++                self.hidden_size, positions.device, self.gfx1250_mhc_scratch_tokens
++            )
+         pre_fn = (
+             partial(mhc_pre_delayed_mxfp8, self.mhc_pre_delayed)
+             if self.attn_seam_mxfp8
+-- 
+2.53.0
+

@@ -1,0 +1,413 @@
+From 77051512c59621878aee2d286e21bebe88d5ca89 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:43:57 +0000
+Subject: [PATCH 32/34] gfx1250 sparse MLA over fp8_ds_mla: split-K decode and
+ OPUS prefill attention, each behind a switch
+
+On gfx1250 the sparse MLA over the packed fp8_ds_mla cache runs vLLM's Triton
+kernels in their un-tuned form. Two switches, both off by default and neither
+changing the cache format, move it to paths other architectures already run:
+
+VLLM_DSV41_GFX1250_MLA_SPLITK=1: decode. gfx1250 takes the single-pass
+kernel of the "un-tuned architectures" branch: one workgroup per row and 16
+heads walks all of a row's keys (640 at top-k 512 + window 128), so 32 rows
+launch 128 workgroups, and the kernel has no epilogue, which is why the
+inverse RoPE is a separate launch there (fuse_inv_rope = not on_gfx1250()) and
+the output goes through a copy. With the switch gfx1250 runs the split-K
+partial and reduce kernels gfx942 runs: the keys of a row are split across
+workgroups to fill the device, the reduce applies the inverse RoPE and writes
+the caller's buffer. A decode layer drops two launches (inverse RoPE, copy).
+
+VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS=1: prefill. The attention over the
+gathered bf16 keys runs on aiter's OPUS kernel
+(pa_sparse_prefill_opus -> opus_mla_v4_prefill_a16w16_gfx1250, a prebuilt code
+object in the image's aiter 0.1.31.post1) as gfx950 runs it, from
+VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS_MIN_ROWS query rows (1024, gfx950's gate)
+upward. The dequantize-and-gather of the keys is unchanged.
+
+Numerics: both keep bf16 queries against the dequantized records with fp32
+accumulation; the order of the sums changes, and the fused inverse RoPE rotates
+the fp32 value before the bf16 rounding instead of after it.
+
+With both switches off every call takes the path it took before. Tests: the
+gates (host), and the split-K kernels compile for gfx1250 at this model's
+shapes without a GPU (gfx1250_mla_compile.py, a fake Triton target). Nothing
+here has run on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../deepseek_v41/amd/gfx1250_mla_compile.py   | 111 ++++++++++++++++++
+ .../amd/test_gfx1250_mla_compile.py           |  22 ++++
+ .../amd/test_gfx1250_mla_switches.py          |  76 ++++++++++++
+ vllm/models/deepseek_v41/amd/rocm.py          |   5 +-
+ .../v1/attention/ops/rocm_aiter_mla_sparse.py |  64 +++++++++-
+ 5 files changed, 272 insertions(+), 6 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_mla_switches.py
+
+diff --git a/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py b/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
+new file mode 100644
+index 0000000..46726db
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/gfx1250_mla_compile.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compile, for gfx1250 and without a GPU, the Triton kernels the gfx1250 sparse
++MLA switches bring into use, at DeepSeek-V4.1-Flash's shapes. Run as a script
++(`python3 gfx1250_mla_compile.py`); it prints one line a kernel and exits 1 if
++any fails. It is a script because the target has to be set before vLLM decides
++whether Triton is usable: test_gfx1250_mla_compile.py runs it in a process of
++its own.
++
++This shows the kernels build for the target. It does not run them.
++"""
++
++import os
++import sys
++import traceback
++
++# An empty device list is vLLM's "the devices come later": Triton stays on.
++os.environ["HIP_VISIBLE_DEVICES"] = ""
++os.environ["CUDA_VISIBLE_DEVICES"] = ""
++
++import torch  # noqa: E402
++from triton.backends.compiler import GPUTarget  # noqa: E402
++from triton.runtime import driver  # noqa: E402
++
++
++class _Gfx1250:
++    """The target Triton's HIP driver reports on an MI455X."""
++
++    def get_current_target(self):
++        return GPUTarget("hip", "gfx1250", 32)
++
++    def get_current_device(self):
++        return 0
++
++    def get_current_stream(self, device):
++        return 0
++
++
++driver.set_active(_Gfx1250())
++
++from vllm.triton_utils import HAS_TRITON  # noqa: E402
++from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops  # noqa: E402
++
++bf16, f32, u8, i32, i64 = (
++    torch.bfloat16,
++    torch.float32,
++    torch.uint8,
++    torch.int32,
++    torch.int64,
++)
++HEADS, NOPE, ROPE, D = 64, 448, 64, 512
++ROWS = 32  # decode rows of the launch (a runtime value)
++V4_STRIDE = 64 * 576 + 64 * 8
++
++
++def _decode_partial(has_extra, splits):
++    ops._sparse_attn_decode_partial_kernel.warmup(
++        bf16, u8, i32, i32, u8, i32, i32, f32, f32, f32,
++        HEADS * D, D, V4_STRIDE, V4_STRIDE,
++        splits * HEADS, HEADS, splits * HEADS * D, HEADS * D, D,
++        4096, 4096, 32, 32, 0.044194173824159216, HEADS,
++        HAS_EXTRA=has_extra, NOPE_DIM=NOPE, NOPE_BLOCK=512, ROPE_DIM=ROPE,
++        IS_FNUZ_MAIN=False, IS_FNUZ_EXTRA=False, BLOCK_H=16, BLOCK_K=32,
++        NUM_SPLITS=splits, NUM_STAGES=1, num_warps=4,
++        grid=(ROWS, splits, HEADS // 16),
++    )  # fmt: skip
++
++
++def _decode_reduce(fuse_inv_rope, splits):
++    ops._sparse_attn_decode_reduce_kernel.warmup(
++        f32, f32, f32, f32, bf16,
++        i64 if fuse_inv_rope else None, f32 if fuse_inv_rope else None, None,
++        HEADS * D, D, 0, D // 32,
++        splits * HEADS, HEADS, splits * HEADS * D, HEADS * D, D,
++        ROPE if fuse_inv_rope else 0, HEADS,
++        HAS_ATTN_SINK=True, ADAPTIVE_SPLITS=False, COMB_DIM=D, BLOCK_H=1,
++        NUM_SPLITS=splits, SPLITS_PAD=1 << (splits - 1).bit_length(),
++        FUSE_INV_ROPE=fuse_inv_rope, NOPE=NOPE, HALF=ROPE // 2, QUANT_OUT=False,
++        num_warps=4, grid=(ROWS, HEADS),
++    )  # fmt: skip
++
++
++KERNELS = [
++    # VLLM_DSV41_GFX1250_MLA_SPLITK=1
++    ("decode partial, SWA + top-k, 2 splits", lambda: _decode_partial(True, 2)),
++    ("decode partial, SWA only, 8 splits", lambda: _decode_partial(False, 8)),
++    ("decode reduce with the inverse RoPE", lambda: _decode_reduce(True, 2)),
++    ("decode reduce with the inverse RoPE, 8", lambda: _decode_reduce(True, 8)),
++    ("decode reduce without it", lambda: _decode_reduce(False, 1)),
++]
++
++
++def main() -> int:
++    if not HAS_TRITON:
++        print("SKIP: vLLM did not enable Triton here")
++        return 2
++    failed = 0
++    for name, build in KERNELS:
++        try:
++            build()
++            print(f"OK    {name}")
++        except Exception:
++            failed += 1
++            print(f"FAIL  {name}")
++            traceback.print_exc()
++    print(f"{len(KERNELS) - failed} of {len(KERNELS)} kernels compiled for gfx1250")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py b/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
+new file mode 100644
+index 0000000..65093e2
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_mla_compile.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The Triton kernels of the gfx1250 sparse MLA switches compile for gfx1250
++(no GPU: see gfx1250_mla_compile.py, which this runs in its own process)."""
++
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++
++def test_kernels_compile_for_gfx1250():
++    pytest.importorskip("triton")
++    script = Path(__file__).with_name("gfx1250_mla_compile.py")
++    done = subprocess.run(
++        [sys.executable, str(script)], capture_output=True, text=True, timeout=1800
++    )
++    if done.returncode == 2:
++        pytest.skip(done.stdout.strip().splitlines()[-1])
++    assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-6000:]
++    assert "5 of 5 kernels compiled for gfx1250" in done.stdout
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_mla_switches.py b/tests/models/deepseek_v41/amd/test_gfx1250_mla_switches.py
+new file mode 100644
+index 0000000..bbd0f86
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_mla_switches.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gfx1250 switches of the sparse MLA over the packed fp8_ds_mla cache:
++split-K decode (VLLM_DSV41_GFX1250_MLA_SPLITK) and prefill attention on
++aiter's OPUS kernel (VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS). Host only."""
++
++import torch
++
++from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
++
++
++def test_everything_is_off_by_default(monkeypatch):
++    assert not ops._GFX1250_MLA_SPLITK and not ops._GFX1250_MLA_PREFILL_OPUS
++    # even on gfx1250
++    monkeypatch.setattr(ops, "_ON_GFX1250", True)
++    assert not ops.gfx1250_decode_splitk() and not ops.gfx1250_prefill_opus()
++
++
++def test_the_cache_switches_need_gfx1250(monkeypatch):
++    monkeypatch.setattr(ops, "_GFX1250_MLA_SPLITK", True)
++    monkeypatch.setattr(ops, "_GFX1250_MLA_PREFILL_OPUS", True)
++    monkeypatch.setattr(ops, "_ON_GFX1250", False)
++    assert not ops.gfx1250_decode_splitk() and not ops.gfx1250_prefill_opus()
++    monkeypatch.setattr(ops, "_ON_GFX1250", True)
++    assert ops.gfx1250_decode_splitk() and ops.gfx1250_prefill_opus()
++
++
++class _Rows:
++    """What `_can_use_aiter_sparse_prefill_opus` reads of a GPU tensor."""
++
++    def __init__(self, shape, dtype=torch.bfloat16):
++        self.shape = shape
++        self.dtype = dtype
++        self.is_cuda = True
++        self.device = "gpu"
++
++    def stride(self, dim=None):
++        strides = [1]
++        for n in reversed(self.shape[1:]):
++            strides.insert(0, strides[0] * n)
++        return tuple(strides) if dim is None else strides[dim]
++
++
++def _prefill_args(rows, heads=64):
++    q = _Rows((rows, heads, 512))
++    kv = _Rows((4096, 512))
++    sink = _Rows((heads,), torch.float32)
++    return q, kv, sink, _Rows((rows, heads, 512))
++
++
++def test_prefill_opus_gate(monkeypatch):
++    monkeypatch.setattr(ops, "_ON_GFX1250", True)
++    # off: gfx1250 never takes OPUS, whatever the row count
++    assert not ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(8192), False)
++    monkeypatch.setattr(ops, "_GFX1250_MLA_PREFILL_OPUS", True)
++    assert ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(8192), False)
++    assert ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(1024), False)
++    assert not ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(1023), False)
++    monkeypatch.setattr(ops, "_GFX1250_MLA_PREFILL_OPUS_MIN_ROWS", 256)
++    assert ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(256), False)
++    # gfx950 keeps its own gate
++    monkeypatch.setattr(ops, "_ON_GFX1250", False)
++    assert not ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(256), False)
++    assert not ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(1023), True)
++    assert ops._can_use_aiter_sparse_prefill_opus(*_prefill_args(1024), True)
++
++
++def test_prefill_opus_gate_keeps_its_other_conditions(monkeypatch):
++    monkeypatch.setattr(ops, "_ON_GFX1250", True)
++    monkeypatch.setattr(ops, "_GFX1250_MLA_PREFILL_OPUS", True)
++    q, kv, sink, out = _prefill_args(4096)
++    assert not ops._can_use_aiter_sparse_prefill_opus(q, kv, None, out, False)
++    fp8 = _Rows((4096, 512), torch.float8_e4m3fn)
++    assert not ops._can_use_aiter_sparse_prefill_opus(q, fp8, sink, out, False)
++    wide = _Rows((4096, 64, 1024))
++    assert not ops._can_use_aiter_sparse_prefill_opus(q, kv, sink, wide, False)
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index 885f2e7..a186f88 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -72,6 +72,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
+ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+     build_prefill_topk_ragged_indices,
+     build_ragged_indices_from_dense,
++    gfx1250_decode_splitk,
+     rocm_inv_rope_einsum,
+     rocm_inverse_rope_mxfp8_rows,
+     rocm_inverse_rope_rows_,
+@@ -1668,7 +1669,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+             )
+             return q.shape[0]
+ 
+-        fuse_inv_rope = not on_gfx1250()
++        # gfx1250's single-pass decode kernel has no epilogue; its split-K
++        # kernels (VLLM_DSV41_GFX1250_MLA_SPLITK=1) rotate in the reduce.
++        fuse_inv_rope = not on_gfx1250() or gfx1250_decode_splitk()
+         assert output_mxfp8 is None or fuse_inv_rope, (
+             "MXFP8 decode output needs the fused inverse RoPE; only gfx950 "
+             "allocates it (see _alloc_attn_out)"
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 1725b7f..0831b86 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -4,6 +4,7 @@ import functools
+ import importlib
+ import inspect
+ import math
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from importlib.util import find_spec
+@@ -60,6 +61,35 @@ else:
+ 
+ logger = init_logger(__name__)
+ 
++# gfx1250 switches for the sparse MLA over the packed fp8_ds_mla cache, both off
++# by default (the cache format does not change with either):
++#   VLLM_DSV41_GFX1250_MLA_SPLITK=1        decode on the split-K partial and
++#       reduce kernels gfx942 runs, in place of the single-pass kernel of the
++#       un-tuned architectures. The reduce then applies the inverse RoPE and
++#       writes the caller's buffer, so a decode layer drops two launches.
++#   VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS=1  prefill attention over the gathered
++#       bf16 keys on aiter's OPUS kernel (opus_mla_v4_prefill_a16w16_gfx1250),
++#       as gfx950 runs it, from VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS_MIN_ROWS
++#       query rows (1024, gfx950's gate) upward.
++_GFX1250_MLA_SPLITK = os.environ.get("VLLM_DSV41_GFX1250_MLA_SPLITK", "0") == "1"
++_GFX1250_MLA_PREFILL_OPUS = (
++    os.environ.get("VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS", "0") == "1"
++)
++_GFX1250_MLA_PREFILL_OPUS_MIN_ROWS = int(
++    os.environ.get("VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS_MIN_ROWS", "1024")
++)
++
++
++def gfx1250_decode_splitk() -> bool:
++    """Whether gfx1250 decodes on the split-K kernels (see the switches)."""
++    return _ON_GFX1250 and _GFX1250_MLA_SPLITK
++
++
++def gfx1250_prefill_opus() -> bool:
++    """Whether gfx1250 prefill attention runs on aiter's OPUS kernel."""
++    return _ON_GFX1250 and _GFX1250_MLA_PREFILL_OPUS
++
++
+ FP8_DTYPE = current_platform.fp8_dtype()
+ _USE_FUSED_PAGED_MQA_LOGITS = _ON_GFX942 or _ON_GFX950 or _ON_RDNA
+ 
+@@ -85,8 +115,20 @@ def _get_aiter_sparse_prefill_opus() -> Callable[..., torch.Tensor] | None:
+     try:
+         from aiter.ops.pa_sparse_prefill_opus import pa_sparse_prefill_opus
+     except ImportError:
++        if gfx1250_prefill_opus():
++            logger.warning_once(
++                "VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS is set, but this aiter has "
++                "no pa_sparse_prefill_opus; prefill stays on the Triton kernel."
++            )
+         return None
+-    logger.info_once("Using AITER OPUS for large sparse MLA prefill on gfx950")
++    if _ON_GFX1250:
++        logger.info_once(
++            "Using AITER OPUS for sparse MLA prefill on gfx1250 from %d query "
++            "rows (VLLM_DSV41_GFX1250_MLA_PREFILL_OPUS)",
++            _GFX1250_MLA_PREFILL_OPUS_MIN_ROWS,
++        )
++    else:
++        logger.info_once("Using AITER OPUS for large sparse MLA prefill on gfx950")
+     return pa_sparse_prefill_opus
+ 
+ 
+@@ -4574,9 +4616,14 @@ def _can_use_aiter_sparse_prefill_opus(
+     output: torch.Tensor,
+     on_gfx950: bool = _ON_GFX950,
+ ) -> bool:
++    if on_gfx950:
++        min_queries = _GFX950_AITER_SPARSE_PREFILL_OPUS_MIN_QUERIES
++    elif gfx1250_prefill_opus():
++        min_queries = _GFX1250_MLA_PREFILL_OPUS_MIN_ROWS
++    else:
++        return False
+     return (
+-        on_gfx950
+-        and q.shape[0] >= _GFX950_AITER_SPARSE_PREFILL_OPUS_MIN_QUERIES
++        q.shape[0] >= min_queries
+         and q.is_cuda
+         and output.shape == q.shape
+         and kv.shape[-1] == q.shape[-1]
+@@ -5110,7 +5157,9 @@ def _rocm_sparse_attn_decode_ragged_triton(
+     comb_dim = nope_head_dim + rope_head_dim
+     is_fnuz = current_platform.is_fp8_fnuz()
+ 
+-    if not (_ON_GFX942 or _ON_GFX950):  # Fallback path for un-tuned architectures.
++    # Fallback path for un-tuned architectures; gfx1250 leaves it for the
++    # split-K kernels with VLLM_DSV41_GFX1250_MLA_SPLITK=1.
++    if not (_ON_GFX942 or _ON_GFX950 or gfx1250_decode_splitk()):
+         block_k = 16 if head_dim >= 256 else 32
+         _sparse_attn_decode_ragged_kernel[(num_queries, heads_blocks)](
+             q,
+@@ -5630,7 +5679,12 @@ def rocm_sparse_attn_decode(
+         direct_out = None
+     else:
+         assert output is not None
+-        direct_out = output if _ON_GFX950 and output.dtype == torch.bfloat16 else None
++        direct_out = (
++            output
++            if (_ON_GFX950 or gfx1250_decode_splitk())
++            and output.dtype == torch.bfloat16
++            else None
++        )
+     attn_out = _rocm_sparse_attn_decode_triton(
+         q=q,
+         main_cache=swa_k_cache,
+-- 
+2.53.0
+

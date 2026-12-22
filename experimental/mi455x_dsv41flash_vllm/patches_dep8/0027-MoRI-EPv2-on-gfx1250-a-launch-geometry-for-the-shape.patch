@@ -1,0 +1,78 @@
+From eca6c0e974fb1efc20ab922c86b11b36d040494e Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 21:35:03 +0000
+Subject: [PATCH 27/28] MoRI EPv2 on gfx1250: a launch geometry for the shapes
+ MoRI's table does not hold
+
+MoRI's default for an unswept shape is a 64x16 dispatch, which does not launch
+at hidden 5120 on gfx1250 (DeepSeek-V4.1-Flash: 'ep_dispatch' failed: invalid
+argument, in the profiling run), and its 8-warp combine returned wrong rows
+from 512 tokens a rank on. Such a shape gets dispatch 64x8 and combine 64x16;
+VLLM_MORI_EPV2_SCHEDULE sets another.
+---
+ .../device_communicators/all2all.py           | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/vllm/distributed/device_communicators/all2all.py b/vllm/distributed/device_communicators/all2all.py
+index a1196cd..76d9143 100644
+--- a/vllm/distributed/device_communicators/all2all.py
++++ b/vllm/distributed/device_communicators/all2all.py
+@@ -1117,6 +1117,41 @@ def _mori_epv2_arena_bytes(cfg) -> int:
+ # cco reserves each rank's window in 4 GiB steps.
+ _MORI_EPV2_WINDOW_ALIGN = 4 << 30
+ 
++# (max tokens, dispatch blocks, dispatch warps, combine blocks, combine warps).
++# MoRI's default for a shape its gfx1250 table does not hold is a 16-warp
++# dispatch, which does not launch at hidden 5120 (hipErrorInvalidValue), and an
++# 8-warp combine returned wrong rows from 512 tokens a rank on.
++_MORI_EPV2_GFX1250_SCHEDULE = ((None, 64, 8, 64, 16),)
++
++
++def _mori_epv2_gfx1250_schedule(world_size: int, kwargs: dict) -> tuple | None:
++    """The dispatch / combine geometry of a shape MoRI's gfx1250 table does not
++    hold, or None where MoRI has one (or the GPU is not gfx1250).
++
++    `VLLM_MORI_EPV2_SCHEDULE` ("max:db:dw:cb:cw,...", "-" for no bound) sets it
++    for every shape.
++    """
++    from vllm.platforms.rocm import on_gfx1250
++
++    if not on_gfx1250():
++        return None
++    spec = os.environ.get("VLLM_MORI_EPV2_SCHEDULE")
++    if spec:
++        return tuple(
++            tuple(None if v == "-" else int(v) for v in bucket.split(":"))
++            for bucket in spec.split(",")
++        )
++    from mori.ops.dispatch_combine_v2.hip_tuning_configs import lookup
++
++    tuned = lookup(
++        world_size,
++        kwargs["hidden_dim"],
++        kwargs["num_experts_per_token"],
++        "bf16",
++        kwargs["num_experts_per_rank"],
++    )
++    return None if tuned.get("schedule") else _MORI_EPV2_GFX1250_SCHEDULE
++
+ 
+ @dataclass(slots=True)
+ class _MoriEPv2Window:
+@@ -1178,11 +1213,13 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
+             EpDispatchCombineOp,
+         )
+ 
++        schedule = _mori_epv2_gfx1250_schedule(self.world_size, kwargs)
+         config = EpDispatchCombineConfig(
+             rank=self.rank,
+             world_size=self.world_size,
+             data_type=torch.bfloat16,
+             combine_mode="gather",
++            **({} if schedule is None else {"schedule": schedule}),
+             **kwargs,
+         )
+         # Each op carves its arena out of a cco window, which only reserves
+-- 
+2.53.0
+

@@ -1,0 +1,686 @@
+From 0be06976aff5a79e7cb7379d0e57587ff66e3cd6 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:36:58 +0000
+Subject: [PATCH 1/2] gfx1250 DSpark draft step: SWA metadata in the draft
+ graph, fused decode metadata, grouped-GEMM rows for the draft MoE (three
+ switches)
+
+On gfx1250 the DSpark speculator rebuilds the draft block's attention metadata
+on the host before every draft step ("cannot update draft decode metadata in
+place; falling back to rebuilding attention metadata eagerly"): the ROCm SWA
+builder says it can refresh its metadata in place on gfx950 only. The refresh
+(ops/swa_decode_meta.update) is plain Triton and writes the builder's own
+buffers, which the metadata of either build views.
+
+All off by default, read in amd/gfx1250_draft.py, no effect off gfx1250:
+
+VLLM_DSV41_GFX1250_DRAFT_META=1: the SWA builder supports the in-place
+refresh, so the draft's FULL graph records it (one or two launches a SWA cache
+group) and a replayed draft step builds no metadata on the host.
+
+VLLM_DSV41_GFX1250_DECODE_META=1: a decode batch's SWA metadata (the target's
+causal rows, the draft block) is built by ops/swa_decode_meta.build in one or
+two launches a SWA cache group instead of 8, as on gfx950.
+
+VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG=1: AITER's grouped-GEMM table has rows for
+24, 48, 96, ... experts a rank of hidden 5120 / intermediate 2304 but none for
+the draft MoE's 16 (128 experts under EP8), so the draft's GEMMs run AITER's
+default tile (the "no grouped CSV config matched (... experts=16 topk=3 ...)"
+lines). The draft model registers rows for its expert count when it is
+created, copied from the nearest tuned expert count of each activation format
+and combine; a row AITER tuned for the same GEMM still wins.
+
+With the switches off the code paths are the ones of today: the class
+attribute and _max_rows() evaluate as before, and the draft model's
+constructor does not call into the new module's registration.
+
+Host-only tests: tests/models/deepseek_v41/amd/test_gfx1250_draft.py. Not run
+on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../deepseek_v41/amd/test_gfx1250_draft.py    | 285 ++++++++++++++++++
+ vllm/models/deepseek_v41/amd/dspark.py        |  15 +-
+ vllm/models/deepseek_v41/amd/gfx1250_draft.py | 229 ++++++++++++++
+ .../deepseek_v41/amd/ops/swa_decode_meta.py   |  17 +-
+ vllm/models/deepseek_v41/amd/rocm.py          |   6 +-
+ 5 files changed, 545 insertions(+), 7 deletions(-)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_draft.py
+ create mode 100644 vllm/models/deepseek_v41/amd/gfx1250_draft.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_draft.py b/tests/models/deepseek_v41/amd/test_gfx1250_draft.py
+new file mode 100644
+index 0000000..5fb5867
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_draft.py
+@@ -0,0 +1,285 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-only tests of the gfx1250 draft-step switches (no GPU)."""
++
++import os
++import sys
++
++import pytest
++
++from vllm.models.deepseek_v41.amd import gfx1250_draft as gd
++
++_ENV = (
++    gd.DRAFT_META,
++    gd.DECODE_META,
++    gd.DRAFT_MOE_CONFIG,
++)
++
++
++@pytest.fixture(autouse=True)
++def _clean(monkeypatch):
++    for name in _ENV:
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setattr(gd, "_REGISTERED", set())
++
++
++@pytest.fixture
++def on_gfx1250(monkeypatch):
++    monkeypatch.setattr(gd, "_on_gfx1250", lambda: True)
++
++
++@pytest.fixture
++def aiter_on_gfx1250(monkeypatch, tmp_path, on_gfx1250):
++    """AITER asks rocminfo for the GPU when it is imported; answer for it on a
++    host without one. Its grouped-GEMM table and lookups are per process, so
++    they are put back after the test."""
++    tool = tmp_path / "rocminfo"
++    tool.write_text("#!/bin/sh\necho '  Name:                    gfx1250'\n")
++    tool.chmod(0o755)
++    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
++    monkeypatch.setenv("CU_NUM", "256")
++    pytest.importorskip("aiter")
++    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
++
++    def reset():
++        grouped._GROUPED_CONFIG_CACHE.clear()
++        grouped._find_grouped_config.cache_clear()
++        grouped._widest_grouped_tile.cache_clear()
++
++    reset()
++    yield grouped
++    reset()
++
++
++# --- the switches -----------------------------------------------------------
++
++
++@pytest.mark.parametrize("switch", [gd.draft_meta, gd.decode_meta, gd.draft_moe_config])
++def test_switches_are_off_by_default(switch, on_gfx1250):
++    assert switch() is False
++
++
++@pytest.mark.parametrize(
++    ("name", "switch"),
++    [
++        (gd.DRAFT_META, gd.draft_meta),
++        (gd.DECODE_META, gd.decode_meta),
++        (gd.DRAFT_MOE_CONFIG, gd.draft_moe_config),
++    ],
++)
++def test_a_switch_needs_1_and_gfx1250(monkeypatch, name, switch):
++    monkeypatch.setenv(name, "1")
++    monkeypatch.setattr(gd, "_on_gfx1250", lambda: False)
++    assert switch() is False
++    monkeypatch.setattr(gd, "_on_gfx1250", lambda: True)
++    assert switch() is True
++    monkeypatch.setenv(name, "0")
++    assert switch() is False
++    monkeypatch.setenv(name, "yes")
++    with pytest.raises(ValueError, match=name):
++        switch()
++
++
++def test_each_switch_reads_only_its_own_variable(monkeypatch, on_gfx1250):
++    monkeypatch.setenv(gd.DRAFT_META, "1")
++    assert (gd.draft_meta(), gd.decode_meta(), gd.draft_moe_config()) == (
++        True,
++        False,
++        False,
++    )
++
++
++# --- the derived rows -------------------------------------------------------
++
++
++def _row(experts, token, *, qa="fp4", fused="1", tile_m="16", gfx="gfx1250", **kw):
++    row = {
++        "gfx": gfx,
++        "cu_num": "256",
++        "token": str(token),
++        "model_dim": "5120",
++        "inter_dim": "2304",
++        "expert": str(experts),
++        "topk": "-1",
++        "act_type": "ActivationType.Silu",
++        "dtype": "torch.bfloat16",
++        "q_dtype_a": qa,
++        "q_dtype_w": "fp4",
++        "ep_fused": fused,
++        "q_type": "QuantType.per_1x32",
++        "tile_m": tile_m,
++        "us": "70.5",
++        "kernelName1": "k1",
++        "kernelName2": "k2",
++    }
++    row.update(kw)
++    return row
++
++
++def _derive(rows, experts=16):
++    return gd.derive_expert_rows(rows, experts=experts, model_dim=5120, inter_dim=2304)
++
++
++def test_rows_are_copied_from_the_smallest_tuned_count_above():
++    rows = [
++        _row(48, 64, tile_m="16"),
++        _row(24, 64, tile_m="32"),
++        _row(24, 1024, tile_m="64"),
++        _row(8, 64, tile_m="128"),
++    ]
++    derived = _derive(rows)
++    tiles = [(r["token"], r["tile_m"]) for r in derived]
++    assert tiles == [("64", "32"), ("1024", "64")]
++    for r in derived:
++        assert r["expert"] == "16"
++        # any top-k, and no measured time: a row tuned for the GEMM beats it
++        assert r["topk"] == "" and r["us"] == ""
++        assert r["kernelName1"] == "" and r["kernelName2"] == ""
++    # the table's own rows are not edited
++    assert rows[1]["expert"] == "24" and rows[1]["us"] == "70.5"
++
++
++def test_without_a_larger_count_the_largest_below_is_copied():
++    derived = _derive([_row(8, 64, tile_m="128"), _row(12, 64, tile_m="96")])
++    assert [r["tile_m"] for r in derived] == ["96"]
++
++
++def test_each_activation_format_and_combine_has_its_own_source():
++    rows = [
++        _row(24, 64, qa="fp4", fused="1", tile_m="16"),
++        _row(48, 64, qa="fp4", fused="1", tile_m="99"),
++        _row(48, 64, qa="fp8", fused="", tile_m="32"),
++    ]
++    derived = {(r["q_dtype_a"], r["ep_fused"]): r["tile_m"] for r in _derive(rows)}
++    assert derived == {("fp4", "1"): "16", ("fp8", ""): "32"}
++
++
++def test_a_group_that_has_the_count_is_left_alone():
++    rows = [_row(16, 64, tile_m="8"), _row(24, 64), _row(48, 64, qa="fp8", fused="")]
++    derived = _derive(rows)
++    assert [(r["q_dtype_a"], r["expert"]) for r in derived] == [("fp8", "16")]
++
++
++def test_other_gpus_and_other_shapes_give_nothing():
++    rows = [
++        _row(24, 64, gfx="gfx950"),
++        _row(24, 64, model_dim="7168"),
++        _row(24, 64, inter_dim="576"),
++        _row("", 64),
++    ]
++    assert _derive(rows) == []
++
++
++# --- registration in AITER's table ------------------------------------------
++
++
++def _lookup(grouped, experts, token, *, fused, topk=-1, split=None):
++    import torch
++    from aiter import ActivationType, QuantType
++
++    return grouped._find_grouped_config(
++        token_num=grouped._get_padded_m(token),
++        split_m=split,
++        model_dim=5120,
++        inter_dim=2304,
++        experts=experts,
++        topk=topk,
++        activation=ActivationType.Silu,
++        dtype=torch.bfloat16,
++        # what vLLM's callers pass (the baseline log's lines)
++        q_dtype_a=torch.float4_e2m1fn_x2 if fused else torch.float8_e4m3fn,
++        q_dtype_w=torch.float4_e2m1fn_x2,
++        quant_type=QuantType.per_1x32,
++        ep_fused=fused,
++    )
++
++
++def test_switch_off_registers_nothing(aiter_on_gfx1250):
++    grouped = aiter_on_gfx1250
++    before = len(grouped._load_grouped_config_rows())
++    assert gd.register_draft_moe_rows(16, 5120, 2304) == 0
++    assert len(grouped._load_grouped_config_rows()) == before
++    # what the baseline log shows: the draft MoE's 16 experts a rank miss
++    assert _lookup(grouped, 16, 4096, fused=False, topk=3) is None
++    assert _lookup(grouped, 16, 4096, fused=True) is None
++
++
++def test_registered_rows_serve_the_draft_moe(monkeypatch, aiter_on_gfx1250):
++    grouped = aiter_on_gfx1250
++    monkeypatch.setenv(gd.DRAFT_MOE_CONFIG, "1")
++    main_before = dict(_lookup(grouped, 48, 4096, fused=True))
++    unfused_before = dict(_lookup(grouped, 48, 512, fused=False))
++    assert _lookup(grouped, 16, 4096, fused=True) is None  # cached miss
++
++    added = gd.register_draft_moe_rows(16, 5120, 2304)
++    assert added > 0
++    # the unfused a8w4 GEMMs (aiter_flydsl_mxfp4_bf16), keyed with top-k 3
++    for token in (64, 512, 4096, 8192):
++        row = _lookup(grouped, 16, token, fused=False, topk=3)
++        assert row is not None and row["expert"] == "16"
++        source = _lookup(grouped, 48, token, fused=False)
++        assert row["tile_m"] == source["tile_m"] and row["tile_n"] == source["tile_n"]
++    # MegaMoE's compact dispatch (fp4 wire, fused combine), split by its bound
++    for token in (100, 1000, 5000):
++        row = _lookup(grouped, 16, token, fused=True, split=token)
++        assert row is not None and row["expert"] == "16"
++        assert int(row["tile_m"]) > 0
++    # the target's rows are what they were
++    assert dict(_lookup(grouped, 48, 4096, fused=True)) == main_before
++    assert dict(_lookup(grouped, 48, 512, fused=False)) == unfused_before
++    # once a process
++    assert gd.register_draft_moe_rows(16, 5120, 2304) == 0
++
++
++def test_a_shape_aiter_has_no_rows_for_registers_nothing(monkeypatch, aiter_on_gfx1250):
++    grouped = aiter_on_gfx1250
++    monkeypatch.setenv(gd.DRAFT_MOE_CONFIG, "1")
++    before = len(grouped._load_grouped_config_rows())
++    assert gd.register_draft_moe_rows(16, 1234, 2304) == 0
++    assert len(grouped._load_grouped_config_rows()) == before
++
++
++def test_experts_per_rank():
++    class Parallel:
++        enable_expert_parallel = True
++        data_parallel_size = 8
++        tensor_parallel_size = 1
++
++    class Config:
++        parallel_config = Parallel()
++
++    class Hf:
++        dspark_n_routed_experts = 128
++        n_routed_experts = 384
++
++    assert gd.draft_experts_per_rank(Config(), Hf()) == 16
++    Parallel.enable_expert_parallel = False
++    assert gd.draft_experts_per_rank(Config(), Hf()) == 128
++    Hf.dspark_n_routed_experts = 0
++    assert gd.draft_experts_per_rank(Config(), Hf()) == 384
++
++
++# --- the fused decode metadata's gate ---------------------------------------
++
++
++def test_decode_meta_gate(monkeypatch):
++    if "vllm.platforms.rocm" not in sys.modules:
++        # vllm.platforms.rocm asks the GPU for its architecture when imported.
++        import torch
++
++        class _Props:
++            gcnArchName = "gfx1250"
++
++        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: _Props())
++    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta as swa
++
++    monkeypatch.setattr(swa, "_ON_GFX950", False)
++    monkeypatch.setattr(swa, "monokernel_cdna3_or_4", lambda: False)
++    monkeypatch.setattr(gd, "_on_gfx1250", lambda: True)
++    assert swa._max_rows() == 0
++    monkeypatch.setenv(gd.DRAFT_META, "1")
++    assert swa._max_rows() == 0  # the draft switch alone leaves build as it is
++    monkeypatch.setenv(gd.DECODE_META, "1")
++    assert swa._max_rows() == sys.maxsize
++    monkeypatch.setattr(gd, "_on_gfx1250", lambda: False)
++    assert swa._max_rows() == 0
+diff --git a/vllm/models/deepseek_v41/amd/dspark.py b/vllm/models/deepseek_v41/amd/dspark.py
+index d9491da..1805977 100644
+--- a/vllm/models/deepseek_v41/amd/dspark.py
++++ b/vllm/models/deepseek_v41/amd/dspark.py
+@@ -52,7 +52,12 @@ from vllm.models.deepseek_v4.common.spec_decode import (
+     context_wkv_quant_config,
+     duplicate_context_wkv_weights,
+ )
+-from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_sample
++from vllm.models.deepseek_v41.amd import (
++    akr_draft,
++    akr_hooks,
++    akr_sample,
++    gfx1250_draft,
++)
+ 
+ from .model import (
+     DeepseekV4DecoderLayer,
+@@ -382,6 +387,14 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
+         self.pad_shared_expert = getattr(
+             self.quant_config, "weight_block_size", None
+         ) is not None and not _use_sequence_parallel(vllm_config)
++        # gfx1250, VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG=1: AITER's grouped-GEMM
++        # rows for the draft MoE's experts per rank, before its layers exist.
++        if gfx1250_draft.draft_moe_config():
++            gfx1250_draft.register_draft_moe_rows(
++                gfx1250_draft.draft_experts_per_rank(vllm_config, self.config),
++                self.config.hidden_size,
++                self.config.moe_intermediate_size,
++            )
+         self.model = DSparkDeepseekV4Model(
+             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+         )
+diff --git a/vllm/models/deepseek_v41/amd/gfx1250_draft.py b/vllm/models/deepseek_v41/amd/gfx1250_draft.py
+new file mode 100644
+index 0000000..393bea8
+--- /dev/null
++++ b/vllm/models/deepseek_v41/amd/gfx1250_draft.py
+@@ -0,0 +1,229 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Switches for the DSpark draft step and per-step fixed costs of
++DeepSeek-V4.1 on gfx1250 (MI455X). All of them are off unless set to 1, and
++all of them do nothing on another GPU.
++
++  VLLM_DSV41_GFX1250_DRAFT_META        The draft block's SWA attention metadata
++      is refreshed in place by `ops/swa_decode_meta.update`, so the DSpark FULL
++      graph records it and a replayed draft step builds no metadata on the
++      host (gfx950 runs it this way). Off: the speculator rebuilds the draft
++      metadata eagerly before every draft step.
++  VLLM_DSV41_GFX1250_DECODE_META       A decode batch's SWA metadata (the
++      target's causal rows and the draft block) is built by
++      `ops/swa_decode_meta.build` in one or two launches a SWA cache group
++      instead of 8 (gfx950 runs it this way).
++  VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG  AITER's grouped-GEMM table has no row
++      for the draft MoE's experts per rank (128 experts: 16 a rank under EP8),
++      so its GEMMs run AITER's default tile. This registers rows for that
++      expert count, copied from the nearest tuned expert count of the same
++      hidden and intermediate size (`register_draft_moe_rows`). With
++      `--moe-backend aiter_mega_moe` the rows set the compact dispatch's tile,
++      so every EP rank has to set it the same (MegaMoE's settings check
++      refuses ranks that differ).
++
++Nothing here changes what a kernel computes except the draft MoE's tile, which
++changes neither its inputs nor its routing.
++"""
++
++import os
++from collections.abc import Iterable, Mapping
++from typing import Any
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++DRAFT_META = "VLLM_DSV41_GFX1250_DRAFT_META"
++DECODE_META = "VLLM_DSV41_GFX1250_DECODE_META"
++DRAFT_MOE_CONFIG = "VLLM_DSV41_GFX1250_DRAFT_MOE_CONFIG"
++
++
++def _on_gfx1250() -> bool:
++    from vllm.platforms import current_platform
++
++    if not current_platform.is_rocm():
++        return False
++    from vllm.platforms.rocm import on_gfx1250
++
++    return on_gfx1250()
++
++
++def _switch(name: str) -> bool:
++    value = os.environ.get(name, "0")
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
++    return value == "1" and _on_gfx1250()
++
++
++def draft_meta() -> bool:
++    """Whether the draft block's SWA metadata is refreshed in place."""
++    return _switch(DRAFT_META)
++
++
++def decode_meta() -> bool:
++    """Whether decode batches' SWA metadata takes swa_decode_meta.build."""
++    return _switch(DECODE_META)
++
++
++def draft_moe_config() -> bool:
++    """Whether the draft MoE's grouped-GEMM rows are registered."""
++    return _switch(DRAFT_MOE_CONFIG)
++
++
++# The columns of AITER's grouped-GEMM table that name the GEMM a row was tuned
++# for, other than its expert count, its token bucket and its top-k.
++_SHAPE_KEYS = (
++    "gfx",
++    "cu_num",
++    "act_type",
++    "dtype",
++    "q_dtype_a",
++    "q_dtype_w",
++    "ep_fused",
++    "q_type",
++    "use_g1u1",
++    "doweight_stage1",
++)
++
++
++def _cell(row: Mapping[str, Any], key: str) -> str:
++    value = str(row.get(key) or "").strip()
++    if value.lower() in ("nan", "none"):
++        return ""
++    try:
++        number = float(value)
++    except ValueError:
++        return value
++    return str(int(number)) if number == int(number) else value
++
++
++def derive_expert_rows(
++    rows: Iterable[Mapping[str, Any]],
++    *,
++    experts: int,
++    model_dim: int,
++    inter_dim: int,
++    gfx: str = "gfx1250",
++) -> list[dict[str, Any]]:
++    """Rows for `experts` experts a rank, copied from the tuned rows of the
++    same `gfx`, `model_dim` and `inter_dim`.
++
++    The rows are grouped by what else they were tuned for (activation format,
++    fused combine or not, ...). A group that already has a row for `experts`
++    gives nothing. Otherwise the group's rows of one expert count are copied:
++    the smallest tuned count above `experts`, else the largest below it. A
++    copy keeps the tiles of its token bucket, matches any top-k and has no
++    measured time, so a row AITER tuned for the same GEMM always wins over it.
++    """
++    groups: dict[tuple[str, ...], dict[int, list[Mapping[str, Any]]]] = {}
++    for row in rows:
++        if (
++            _cell(row, "gfx") != gfx
++            or _cell(row, "model_dim") != str(model_dim)
++            or _cell(row, "inter_dim") != str(inter_dim)
++            or not _cell(row, "expert").isdigit()
++        ):
++            continue
++        key = tuple(_cell(row, k) for k in _SHAPE_KEYS)
++        groups.setdefault(key, {}).setdefault(int(_cell(row, "expert")), []).append(row)
++    derived: list[dict[str, Any]] = []
++    for by_experts in groups.values():
++        if experts in by_experts:
++            continue
++        above = [count for count in by_experts if count > experts]
++        source = min(above) if above else max(by_experts)
++        for row in by_experts[source]:
++            copy = dict(row)
++            copy["expert"] = str(experts)
++            copy["topk"] = ""
++            for measured in ("us", "tflops", "bw"):
++                if measured in copy:
++                    copy[measured] = ""
++            copy["kernelName1"] = copy["kernelName2"] = ""
++            derived.append(copy)
++    return derived
++
++
++_REGISTERED: set[tuple[int, int, int]] = set()
++
++
++def register_draft_moe_rows(experts: int, model_dim: int, inter_dim: int) -> int:
++    """Give AITER's grouped-GEMM table rows for `experts` experts a rank
++    (`derive_expert_rows`), for this process. Runs when the draft model is
++    created, before its MoE layers and MegaMoE's runtime are. Returns the
++    number of rows added; 0 with the switch off, on a second call, or when
++    AITER has nothing to copy from (one log line says so)."""
++    if not draft_moe_config():
++        return 0
++    key = (experts, model_dim, inter_dim)
++    if key in _REGISTERED:
++        return 0
++    _REGISTERED.add(key)
++    try:
++        from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
++    except Exception as err:  # noqa: BLE001
++        logger.warning(
++            "%s=1: this AITER has no gfx1250 grouped MoE (%s); the draft MoE "
++            "keeps AITER's default tile",
++            DRAFT_MOE_CONFIG,
++            err,
++        )
++        return 0
++    needed = ("_load_grouped_config_rows", "_find_grouped_config", "get_gfx")
++    if any(not hasattr(grouped, name) for name in needed):
++        logger.warning(
++            "%s=1: this AITER's grouped MoE has no config table to extend; the "
++            "draft MoE keeps AITER's default tile",
++            DRAFT_MOE_CONFIG,
++        )
++        return 0
++    table = grouped._load_grouped_config_rows()
++    derived = derive_expert_rows(
++        table,
++        experts=experts,
++        model_dim=model_dim,
++        inter_dim=inter_dim,
++        gfx=str(grouped.get_gfx()),
++    )
++    if not derived:
++        logger.warning(
++            "%s=1: AITER's grouped-GEMM table has no %s row of hidden %d, "
++            "intermediate %d to copy for %d experts a rank (or already has "
++            "them); nothing registered",
++            DRAFT_MOE_CONFIG,
++            grouped.get_gfx(),
++            model_dim,
++            inter_dim,
++            experts,
++        )
++        return 0
++    # The list is AITER's cache of the table (keyed by its path), which every
++    # lookup of this process reads.
++    table.extend(derived)
++    grouped._find_grouped_config.cache_clear()
++    widest = getattr(grouped, "_widest_grouped_tile", None)
++    if widest is not None:
++        widest.cache_clear()
++    logger.info(
++        "DSpark draft MoE: %d grouped-GEMM rows registered for %d experts a "
++        "rank (hidden %d, intermediate %d), copied from AITER's nearest tuned "
++        "expert count",
++        len(derived),
++        experts,
++        model_dim,
++        inter_dim,
++    )
++    return len(derived)
++
++
++def draft_experts_per_rank(vllm_config, hf_config) -> int:
++    """The draft MoE's experts on one EP rank."""
++    experts = int(
++        getattr(hf_config, "dspark_n_routed_experts", 0) or hf_config.n_routed_experts
++    )
++    parallel = vllm_config.parallel_config
++    if not parallel.enable_expert_parallel:
++        return experts
++    ep_size = parallel.data_parallel_size * parallel.tensor_parallel_size
++    return experts // ep_size
+diff --git a/vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py b/vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py
+index 0cf9694..5b07bea 100644
+--- a/vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py
++++ b/vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py
+@@ -24,6 +24,13 @@ On gfx950, decode batches, causal or the draft block, use it; on gfx942 with
+ --monokernel (`ops.monokernel_cdna3_or_4()`), those of up to GFX942_MAX_ROWS
+ rows, in one program. Other batches take the rest of
+ DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
++
++On gfx1250 it is off unless a switch of amd/gfx1250_draft.py asks for it:
++VLLM_DSV41_GFX1250_DECODE_META=1 for `build` (decode batches, as on gfx950),
++VLLM_DSV41_GFX1250_DRAFT_META=1 for `update` (the DSpark draft block's
++metadata refreshed in place, inside the draft's FULL graph). Both use the
++kernels below unchanged; a batch of up to GFX942_MAX_ROWS rows takes one
++program there.
+ tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the
+ vLLM ops that it replaces.
+ """
+@@ -32,6 +39,7 @@ import sys
+ 
+ import torch
+ 
++from vllm.models.deepseek_v41.amd import gfx1250_draft
+ from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
+ from vllm.platforms.rocm import _ON_GFX950
+ from vllm.triton_utils import tl, triton
+@@ -50,7 +58,7 @@ SCAN_BLOCK = 1024
+ 
+ def _max_rows() -> int:
+     """Rows of the largest decode batch that this file builds (0: none)."""
+-    if _ON_GFX950:
++    if _ON_GFX950 or gfx1250_draft.decode_meta():
+         return sys.maxsize
+     return GFX942_MAX_ROWS if monokernel_cdna3_or_4() else 0
+ 
+@@ -392,9 +400,12 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
+ 
+ 
+ def update(builder, metadata) -> None:
+-    """Refresh in place, on gfx950, the decode metadata that build made, as
++    """Refresh in place, on gfx950 (and on gfx1250 with
++    VLLM_DSV41_GFX1250_DRAFT_META=1), the decode metadata that build or the
++    rest of DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build made, as
+     DeepseekSparseSWAMetadataBuilder.update_draft_decode_metadata does, and
+-    its ragged form."""
++    its ragged form. Both builds return views of the builder's buffers, which
++    are what launch writes."""
+     num_tokens = metadata.num_decode_tokens
+     if num_tokens == 0:
+         return
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index 885f2e7..f5feeea 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -33,7 +33,7 @@ from vllm.models.deepseek_v4.amd.rocm import (
+     _plain_fp8_sparse_mla,
+     _register_plain_fp8_kv_scales,
+ )
+-from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
++from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla, gfx1250_draft
+ from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
+ from vllm.models.deepseek_v41.attention import (
+     DeepseekV4Attention,
+@@ -500,8 +500,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
+         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+ 
+     # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too
+-    # (gfx950 only).
+-    supports_draft_decode_metadata_update = _ON_GFX950
++    # (gfx950; gfx1250 with VLLM_DSV41_GFX1250_DRAFT_META=1).
++    supports_draft_decode_metadata_update = _ON_GFX950 or gfx1250_draft.draft_meta()
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+-- 
+2.53.0
+

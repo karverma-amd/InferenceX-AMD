@@ -1,0 +1,1979 @@
+From a15005466729a06e7546ab2584c5b44fb2df3cc2 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:57:03 +0000
+Subject: [PATCH 34/34] gfx1250 MXFP4 indexer: scorers that read the natural
+ cache in place (VLLM_DSV41_GFX1250_INDEXER_NATIVE, _CANDIDATES)
+
+The regular path on gfx1250 decodes every MXFP4 key to bf16 and scores every
+row of a request against the whole context on all eight index layers. Two
+switches, both off by default, neither changing the cache, the FP8 queries or
+the weights:
+
+VLLM_DSV41_GFX1250_INDEXER_NATIVE=1: decode rows of the layers that score the
+whole context run a Triton kernel on the packed keys and their scales
+(tl.dot_scaled), a key tile loaded once for a request's rows, -inf written
+only past each row's length.
+
+VLLM_DSV41_GFX1250_INDEXER_CANDIDATES=1: the candidate consumers score only
+their row's candidate keys, for decode rows and for prefill chunks from
+VLLM_DSV41_GFX1250_INDEXER_CANDIDATES_PREFILL_MIN_KEYS keys of context.
+
+aiter's gfx1250 MXFP4 scorer (OPUS mqa_logits_mxfp4) cannot read this cache:
+it takes values and scales as two planes and whole 64-key tiles.
+
+GPU check (MI455X): top-512 index sets identical to the regular path's at
+rows 1 and 32, contexts 4,096 and 65,536 tokens, prefill 256 rows.
+Host tests: tests/models/deepseek_v41/amd/test_gfx1250_mxfp4_indexer.py.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../amd/test_gfx1250_mxfp4_indexer.py         | 839 +++++++++++++++
+ vllm/models/deepseek_v41/amd/rocm.py          |  12 +
+ .../v1/attention/ops/rocm_aiter_mla_sparse.py |  51 +
+ .../ops/rocm_gfx1250_mxfp4_indexer.py         | 975 ++++++++++++++++++
+ 4 files changed, 1877 insertions(+)
+ create mode 100644 tests/models/deepseek_v41/amd/test_gfx1250_mxfp4_indexer.py
+ create mode 100644 vllm/v1/attention/ops/rocm_gfx1250_mxfp4_indexer.py
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_mxfp4_indexer.py b/tests/models/deepseek_v41/amd/test_gfx1250_mxfp4_indexer.py
+new file mode 100644
+index 0000000..b23fd65
+--- /dev/null
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_mxfp4_indexer.py
+@@ -0,0 +1,839 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host tests (no GPU) of the gfx1250 scorers of the natural MXFP4 indexer K
++cache (`rocm_gfx1250_mxfp4_indexer`).
++
++The kernels run in Triton's interpreter against a torch reference that decodes
++the cache by hand, and are compiled for gfx1250 in a subprocess. What only a
++GPU shows (the hardware's `v_wmma_scale` against this reference, the timing)
++is `gpu_check.py`'s.
++"""
++
++import json
++import os
++import re
++import subprocess
++import sys
++import textwrap
++import types
++
++# Triton's interpreter is chosen when a kernel is decorated, and vLLM keeps
++# Triton only with a GPU or with the devices explicitly empty: set both for
++# this module's import, then put the environment back for the other tests.
++_ENV = {"TRITON_INTERPRET": "1", "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
++_before = {name: os.environ.get(name) for name in _ENV}
++os.environ.update(_ENV)
++
++import pytest  # noqa: E402
++import torch  # noqa: E402
++
++from vllm.v1.attention.ops import rocm_gfx1250_mxfp4_indexer as idx  # noqa: E402
++
++for _name, _value in _before.items():
++    if _value is None:
++        del os.environ[_name]
++    else:
++        os.environ[_name] = _value
++
++# False when another test module imported Triton (or vLLM without it) first:
++# the kernels are then not interpreted, and the tests that run them are run by
++# `test_in_a_fresh_interpreter` in a process of their own instead.
++INTERPRETED = (
++    type(idx._mxfp4_native_paged_logits_kernel).__name__ == "InterpretedFunction"
++)
++interpreted = pytest.mark.skipif(
++    not INTERPRETED, reason="run by test_in_a_fresh_interpreter in this session"
++)
++
++H, D = 32, 128
++KEY_BYTES = D // 2 + D // 32
++_E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
++NEG_INF = float("-inf")
++
++
++def make_cache(num_blocks: int, block_keys: int, pad: int = 40, seed: int = 0):
++    """A pool of blocks `pad` bytes apart, the indexer K cache a strided slice
++    of it, as vLLM's block-major pool is."""
++    g = torch.Generator().manual_seed(seed)
++    shape = (num_blocks, block_keys * KEY_BYTES + pad)
++    pool = torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
++    lo, hi = block_keys * (D // 2), block_keys * KEY_BYTES
++    pool[:, lo:hi] = torch.randint(
++        118, 132, (num_blocks, hi - lo), dtype=torch.uint8, generator=g
++    )
++    return pool[:, :hi].unflatten(1, (block_keys, KEY_BYTES))
++
++
++def decode_cache(kv: torch.Tensor) -> torch.Tensor:
++    """[num_blocks, block_keys, D] float64: the keys, decoded by hand (the low
++    nibble the lower dim; an E8M0 scale every 32 dims)."""
++    nb, n = kv.shape[:2]
++    flat = kv.reshape(nb, -1)
++    vals = flat[:, : n * D // 2].reshape(nb, n, D // 2)
++    codes = flat[:, n * D // 2 :].reshape(nb, n, D // 32)
++    nib = torch.stack([vals & 0xF, vals >> 4], -1).reshape(nb, n, D).long()
++    v = _E2M1[nib & 7] * torch.where((nib & 8) != 0, -1.0, 1.0)
++    s = torch.pow(2.0, codes.double() - 127.0).repeat_interleave(32, dim=-1)
++    return v.double() * s
++
++
++def make_q(rows: int, seed: int = 1):
++    g = torch.Generator().manual_seed(seed)
++    q = (torch.randn(rows, H, D, generator=g) * 2).to(torch.float8_e4m3fn)
++    w = torch.rand(rows, H, generator=g) + 0.1
++    return q, w
++
++
++def ref_logits(keys, q, w, block_table_row, length):
++    k = keys[block_table_row.long().clamp(0, keys.shape[0] - 1)].reshape(-1, D)
++    k = k[:length]
++    return (torch.relu(k @ q.double().T) * w.double()).sum(1)
++
++
++def rel_err(got, want):
++    return float(((got.double() - want).abs() / want.abs().clamp_min(1e-3)).max())
++
++
++def ref_topk(logits, lens, out, k):
++    """`top_k_per_row_decode`: the k largest of `[0, lens[row])`, -1 padded."""
++    out.fill_(-1)
++    for r in range(logits.shape[0]):
++        n = int(lens[r])
++        if n <= 0:
++            continue
++        take = min(k, n)
++        out[r, :take] = logits[r, :n].topk(take).indices.to(torch.int32)
++
++
++# -- the dense kernel ---------------------------------------------------------
++@interpreted
++@pytest.mark.parametrize(
++    "block_keys,group", [(64, 1), (64, 3), (64, 6), (32, 6), (16, 2), (128, 6)]
++)
++def test_dense_matches_reference(block_keys, group):
++    kv = make_cache(12, block_keys)
++    keys = decode_cache(kv)
++    # Rows 0-5: one request's six rows; 6-8: another's; 9: padding (length 0).
++    table_a = [3, 1, 4, 0, 5, 9, 2, 6]
++    table_b = [7, 8, 2, 6, 0, 1, 11, 10]
++    bt = torch.tensor([table_a] * 6 + [table_b] * 3 + [[0] * 8], dtype=torch.int32)
++    top = min(8 * block_keys, 300)
++    lens = torch.tensor(
++        [top - 5 + i for i in range(6)] + [64, 65, 66, 0], dtype=torch.int32
++    )
++    rows = bt.shape[0]
++    q, w = make_q(rows)
++    width = 640
++    out = torch.full((rows, width), 7.0)
++    idx.native_paged_logits(q, kv, w, lens, bt, out, group=group, cus=3)
++    tile = idx.dense_tile_keys(block_keys)
++    for r in range(rows):
++        n = int(lens[r])
++        if n:
++            assert rel_err(out[r, :n], ref_logits(keys, q[r], w[r], bt[r], n)) < 1e-5
++        # -inf from the row's length through the tile that holds it ...
++        tail_end = (n // tile + 1) * tile
++        assert (out[r, n:tail_end] == NEG_INF).all()
++        # ... and nothing past the tile of the group's longest row.
++        g0 = r // group * group
++        longest = int(lens[g0 : g0 + group].max())
++        assert (out[r, (longest // tile + 1) * tile :] == 7.0).all()
++
++
++@interpreted
++def test_dense_group_straddles_two_requests():
++    """A group whose rows read different pages scores each off its own."""
++    kv = make_cache(10, 64)
++    keys = decode_cache(kv)
++    bt = torch.tensor(
++        [[3, 1, 4], [3, 1, 4], [7, 8, 2], [7, 8, 2], [5, 5, 5]], dtype=torch.int32
++    )
++    lens = torch.tensor([100, 101, 190, 191, 64], dtype=torch.int32)
++    q, w = make_q(5)
++    out = torch.full((5, 256), 7.0)
++    idx.native_paged_logits(q, kv, w, lens, bt, out, group=4, cus=2)
++    for r in range(5):
++        n = int(lens[r])
++        assert rel_err(out[r, :n], ref_logits(keys, q[r], w[r], bt[r], n)) < 1e-5
++        assert out[r, n] == NEG_INF
++
++
++@interpreted
++def test_dense_ignores_table_entries_past_a_row():
++    """Entries past a row's blocks are whatever was there: never read as
++    pages, and a wild one inside the group's reach reads page 0, not memory
++    outside the cache."""
++    kv = make_cache(6, 64)
++    keys = decode_cache(kv)
++    bt = torch.tensor(
++        [[2, 10**9, -7, 123456], [4, 5, 10**9, -1]], dtype=torch.int32
++    )
++    lens = torch.tensor([64, 128], dtype=torch.int32)
++    q, w = make_q(2)
++    out = torch.full((2, 512), 7.0)
++    idx.native_paged_logits(q, kv, w, lens, bt, out, group=2, cus=4)
++    for r in range(2):
++        n = int(lens[r])
++        assert rel_err(out[r, :n], ref_logits(keys, q[r], w[r], bt[r], n)) < 1e-5
++    assert (out[0, 64:192] == NEG_INF).all() and (out[1, 128:192] == NEG_INF).all()
++
++
++@interpreted
++def test_dense_length_at_the_width_and_the_table_width():
++    kv = make_cache(4, 64)
++    keys = decode_cache(kv)
++    bt = torch.tensor([[1, 3]], dtype=torch.int32)
++    lens = torch.tensor([128], dtype=torch.int32)
++    q, w = make_q(1)
++    out = torch.full((1, 128), 7.0)
++    idx.native_paged_logits(q, kv, w, lens, bt, out, group=6, cus=8)
++    assert rel_err(out[0], ref_logits(keys, q[0], w[0], bt[0], 128)) < 1e-5
++
++
++@interpreted
++@pytest.mark.parametrize("pad,unit", [(0, 16), (48, 16), (40, 8), (4, 4), (1, 1)])
++def test_block_stride_and_inputs_that_are_not_contiguous(pad, unit):
++    """Blocks any number of bytes apart are read as correctly (in 16-byte words
++    when the stride allows), and so are queries and weights that are slices."""
++    kv = make_cache(6, 64, pad=pad)
++    assert idx._block_stride(kv.view(6, -1)) == ((64 * KEY_BYTES + pad) // unit, unit)
++    keys = decode_cache(kv)
++    bt = torch.tensor([[2, 5, 0], [4, 1, 3]], dtype=torch.int32)
++    lens = torch.tensor([150, 192], dtype=torch.int32)
++    q, w = make_q(4)
++    q, w = q[::2], w[::2, :]
++    assert not q.is_contiguous() and not w.is_contiguous()
++    out = torch.full((2, 256), 7.0)
++    idx.native_paged_logits(q, kv, w, lens, bt, out, group=2, cus=2)
++    cands = make_candidates(2, 16, lens)
++    compact = torch.full((2, 128), 7.0)
++    idx.candidate_logits(q, kv, w, lens, bt, cands, 8, compact)
++    for r in range(2):
++        n = int(lens[r])
++        assert rel_err(out[r, :n], ref_logits(keys, q[r], w[r], bt[r], n)) < 1e-5
++        want, _ = ref_compact(keys, q[r], w[r], bt[r], n, cands[r])
++        live = torch.isfinite(want)
++        assert rel_err(compact[r][live], want[live]) < 1e-5
++        assert (compact[r][~live] == NEG_INF).all()
++
++
++@interpreted
++def test_dense_refuses_other_shapes():
++    kv = make_cache(2, 24)
++    q, w = make_q(1)
++    lens = torch.tensor([8], dtype=torch.int32)
++    bt = torch.zeros((1, 1), dtype=torch.int32)
++    with pytest.raises(ValueError, match="24 keys"):
++        idx.native_paged_logits(
++            q, kv, w, lens, bt, torch.empty(1, 64), group=1, cus=1
++        )
++    with pytest.raises(NotImplementedError, match="e4m3fn"):
++        idx.native_paged_logits(
++            q.float(), make_cache(2, 64), w, lens, bt, torch.empty(1, 64),
++            group=1, cus=1,
++        )  # fmt: skip
++    with pytest.raises(ValueError, match="uint8 a key"):
++        idx.native_paged_logits(
++            q, torch.zeros(2, 64, 132, dtype=torch.uint8), w, lens, bt,
++            torch.empty(1, 64), group=1, cus=1,
++        )  # fmt: skip
++
++
++# -- the candidate kernel -----------------------------------------------------
++def make_candidates(rows, num_candidates, lens, block=8, seed=3):
++    """Each row: a shuffle of its live candidate blocks (its last, partial one
++    included), -1 after them."""
++    g = torch.Generator().manual_seed(seed)
++    out = torch.full((rows, num_candidates), -1, dtype=torch.int32)
++    for r in range(rows):
++        live = -(-int(lens[r]) // block)
++        pick = torch.randperm(live, generator=g)[:num_candidates]
++        out[r, : pick.numel()] = pick.to(torch.int32)
++    return out
++
++
++def ref_compact(keys, q, w, bt_row, length, cand_row, block=8):
++    """The compact row and each slot's context position (-1: no key)."""
++    full = ref_logits(keys, q, w, bt_row, length)
++    slots = cand_row.numel() * block
++    pos = cand_row.long().repeat_interleave(block) * block + torch.arange(slots) % block
++    ok = (cand_row.repeat_interleave(block) >= 0) & (pos < length)
++    compact = torch.full((slots,), NEG_INF, dtype=torch.double)
++    compact[ok] = full[pos[ok]]
++    return compact, torch.where(ok, pos, -1)
++
++
++@interpreted
++@pytest.mark.parametrize("block_keys", [64, 32, 128])
++def test_candidate_logits_match_reference(block_keys):
++    kv = make_cache(20, block_keys, seed=5)
++    keys = decode_cache(kv)
++    tables = torch.stack([torch.randperm(20)[:16] for _ in range(3)]).to(torch.int32)
++    row_req = torch.tensor([0, 0, 1, 2, 2, 1], dtype=torch.int32)
++    longest = 16 * block_keys
++    lens = torch.tensor(
++        [longest, longest - 3, 100, 7, 0, min(longest, 517)], dtype=torch.int32
++    )
++    rows = lens.numel()
++    q, w = make_q(rows, seed=7)
++    cands = make_candidates(rows, 32, lens)
++    out = torch.full((rows, 32 * 8), 7.0)
++    idx.candidate_logits(q, kv, w, lens, tables, cands, 8, out, row_req)
++    for r in range(rows):
++        want, _ = ref_compact(
++            keys, q[r], w[r], tables[row_req[r]], int(lens[r]), cands[r]
++        )
++        live = torch.isfinite(want)
++        assert (out[r][~live] == NEG_INF).all()
++        if live.any():
++            assert rel_err(out[r][live], want[live]) < 1e-5
++    # One block-table row a query row, as decode has it.
++    out2 = torch.full((rows, 32 * 8), 7.0)
++    idx.candidate_logits(q, kv, w, lens, tables[row_req.long()], cands, 8, out2)
++    assert torch.equal(out, out2)
++
++
++@interpreted
++def test_candidate_shapes_refused():
++    assert idx.candidate_shape_error(2048, 8, 64) is None
++    assert idx.candidate_shape_error(2048, 8, 32) is None
++    assert "divide" in idx.candidate_shape_error(2048, 12, 64)
++    assert "straddle" in idx.candidate_shape_error(2048, 32, 16)
++    assert "whole" in idx.candidate_shape_error(2044, 8, 64)
++    kv = make_cache(2, 64)
++    q, w = make_q(1)
++    with pytest.raises(ValueError, match="whole"):
++        idx.candidate_logits(
++            q, kv, w, torch.tensor([8], dtype=torch.int32),
++            torch.zeros((1, 1), dtype=torch.int32),
++            torch.zeros((1, 12), dtype=torch.int32), 8, torch.empty(1, 96),
++        )  # fmt: skip
++
++
++@interpreted
++def test_remap_candidate_topk():
++    cands = torch.tensor([[5, 2, -1, -1], [0, 1, 2, 3]], dtype=torch.int32)
++    lens = torch.tensor([44, 30], dtype=torch.int32)
++    slots = torch.tensor(
++        [[0, 7, 8, 15, 16, -1, 4, 3, 9], [31, 30, 29, 28, 0, 8, 16, 24, -1]],
++        dtype=torch.int32,
++    )
++    idx.remap_candidate_topk(slots, cands, lens, 8)
++    # Row 0: block 5 is keys 40-47, of which the row sees 40-43; block 2 keys
++    # 16-23; slot 16 is a -1 candidate.
++    assert slots[0].tolist() == [40, -1, 16, 23, -1, -1, -1, 43, 17]
++    assert slots[1].tolist() == [-1, -1, 29, 28, 0, 8, 16, 24, -1]
++
++
++@interpreted
++@pytest.mark.parametrize("topk", [16, 48])
++def test_candidate_topk_is_the_masked_dense_topk(monkeypatch, topk):
++    """The consumer's result: the top-k of the row's keys inside its candidate
++    blocks, which is what masking the dense logits to them selects."""
++    monkeypatch.setattr(idx, "_top_k_rows", ref_topk)
++    kv = make_cache(16, 64, seed=11)
++    keys = decode_cache(kv)
++    tables = torch.stack([torch.randperm(16)[:12] for _ in range(4)]).to(torch.int32)
++    lens = torch.tensor([768, 500, 37, 9], dtype=torch.int32)
++    q, w = make_q(4, seed=13)
++    cands = make_candidates(4, 16, lens)
++    compact = torch.empty(4, 128)
++    out = torch.full((4, topk), 99, dtype=torch.int32)
++    idx._candidate_topk(q, kv, w, lens, tables, cands, 8, compact, out)
++    for r in range(4):
++        n = int(lens[r])
++        dense = ref_logits(keys, q[r], w[r], tables[r], n)
++        keep = torch.zeros(n, dtype=torch.bool)
++        for c in cands[r].tolist():
++            if c >= 0:
++                keep[c * 8 : c * 8 + 8] = True
++        masked = torch.where(keep, dense, torch.full_like(dense, NEG_INF))
++        want = set(masked.topk(min(topk, int(keep.sum()))).indices.tolist())
++        got = [i for i in out[r].tolist() if i >= 0]
++        assert len(got) == len(set(got)) == len(want)
++        assert set(got) == want
++        assert out[r].tolist().count(-1) == topk - len(want)
++
++
++# -- the op's side ------------------------------------------------------------
++def decode_metadata(lens, block_table, requires_padding=False, decode_lens=None):
++    """As the flattened decode path builds it: a length [rows, 1] and a
++    block-table row a decode token."""
++    rows = block_table.shape[0]
++    if lens.dim() == 1 and decode_lens is None:
++        lens = lens.unsqueeze(-1)
++    return types.SimpleNamespace(
++        seq_lens=lens,
++        block_table=block_table,
++        requires_padding=requires_padding,
++        decode_lens=(
++            torch.ones(rows, dtype=torch.int32) if decode_lens is None else decode_lens
++        ),
++    )
++
++
++@pytest.fixture
++def op(monkeypatch):
++    """The op's side with its GPU-only parts replaced: the workspace, the CU
++    count, the top-k."""
++    monkeypatch.setattr(idx, "_top_k_rows", ref_topk)
++    monkeypatch.setattr(idx, "_decode_workspace", lambda r, w: torch.full((r, w), 7.0))
++    monkeypatch.setattr(idx, "_cus", lambda: 4)
++    monkeypatch.setattr(idx, "_GROUP_ROWS", 6)
++    monkeypatch.setattr(idx, "NATIVE", True)
++    monkeypatch.setattr(idx, "CANDIDATES", True)
++    monkeypatch.setattr(idx, "ACTIVE", True)
++    return idx
++
++
++def scene(rows=7, topk=16, seed=17):
++    kv = make_cache(16, 64, seed=seed)
++    tables = torch.stack([torch.randperm(16)[:12] for _ in range(rows)]).to(torch.int32)
++    lens = torch.tensor([768, 767, 300, 64, 20, 5, 0][:rows], dtype=torch.int32)
++    q, w = make_q(rows, seed=seed + 1)
++    buf = torch.full((rows + 2, topk + 4), 99, dtype=torch.int32)
++    return kv, tables, lens, q, w, buf
++
++
++def ref_rows(kv, tables, lens, q, w, topk, cands=None):
++    keys = decode_cache(kv)
++    want = []
++    for r in range(lens.numel()):
++        n = int(lens[r])
++        dense = ref_logits(keys, q[r], w[r], tables[r], n)
++        if cands is not None:
++            keep = torch.zeros(n, dtype=torch.bool)
++            for c in cands[r].tolist():
++                if c >= 0:
++                    keep[c * 8 : c * 8 + 8] = True
++            where = keep.nonzero().flatten()
++            vals = dense[where]
++            want.append(set(where[vals.topk(min(topk, vals.numel())).indices].tolist()))
++        else:
++            want.append(set(dense.topk(min(topk, n)).indices.tolist()))
++    return want
++
++
++@interpreted
++def test_decode_rows_full_context_layer(op):
++    kv, tables, lens, q, w, buf = scene()
++    assert op.decode_rows(
++        q, kv, w, decode_metadata(lens, tables), 7, buf, 16, 1024, None, 0, False
++    )
++    want = ref_rows(kv, tables, lens, q, w, 16)
++    for r in range(7):
++        assert {i for i in buf[r, :16].tolist() if i >= 0} == want[r]
++    # Only the rows' top-k columns are written.
++    assert (buf[7:] == 99).all() and (buf[:, 16:] == 99).all()
++
++
++@interpreted
++def test_decode_rows_candidate_consumer(op):
++    kv, tables, lens, q, w, buf = scene()
++    cands = make_candidates(7, 16, lens)
++    assert op.decode_rows(
++        q, kv, w, decode_metadata(lens, tables), 7, buf, 16, 1024, cands, 8, False
++    )
++    want = ref_rows(kv, tables, lens, q, w, 16, cands)
++    for r in range(7):
++        assert {i for i in buf[r, :16].tolist() if i >= 0} == want[r]
++    assert (buf[7:] == 99).all() and (buf[:, 16:] == 99).all()
++
++
++@interpreted
++def test_decode_rows_which_layers_each_switch_takes(op, monkeypatch):
++    kv, tables, lens, q, w, buf = scene()
++    cands = make_candidates(7, 16, lens)
++    md = decode_metadata(lens, tables)
++    args = (q, kv, w, md, 7, buf, 16, 1024)
++    # Candidates only: the consumers; the full-context layers stay regular.
++    monkeypatch.setattr(op, "NATIVE", False)
++    assert op.decode_rows(*args, cands, 8, False)
++    assert not op.decode_rows(*args, None, 0, False)
++    assert not op.decode_rows(*args, cands, 8, True)
++    # Neither.
++    monkeypatch.setattr(op, "CANDIDATES", False)
++    assert not op.decode_rows(*args, cands, 8, False)
++    assert not op.decode_rows(*args, None, 0, False)
++
++
++@interpreted
++def test_decode_rows_native_only_masks_the_consumers_dense_logits(op, monkeypatch):
++    """Without the candidates switch a consumer keeps the regular masking and
++    top-k, over the native kernel's logits."""
++    monkeypatch.setattr(op, "CANDIDATES", False)
++    kv, tables, lens, q, w, buf = scene()
++    cands = make_candidates(7, 16, lens)
++    calls = []
++
++    def mask(logits, row_ks, row_ke, candidates, block, row_repeat):
++        calls.append((row_ks, row_ke, block, row_repeat))
++        for r in range(logits.shape[0]):
++            keep = torch.zeros(logits.shape[1], dtype=torch.bool)
++            for c in candidates[r].tolist():
++                if c >= 0:
++                    keep[c * 8 : c * 8 + 8] = True
++            logits[r, ~keep] = NEG_INF
++
++    fake = types.ModuleType("vllm.v1.attention.ops.rocm_aiter_mla_sparse")
++    fake._apply_candidate_mask_strided = mask
++    monkeypatch.setitem(sys.modules, fake.__name__, fake)
++    assert op.decode_rows(
++        q, kv, w, decode_metadata(lens, tables), 7, buf, 16, 1024, cands, 8, False
++    )
++    assert len(calls) == 1 and calls[0][0] is None and calls[0][2:] == (8, 1)
++    assert torch.equal(calls[0][1], lens)
++    want = ref_rows(kv, tables, lens, q, w, 16, cands)
++    for r in range(4):  # rows with at least 16 keys in their candidates
++        assert {i for i in buf[r, :16].tolist() if i >= 0} == want[r]
++
++
++@interpreted
++def test_decode_rows_candidate_source_selects_over_native_logits(op, monkeypatch):
++    kv, tables, lens, q, w, buf = scene()
++    cands = torch.full((7, 16), -1, dtype=torch.int32)
++    seen = {}
++
++    def select(logits, row_ks, row_ke, topk_blocks, block, out, row_repeat):
++        seen.update(ks=row_ks, ke=row_ke, k=topk_blocks, block=block, rep=row_repeat)
++        seen["logits"] = logits.clone()
++        out.fill_(0)
++
++    fake = types.ModuleType("vllm.model_executor.layers.sparse_attn_indexer")
++    fake._select_candidate_blocks = select
++    monkeypatch.setitem(sys.modules, fake.__name__, fake)
++    assert op.decode_rows(
++        q, kv, w, decode_metadata(lens, tables), 7, buf, 16, 1024, cands, 8, True
++    )
++    assert (seen["ks"], seen["k"], seen["block"], seen["rep"]) == (None, 16, 8, 1)
++    assert torch.equal(seen["ke"], lens) and seen["ke"].dim() == 1
++    assert (cands == 0).all()
++    want0 = ref_logits(decode_cache(kv), q[0], w[0], tables[0], 768)
++    assert rel_err(seen["logits"][0, :768], want0) < 1e-5
++    want = ref_rows(kv, tables, lens, q, w, 16)
++    for r in range(7):
++        assert {i for i in buf[r, :16].tolist() if i >= 0} == want[r]
++
++
++@interpreted
++def test_decode_rows_left_to_the_regular_path(op):
++    kv, tables, lens, q, w, buf = scene()
++    args = (7, buf, 16, 1024, None, 0, False)
++    assert not op.decode_rows(
++        q, kv, w, decode_metadata(lens, tables, requires_padding=True), *args
++    )
++    # The native multi-row layout: a request a block-table row, [B, next_n] lengths.
++    native = decode_metadata(lens[:6].view(3, 2), tables[:3])
++    assert not op.decode_rows(q, kv, w, native, 6, buf, 16, 1024, None, 0, False)
++    per_req = decode_metadata(lens[:3], tables[:3], decode_lens=torch.ones(3))
++    assert not op.decode_rows(q, kv, w, per_req, 6, buf, 16, 1024, None, 0, False)
++    assert (buf == 99).all()
++    # One-dimensional lengths are the same rows.
++    flat = types.SimpleNamespace(
++        seq_lens=lens, block_table=tables, requires_padding=False,
++        decode_lens=torch.ones(7, dtype=torch.int32),
++    )  # fmt: skip
++    assert op.decode_rows(q, kv, w, flat, 7, buf, 16, 1024, None, 0, False)
++    assert (buf[:7, :16] != 99).all() and (buf[7:] == 99).all()
++    # No rows: nothing to do, and nothing for the regular path either.
++    empty = decode_metadata(lens[:0], tables[:0])
++    assert op.decode_rows(q, kv, w, empty, 0, buf, 16, 1024, None, 0, False)
++
++
++def prefill_chunk(token_start, token_end, tables, req_lens, row_req, row_lens):
++    """As `build_prefill_chunk_metadata` leaves it without context parallelism."""
++    cu = torch.tensor([0] + req_lens, dtype=torch.int32).cumsum(0).to(torch.int32)
++    ks = cu[row_req.long()]
++    return types.SimpleNamespace(
++        token_start=token_start,
++        token_end=token_end,
++        block_table=tables,
++        cu_seq_lens=cu,
++        cu_seqlen_ks=ks,
++        cu_seqlen_ke=ks + row_lens,
++        num_reqs=len(req_lens),
++        max_seqlen_k=max(req_lens),
++        pcp_deinterleave_idx=None,
++        # Without context parallelism the builder aliases these.
++        local_cu_seq_lens=cu,
++    )
++
++
++@interpreted
++def test_prefill_candidate_chunks(op, monkeypatch):
++    monkeypatch.setattr(op, "PREFILL_MIN_KEYS", 300)
++    kv = make_cache(16, 64, seed=23)
++    tables = torch.stack([torch.randperm(16)[:12] for _ in range(5)]).to(torch.int32)
++    # Chunk 0: requests 0 (rows 0-2), 1 (no keys yet, row 3), 2 (rows 4-5).
++    # Chunk 1: request 3, rows 6-9. Chunk 2: request 4, a short context.
++    row_req0 = torch.tensor([0, 0, 0, 1, 2, 2], dtype=torch.int32)
++    lens0 = torch.tensor([700, 701, 702, 0, 90, 91], dtype=torch.int32)
++    lens1 = torch.tensor([300, 301, 302, 303], dtype=torch.int32)
++    zeros = torch.zeros(4, dtype=torch.int32)
++    chunks = [
++        prefill_chunk(0, 6, tables[:3], [702, 0, 91], row_req0, lens0),
++        prefill_chunk(6, 10, tables[3:4], [303], zeros, lens1),
++        prefill_chunk(10, 12, tables[4:], [299], zeros[:2], lens1[:2] - 2),
++    ]
++    lens = torch.cat([lens0, lens1])
++    row_tables = torch.cat([tables[:3][row_req0.long()], tables[3:4].expand(4, -1)])
++    q, w = make_q(12, seed=29)
++    cands = make_candidates(10, 16, lens)
++    cands = torch.cat([cands, torch.zeros((2, 16), dtype=torch.int32)])
++    buf = torch.full((14, 20), 99, dtype=torch.int32)
++    meta = types.SimpleNamespace(chunks=chunks, shardq_gather_indices=None)
++    assert op.prefill_candidates(meta, cands, False)
++    # 4 * 128 bytes a compact row: three rows a launch.
++    took = [
++        op.prefill_candidate_chunk(q, kv, w, chunk, buf, 16, cands, 8, 1536)
++        for chunk in chunks
++    ]
++    # The short context (299 keys < 300) is left to the regular path, untouched.
++    assert took == [True, True, False]
++    want = ref_rows(kv, row_tables, lens, q, w, 16, cands[:10])
++    for r in range(10):
++        assert {i for i in buf[r, :16].tolist() if i >= 0} == want[r], r
++    assert (buf[10:] == 99).all() and (buf[:, 16:] == 99).all()
++    # An empty chunk has nothing to do, and nothing for the regular path.
++    empty = prefill_chunk(12, 12, tables[:1], [702], zeros[:0], lens1[:0])
++    assert op.prefill_candidate_chunk(q, kv, w, empty, buf, 16, cands, 8, 1536)
++
++
++@interpreted
++def test_prefill_candidates_left_to_the_regular_path(op, monkeypatch):
++    cands = torch.zeros((2, 16), dtype=torch.int32)
++    chunk = prefill_chunk(
++        0, 2, torch.zeros((1, 2), dtype=torch.int32), [100],
++        torch.zeros(2, dtype=torch.int32), torch.tensor([99, 100], dtype=torch.int32),
++    )  # fmt: skip
++    meta = types.SimpleNamespace(chunks=[chunk], shardq_gather_indices=None)
++    assert op.prefill_candidates(meta, cands, False)
++    # Not a consumer.
++    assert not op.prefill_candidates(meta, None, False)
++    assert not op.prefill_candidates(meta, cands, True)
++    # ShardQ and context-parallel chunks.
++    shardq = types.SimpleNamespace(
++        chunks=[chunk], shardq_gather_indices=torch.arange(2)
++    )
++    assert not op.prefill_candidates(shardq, cands, False)
++    chunk.pcp_deinterleave_idx = torch.arange(2)
++    assert not op.prefill_candidates(meta, cands, False)
++    chunk.pcp_deinterleave_idx = None
++    # The switch off.
++    monkeypatch.setattr(op, "CANDIDATES", False)
++    assert not op.prefill_candidates(meta, cands, False)
++
++
++# -- startup ------------------------------------------------------------------
++def config(block_size=64, dcp=1, pcp=1, spec=5):
++    return types.SimpleNamespace(
++        parallel_config=types.SimpleNamespace(
++            decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp
++        ),
++        cache_config=types.SimpleNamespace(block_size=block_size),
++        speculative_config=(
++            None if spec is None else types.SimpleNamespace(num_speculative_tokens=spec)
++        ),
++    )
++
++
++@interpreted
++def test_check_cache(op, monkeypatch):
++    natural = types.SimpleNamespace(rocm_natural_mxfp4=True)
++    fp8 = types.SimpleNamespace(rocm_natural_mxfp4=False)
++    op.check_cache(natural)
++    op.check_cache(None)  # a layer without an indexer
++    with pytest.raises(ValueError, match="natural MXFP4 indexer K cache"):
++        op.check_cache(fp8)
++    monkeypatch.setattr(op, "ACTIVE", False)
++    op.check_cache(fp8)
++
++
++@interpreted
++def test_check_config(op, monkeypatch):
++    shape = dict(num_heads=32, head_dim=128, candidate_block_size=8)
++    cands = torch.zeros((1, 2048), dtype=torch.int32)
++    for ratio in (1, 2):
++        op.check_config(config(), compress_ratio=ratio, candidate_blocks=cands, **shape)
++        op.check_config(
++            config(128), compress_ratio=ratio, candidate_blocks=None, **shape
++        )
++    with pytest.raises(ValueError, match="context parallelism"):
++        op.check_config(config(dcp=2), compress_ratio=1, candidate_blocks=None, **shape)
++    with pytest.raises(ValueError, match="context parallelism"):
++        op.check_config(config(pcp=2), compress_ratio=1, candidate_blocks=None, **shape)
++    with pytest.raises(ValueError, match="48 keys"):
++        op.check_config(config(96), compress_ratio=2, candidate_blocks=None, **shape)
++    with pytest.raises(ValueError, match="64 heads of 64"):
++        op.check_config(
++            config(), compress_ratio=1, candidate_blocks=None, num_heads=64,
++            head_dim=64, candidate_block_size=8,
++        )  # fmt: skip
++    with pytest.raises(ValueError, match="CANDIDATES=1: 2044 candidate blocks"):
++        op.check_config(
++            config(), compress_ratio=1,
++            candidate_blocks=torch.zeros((1, 2044), dtype=torch.int32), **shape,
++        )  # fmt: skip
++    # The same shapes with the candidates switch off, and with both off.
++    monkeypatch.setattr(op, "CANDIDATES", False)
++    op.check_config(
++        config(), compress_ratio=1,
++        candidate_blocks=torch.zeros((1, 2044), dtype=torch.int32), **shape,
++    )  # fmt: skip
++    monkeypatch.setattr(op, "ACTIVE", False)
++    op.check_config(config(96, dcp=2), compress_ratio=2, candidate_blocks=None, **shape)
++
++
++@interpreted
++def test_check_config_sets_the_row_group(monkeypatch):
++    """The rows a dense program shares a tile between come from the server's
++    config at startup (no config is current during a forward)."""
++    monkeypatch.setattr(idx, "ACTIVE", True)
++    monkeypatch.setattr(idx, "NATIVE", True)
++    monkeypatch.setattr(idx, "_GROUP_ROWS", 1)
++    shape = dict(num_heads=32, head_dim=128, candidate_block_size=8)
++    idx.check_config(config(spec=5), compress_ratio=1, candidate_blocks=None, **shape)
++    assert idx._group_rows() == 6
++    idx.check_config(
++        config(spec=None), compress_ratio=1, candidate_blocks=None, **shape
++    )
++    assert idx._group_rows() == 1
++
++
++@interpreted
++def test_grids_and_groups():
++    assert idx.group_rows(config(spec=5)) == 6
++    assert idx.group_rows(config(spec=None)) == 1
++    assert idx.group_rows(config(spec=20)) == 8
++    assert [idx.dense_tile_keys(n) for n in (16, 32, 64, 128, 8, 24, 96)] == [
++        16, 32, 64, 64, 0, 0, 0,
++    ]  # fmt: skip
++    # (row groups, splits): static in the shapes.
++    assert idx.dense_grid(192, 6, 1048576, 64, 256) == (32, 32)
++    assert idx.dense_grid(1, 6, 1048576, 64, 256) == (1, 256)
++    assert idx.dense_grid(768, 6, 524288, 32, 256) == (128, 8)
++    assert idx.dense_grid(7, 6, 128, 64, 256) == (2, 2)
++    assert idx.candidate_grid(1, 256) == (1, 256)
++    assert idx.candidate_grid(192, 256) == (192, 10)
++    assert idx.candidate_grid(8192, 256) == (8192, 1)
++
++
++@interpreted
++def test_full_lens_are_kept():
++    a = idx._full_lens(torch.device("cpu"), 5, 16384)
++    b = idx._full_lens(torch.device("cpu"), 9, 16384)
++    assert a.tolist() == [16384] * 5 and b.numel() == 9
++    assert a.data_ptr() == b.data_ptr()  # one buffer: a captured graph's address
++    c = idx._full_lens(torch.device("cpu"), (1 << 16) + 1, 16384)
++    assert c.numel() == (1 << 16) + 1 and a.tolist() == [16384] * 5
++    assert idx._full_lens(torch.device("cpu"), 3, 128).tolist() == [128] * 3
++
++
++# -- subprocesses: the switches' defaults, the gfx1250 build -------------------
++@pytest.mark.skipif(INTERPRETED, reason="the tests above ran in this process")
++def test_in_a_fresh_interpreter():
++    """The tests above, when this session cannot run them in process."""
++    env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_DSV41_")}
++    done = subprocess.run(
++        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__],
++        env=env, capture_output=True, text=True, timeout=1800,
++    )  # fmt: skip
++    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-2000:]
++    # All of them ran there (this test alone is skipped in that process).
++    summary = done.stdout.strip().splitlines()[-1]
++    assert re.search(r"\b1 skipped\b", summary), summary
++    assert int(re.search(r"(\d+) passed", summary).group(1)) >= 30, summary
++
++
++def _run(code: str, **env: str) -> str:
++    full = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_DSV41_")}
++    full.pop("TRITON_INTERPRET", None)
++    full.update(HIP_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="", **env)
++    done = subprocess.run(
++        [sys.executable, "-c", textwrap.dedent(code)],
++        env=full, capture_output=True, text=True, timeout=900,
++    )  # fmt: skip
++    assert done.returncode == 0, done.stderr[-3000:]
++    return done.stdout
++
++
++def test_switches_are_off_by_default():
++    code = """
++        from vllm.v1.attention.ops import rocm_gfx1250_mxfp4_indexer as m
++        print("FLAGS", m.NATIVE, m.CANDIDATES, m.ACTIVE)
++        print("KEYS", m.PREFILL_MIN_KEYS)
++    """
++    default = _run(code)
++    assert "FLAGS False False False" in default and "KEYS 65536" in default
++    assert "KEYS 0" in _run(code, **{idx.PREFILL_MIN_KEYS_ENV: "0"})
++    assert "FLAGS True False True" in _run(code, VLLM_DSV41_GFX1250_INDEXER_NATIVE="1")
++    assert "FLAGS False True True" in _run(
++        code, VLLM_DSV41_GFX1250_INDEXER_CANDIDATES="1"
++    )
++    off = {idx.NATIVE_ENV: "0", idx.CANDIDATES_ENV: ""}
++    assert "FLAGS False False False" in _run(code, **off)
++
++
++def test_kernels_compile_for_gfx1250():
++    """The three kernels build for gfx1250 (no device needed), and the scorers
++    are the scaled WMMA on the packed keys: no FP4 -> bf16 conversion."""
++    code = """
++        import collections, json, re
++        from triton.backends.compiler import GPUTarget
++        from triton.compiler import ASTSource, compile as tcompile
++        from vllm.v1.attention.ops import rocm_gfx1250_mxfp4_indexer as m
++
++        def build(fn, sig, const, aligned=()):
++            # The runtime marks a pointer whose tensor is 16-byte aligned.
++            attrs = {(i,): [["tt.divisibility", 16]] for i in aligned}
++            src = ASTSource(fn=fn, signature=sig, constexprs=const, attrs=attrs)
++            cc = tcompile(src, target=GPUTarget("hip", "gfx1250", 32),
++                          options={"num_warps": 4, "num_stages": 2})
++            asm = cc.asm["amdgcn"]
++            ops = re.findall(r"\\b(v_wmma\\w+|v_cvt\\w*fp4\\w*)", asm)
++            byte_loads = asm.count("global_load_u8")
++            return dict(collections.Counter(ops)), len(cc.asm["hsaco"]), byte_loads
++
++        i32, i64 = "i32", "i64"
++        dense = dict(q_ptr="*u8", kv_ptr="*u8", weights_ptr="*fp32", lens_ptr="*i32",
++                     block_tables_ptr="*i32", logits_ptr="*fp32", stride_w_row=i32,
++                     stride_kvblk=i64, stride_bt_row=i32, stride_logits_row=i64,
++                     num_rows=i32, num_blocks=i32, max_blocks=i32, width=i32)
++        cand = dict(q_ptr="*u8", kv_ptr="*u8", weights_ptr="*fp32", lens_ptr="*i32",
++                    row_req_ptr="*i32", block_tables_ptr="*i32", candidates_ptr="*i32",
++                    out_ptr="*fp32", stride_w_row=i32, stride_kvblk=i64,
++                    stride_bt_row=i32, stride_cand_row=i32, stride_cand_col=i32,
++                    stride_out_row=i32, num_blocks=i32, max_blocks=i32)
++        remap = dict(idx_ptr="*i32", candidates_ptr="*i32", lens_ptr="*i32",
++                     stride_idx_row=i32, stride_cand_row=i32, stride_cand_col=i32)
++        shape = dict(NUM_HEADS=32, HEAD_SIZE=128, GROUP=32)
++        out = {}
++        cases = (("d64x6", 64, 64, 6, 16), ("d32x6", 32, 32, 6, 16),
++                 ("d64x1", 64, 64, 1, 16), ("d64x1a4", 64, 64, 1, 4))
++        for name, block, tile, rows, align in cases:
++            const = dict(BLOCK_SIZE=block, BLOCK_KV=tile, ROWS=rows, KV_ALIGN=align)
++            out[name] = build(m._mxfp4_native_paged_logits_kernel, dense,
++                              dict(**const, **shape), aligned=(0, 1))
++        for name, block, req in (("c64", 64, False), ("c32req", 32, True)):
++            const = dict(BLOCK_SIZE=block, BLOCK_KV=64, CAND_BLOCK=8, NUM_TILES=256,
++                         HAS_REQ=req, KV_ALIGN=16)
++            out[name] = build(m._mxfp4_candidate_logits_kernel, cand,
++                              dict(**const, **shape), aligned=(0, 1))
++        out["remap"] = build(m._remap_candidate_topk_kernel, remap,
++                             dict(K=512, PADDED_K=512, CAND_BLOCK=8))
++        print("BUILT " + json.dumps(out))
++    """
++    line = next(ln for ln in _run(code).splitlines() if ln.startswith("BUILT "))
++    built = json.loads(line[len("BUILT ") :])
++    wmma = "v_wmma_scale_f32_16x16x128_f8f6f4"
++    for name in ("d64x6", "d32x6", "d64x1", "d64x1a4", "c64", "c32req"):
++        ops, hsaco, byte_loads = built[name]
++        assert set(ops) == {wmma}, (name, ops)
++        assert hsaco > 0
++        # The keys and the queries load in words, not byte by byte, at the
++        # server's 16-byte block stride and at a 4-byte one (a 32-key tile's
++        # scales are a byte a lane: one load a place the tile is read).
++        assert byte_loads == {"d32x6": 7}.get(name, 0), (name, byte_loads)
++    # A row a tile is one launch of the WMMA a wave: six rows, six times one's.
++    assert built["d64x6"][0][wmma] == 6 * built["d64x1"][0][wmma]
++    assert built["remap"][0] == {} and built["remap"][1] > 0
+diff --git a/vllm/models/deepseek_v41/amd/rocm.py b/vllm/models/deepseek_v41/amd/rocm.py
+index d25640b..9783251 100644
+--- a/vllm/models/deepseek_v41/amd/rocm.py
++++ b/vllm/models/deepseek_v41/amd/rocm.py
+@@ -69,6 +69,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
+     DeepseekSparseSWABackend,
+     DeepseekSparseSWAMetadata,
+ )
++from vllm.v1.attention.ops import rocm_gfx1250_mxfp4_indexer as gfx1250_mxfp4_indexer
+ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+     build_prefill_topk_ragged_indices,
+     build_ragged_indices_from_dense,
+@@ -699,6 +700,15 @@ class DeepseekV41RocmNaturalMxfp4Indexer(DeepseekV4Indexer):
+                 "scorer; the MXFP4 indexer cache is scored densely there."
+             )
+         super().__init__(vllm_config, *args, **kwargs)
++        # Off by default: refuses the shapes its switches cannot serve.
++        gfx1250_mxfp4_indexer.check_config(
++            vllm_config,
++            num_heads=self.n_head,
++            head_dim=self.head_dim,
++            compress_ratio=self.compress_ratio,
++            candidate_block_size=getattr(self.indexer_op, "candidate_block_size", 0),
++            candidate_blocks=getattr(self.indexer_op, "candidate_blocks", None),
++        )
+ 
+     def _produce_k(
+         self,
+@@ -826,6 +836,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
+     def _indexer_cls(
+         self, k_cache: DeepseekV4IndexerCache | None
+     ) -> type[DeepseekV4Indexer]:
++        # Off by default: its switches need the natural MXFP4 cache.
++        gfx1250_mxfp4_indexer.check_cache(k_cache)
+         if k_cache is not None and k_cache.rocm_mxfp4:
+             return DeepseekV41RocmMxfp4Indexer
+         if k_cache is not None and k_cache.rocm_natural_mxfp4:
+diff --git a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+index 0831b86..4dc8583 100644
+--- a/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
++++ b/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
+     DeepseekV32IndexerMetadata,
+     DeepseekV32IndexerPrefillMetadata,
+ )
++from vllm.v1.attention.ops import rocm_gfx1250_mxfp4_indexer as gfx1250_mxfp4_indexer
+ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+ from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows, unpack_mxfp4_tile
+ from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+@@ -2088,6 +2089,42 @@ def rocm_aiter_sparse_attn_indexer(
+     if resolved_cache_layout is None and _indexer_k_is_c4a_block_flat(compress_ratio):
+         resolved_cache_layout = "NORMAL"
+ 
++    # gfx1250, off by default (VLLM_DSV41_GFX1250_INDEXER_NATIVE / _CANDIDATES):
++    # the natural MXFP4 cache on scorers that read it in its own format. The
++    # rows they take are skipped below.
++    gfx1250_prefill_candidates = False
++    if (
++        gfx1250_mxfp4_indexer.ACTIVE
++        and cache_layout == INDEXER_K_LAYOUT_MXFP4
++        and dcp_world_size == 1
++        and not use_pcp
++    ):
++        gfx1250_prefill_candidates = (
++            has_prefill
++            and layer_attn_metadata.prefill is not None
++            and gfx1250_mxfp4_indexer.prefill_candidates(
++                layer_attn_metadata.prefill, candidate_blocks, candidate_write
++            )
++        )
++        if (
++            has_decode
++            and layer_attn_metadata.decode is not None
++            and gfx1250_mxfp4_indexer.decode_rows(
++                q_fp8,
++                kv_cache,
++                weights,
++                layer_attn_metadata.decode,
++                num_decode_tokens,
++                topk_indices_buffer,
++                topk_tokens,
++                decode_max_model_len,
++                candidate_blocks,
++                candidate_block_size,
++                candidate_write,
++            )
++        ):
++            has_decode = False
++
+     if has_prefill:
+         prefill_metadata = layer_attn_metadata.prefill
+         assert prefill_metadata is not None
+@@ -2116,6 +2153,20 @@ def rocm_aiter_sparse_attn_indexer(
+         if (indices := prefill_metadata.shardq_gather_indices) is not None:
+             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
+         for chunk in prefill_metadata.chunks:
++            if gfx1250_prefill_candidates and (
++                gfx1250_mxfp4_indexer.prefill_candidate_chunk(
++                    q_fp8,
++                    kv_cache,
++                    weights,
++                    chunk,
++                    topk_indices_buffer,
++                    topk_tokens,
++                    candidate_blocks,
++                    candidate_block_size,
++                    envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
++                )
++            ):
++                continue
+             deinterleave_idx = chunk.pcp_deinterleave_idx
+             local_length = chunk.total_seq_lens
+             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
+diff --git a/vllm/v1/attention/ops/rocm_gfx1250_mxfp4_indexer.py b/vllm/v1/attention/ops/rocm_gfx1250_mxfp4_indexer.py
+new file mode 100644
+index 0000000..dfe7dd3
+--- /dev/null
++++ b/vllm/v1/attention/ops/rocm_gfx1250_mxfp4_indexer.py
+@@ -0,0 +1,975 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""MI455X (gfx1250): scorers of DeepSeek-V4.1's natural MXFP4 indexer K cache
++that read it in place and in its own number format.
++
++The cache (`INDEXER_K_LAYOUT_MXFP4` of `rocm_aiter_mla_sparse`): a block's
++keys' packed E2M1 values in key order, then their E8M0 scales, one block a
++strided slice of the pool every cache of a group shares. aiter's gfx1250 MXFP4
++scorer (OPUS `mqa_logits_mxfp4`) cannot read it: it takes the values and the
++scales as two contiguous planes and table entries of whole 64-key tiles. The
++regular path therefore scores it with `rocm_mxfp4_paged_mqa_logits_triton`,
++which decodes every key to bf16, scores every row of a request against the
++whole context on its own, and does so on all eight index layers.
++
++Two changes, each behind a switch that is off by default. Neither changes the
++cache, the queries (FP8, their scale folded into the weights) or the weights,
++so a logit is the same sum as the regular path's up to its fp32 rounding:
++
++`VLLM_DSV41_GFX1250_INDEXER_NATIVE=1`
++    Decode rows of the layers that score the whole context run
++    `_mxfp4_native_paged_logits_kernel`: `tl.dot_scaled` on the packed keys and
++    their scales (gfx1250's `v_wmma_scale_f32_16x16x128_f8f6f4`, no decode to
++    bf16), a tile of keys loaded once for the consecutive rows that read the
++    same page (a request's `1 + num_speculative_tokens` rows), and `-inf`
++    written only up to the tile past the longest row instead of over the whole
++    `max_model_len` wide buffer.
++
++`VLLM_DSV41_GFX1250_INDEXER_CANDIDATES=1`
++    The candidate consumers (the index layers after `candidate_source_layer_id`)
++    score only the keys of their row's candidate blocks
++    (`_mxfp4_candidate_logits_kernel`, `candidate_topk_blocks` x
++    `candidate_block_size` keys a row) instead of the whole context masked to
++    them: decode rows always, prefill chunks whose context has at least
++    `VLLM_DSV41_GFX1250_INDEXER_CANDIDATES_PREFILL_MIN_KEYS` keys (65536). The
++    top-k then runs over those compact logits and is mapped back to context
++    positions.
++
++Both need the natural MXFP4 cache on gfx1250 without context parallelism;
++`check_cache` and `check_config` refuse anything else at startup. A step whose
++decode rows are not one row a block-table row (the native multi-row layout,
++which gfx1250 does not build) falls back to the regular path with one log line.
++"""
++
++import math
++import os
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++NATIVE_ENV = "VLLM_DSV41_GFX1250_INDEXER_NATIVE"
++CANDIDATES_ENV = "VLLM_DSV41_GFX1250_INDEXER_CANDIDATES"
++PREFILL_MIN_KEYS_ENV = "VLLM_DSV41_GFX1250_INDEXER_CANDIDATES_PREFILL_MIN_KEYS"
++NATIVE = os.environ.get(NATIVE_ENV, "0") == "1"
++CANDIDATES = os.environ.get(CANDIDATES_ENV, "0") == "1"
++ACTIVE = NATIVE or CANDIDATES
++# Prefill chunks whose longest context has fewer keys than this stay on the
++# regular path under the candidates switch. There the regular path gathers a
++# chunk's keys once and scores every row off them with aiter's tuned FP8
++# kernel, while the candidate kernel loads each row's candidate keys for that
++# row alone: it pays once the context is several times the candidate pool
++# (2048 blocks of 8 keys). The default is four pools; not measured.
++PREFILL_MIN_KEYS = int(os.environ.get(PREFILL_MIN_KEYS_ENV, "65536"))
++
++_MXFP4_GROUP = 32
++# Keys a WMMA tile scores at once: four 16-key n-tiles.
++_TILE_KEYS = 64
++# The key width `v_wmma_scale_f32_16x16x128_f8f6f4` reduces over.
++_HEAD_DIM = 128
++# Rows one program of the dense kernel may share a tile between.
++_MAX_GROUP_ROWS = 8
++# Programs a launch aims for: enough to fill the device at any row count.
++_DENSE_PROGRAMS = 1024
++_CANDIDATE_PROGRAMS = 2048
++# Consecutive decode rows a dense program scores off one tile: `group_rows` of
++# the server's config, set by `check_config` at startup.
++_GROUP_ROWS = 1
++
++
++def _switches() -> str:
++    return " ".join(
++        f"{name}=1"
++        for name, on in ((NATIVE_ENV, NATIVE), (CANDIDATES_ENV, CANDIDATES))
++        if on
++    )
++
++
++def check_cache(k_cache: Any) -> None:
++    """Startup: the switches need the natural MXFP4 indexer K cache."""
++    if not ACTIVE or k_cache is None:
++        return
++    if not getattr(k_cache, "rocm_natural_mxfp4", False):
++        raise ValueError(
++            f"{_switches()} needs DeepSeek-V4.1's natural MXFP4 indexer K cache "
++            "on gfx1250 (--attention-config '{\"indexer_kv_dtype\":\"mxfp4\"}' on "
++            "MI455X); this indexer cache is not one."
++        )
++
++
++def check_config(
++    vllm_config: Any,
++    *,
++    num_heads: int,
++    head_dim: int,
++    compress_ratio: int,
++    candidate_block_size: int,
++    candidate_blocks: torch.Tensor | None,
++) -> None:
++    """Startup, once an indexer layer: refuse what the kernels cannot serve."""
++    global _GROUP_ROWS
++    if not ACTIVE:
++        return
++    parallel_config = vllm_config.parallel_config
++    if (
++        parallel_config.decode_context_parallel_size > 1
++        or parallel_config.prefill_context_parallel_size > 1
++    ):
++        raise ValueError(
++            f"{_switches()} does not serve decode or prefill context parallelism."
++        )
++    if head_dim != _HEAD_DIM or num_heads % 16:
++        raise ValueError(
++            f"{_switches()} scores {_HEAD_DIM}-dim index keys with a multiple of "
++            f"16 heads, got {num_heads} heads of {head_dim}."
++        )
++    block_keys = vllm_config.cache_config.block_size // compress_ratio
++    if not dense_tile_keys(block_keys):
++        raise ValueError(
++            f"{_switches()}: an indexer K block of {block_keys} keys (block size "
++            f"{vllm_config.cache_config.block_size}, compress ratio "
++            f"{compress_ratio}) is not a multiple of {_TILE_KEYS}, nor 16 or 32."
++        )
++    if CANDIDATES and candidate_blocks is not None:
++        why = candidate_shape_error(
++            candidate_blocks.shape[1], candidate_block_size, block_keys
++        )
++        if why:
++            raise ValueError(f"{CANDIDATES_ENV}=1: {why}")
++    _GROUP_ROWS = group_rows(vllm_config)
++    logger.info_once(
++        "gfx1250 MXFP4 indexer: %s (a key tile is loaded once for %d decode rows).",
++        _switches(),
++        _GROUP_ROWS,
++    )
++
++
++def dense_tile_keys(block_keys: int) -> int:
++    """Keys of one tile of the dense kernel, a tile within one block; 0 for a
++    block it cannot cut."""
++    tile = min(block_keys, _TILE_KEYS)
++    if tile < 16 or tile & (tile - 1) or block_keys % tile:
++        return 0
++    return tile
++
++
++def candidate_shape_error(
++    num_candidates: int, candidate_block_size: int, block_keys: int
++) -> str | None:
++    """Why the candidate kernel cannot take these shapes, or None."""
++    if candidate_block_size <= 0 or _TILE_KEYS % candidate_block_size:
++        return (
++            f"candidate blocks of {candidate_block_size} keys do not divide a "
++            f"{_TILE_KEYS}-key tile"
++        )
++    if block_keys % candidate_block_size:
++        return (
++            f"candidate blocks of {candidate_block_size} keys straddle indexer K "
++            f"blocks of {block_keys}"
++        )
++    if num_candidates % (_TILE_KEYS // candidate_block_size):
++        return (
++            f"{num_candidates} candidate blocks of {candidate_block_size} keys are "
++            f"not whole {_TILE_KEYS}-key tiles"
++        )
++    return None
++
++
++def group_rows(vllm_config: Any) -> int:
++    """Consecutive decode rows that read one request's pages: its verified
++    token and its speculative ones."""
++    speculative_config = getattr(vllm_config, "speculative_config", None)
++    num_spec = getattr(speculative_config, "num_speculative_tokens", 0) or 0
++    return max(1, min(1 + num_spec, _MAX_GROUP_ROWS))
++
++
++def dense_grid(rows: int, group: int, width: int, tile: int, cus: int) -> tuple:
++    """(row groups, key splits) of a dense launch: static in the shapes, so a
++    FULL graph replays it at any context length."""
++    groups = triton.cdiv(rows, group)
++    tiles_cap = triton.cdiv(width, tile)
++    return groups, max(1, min(max(1, cus), tiles_cap, _DENSE_PROGRAMS // groups))
++
++
++def candidate_grid(rows: int, num_tiles: int) -> tuple:
++    return rows, max(1, min(num_tiles, _CANDIDATE_PROGRAMS // max(rows, 1)))
++
++
++# -- kernels ------------------------------------------------------------------
++# No scalar is specialized: row counts, strides and widths change with every
++# step, and a recompile is a latency spike.
++_DENSE_SCALARS = [
++    "stride_w_row",
++    "stride_kvblk",
++    "stride_bt_row",
++    "stride_logits_row",
++    "num_rows",
++    "num_blocks",
++    "max_blocks",
++    "width",
++]
++# Not `kv_ptr` and `q_ptr`: with the cache's base and block stride known to be
++# 16-byte aligned (`_block_stride`), and the queries contiguous, a key's and
++# a query head's 64 and 128 bytes load as 16-byte words instead of byte by byte.
++_DENSE_POINTERS = [
++    "weights_ptr",
++    "lens_ptr",
++    "block_tables_ptr",
++    "logits_ptr",
++]
++
++
++@triton.jit(
++    do_not_specialize=_DENSE_SCALARS, do_not_specialize_on_alignment=_DENSE_POINTERS
++)
++def _mxfp4_native_paged_logits_kernel(
++    q_ptr,  # uint8: the e4m3 bytes of a contiguous [rows, H, D]
++    kv_ptr,  # uint8 [num_blocks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
++    weights_ptr,  # fp32 [rows, H]
++    lens_ptr,  # int32 [rows]: the keys each row sees
++    block_tables_ptr,  # int32 [rows, max_blocks]
++    logits_ptr,  # fp32 [rows, width]
++    stride_w_row,
++    stride_kvblk,  # the cache's block stride, in KV_ALIGN bytes
++    stride_bt_row,
++    stride_logits_row,
++    num_rows,
++    num_blocks,
++    max_blocks,  # block_tables width; guards the block-table gather
++    width,
++    NUM_HEADS: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    GROUP: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,  # keys of a cache block
++    BLOCK_KV: tl.constexpr,  # keys of a tile; divides BLOCK_SIZE
++    ROWS: tl.constexpr,  # consecutive rows a program scores off one tile
++    KV_ALIGN: tl.constexpr,  # bytes every block's offset is a multiple of
++):
++    PACKED: tl.constexpr = HEAD_SIZE // 2
++    SCALES: tl.constexpr = HEAD_SIZE // GROUP
++    # Grid (row groups, splits): disjoint tiles a program, no host sync.
++    row0 = tl.program_id(0) * ROWS
++    split = tl.program_id(1)
++    step = tl.num_programs(1) * BLOCK_KV
++
++    # The group's longest row. Its block table names every page the group
++    # reads, so the shared tile comes from it.
++    ref = tl.minimum(row0, num_rows - 1)
++    max_len = tl.minimum(tl.maximum(tl.load(lens_ptr + ref), 0), width)
++    for g in tl.static_range(1, ROWS):
++        other = tl.minimum(row0 + g, num_rows - 1)
++        other_len = tl.minimum(tl.maximum(tl.load(lens_ptr + other), 0), width)
++        other_len = tl.where(row0 + g < num_rows, other_len, 0)
++        ref = tl.where(other_len > max_len, other, ref)
++        max_len = tl.maximum(max_len, other_len)
++
++    h = tl.arange(0, NUM_HEADS)
++    d = tl.arange(0, HEAD_SIZE)
++    # Each row's index, length, query and weights, read once: inside the tile
++    # loop they would be re-read after every store of logits.
++    row_ids = ()
++    row_lens = ()
++    row_qs = ()
++    row_ws = ()
++    for g in tl.static_range(ROWS):
++        r = tl.minimum(row0 + g, num_rows - 1).to(tl.int64)
++        n = tl.minimum(tl.maximum(tl.load(lens_ptr + r), 0), width)
++        row_ids = row_ids + (r,)
++        # A row past the batch (the last group's padding) sees no key.
++        row_lens = row_lens + (tl.where(row0 + g < num_rows, n, 0),)
++        # [H, D]: the query's e4m3 bytes, already the WMMA's operand format.
++        q_row = q_ptr + r * (NUM_HEADS * HEAD_SIZE)
++        row_qs = row_qs + (tl.load(q_row + h[:, None] * HEAD_SIZE + d[None, :]),)
++        row_ws = row_ws + (tl.load(weights_ptr + r * stride_w_row + h),)
++
++    kv_col = tl.arange(0, BLOCK_KV)
++    val_col = tl.arange(0, PACKED)
++    scale_col = tl.arange(0, SCALES)
++    # `<= max_len`: the tile that holds column `max_len` is written too, so
++    # every row of the group has -inf from its own length through that tile,
++    # which is all a reader bounded by the row's length can reach.
++    kv_start = split * BLOCK_KV
++    while kv_start <= max_len:
++        pos = kv_start + kv_col
++        # Tiles are block-aligned (BLOCK_KV | BLOCK_SIZE): a tile is one page.
++        logical_blk = kv_start // BLOCK_SIZE
++        blk_ok = logical_blk < max_blocks  # guard against a wild page -> fault
++        blk = tl.minimum(logical_blk, max_blocks - 1)
++        pos_in_blk = pos - logical_blk * BLOCK_SIZE
++
++        page0 = tl.load(block_tables_ptr + ref.to(tl.int64) * stride_bt_row + blk)
++        page0 = tl.where((page0 >= 0) & (page0 < num_blocks), page0, 0)
++        ok0 = pos < tl.where(blk_ok, max_len, 0)
++        # A block's packed values in key order, then its keys' scales.
++        base0 = kv_ptr + page0.to(tl.int64) * stride_kvblk * KV_ALIGN
++        packed0 = tl.load(
++            base0 + pos_in_blk[:, None] * PACKED + val_col[None, :],
++            mask=ok0[:, None],
++            other=0,
++        )  # [BLOCK_KV, PACKED]
++        codes0 = tl.load(
++            base0
++            + BLOCK_SIZE * PACKED
++            + pos_in_blk[:, None] * SCALES
++            + scale_col[None, :],
++            mask=ok0[:, None],
++            other=127,
++        )  # [BLOCK_KV, SCALES]
++
++        for g in tl.static_range(ROWS):
++            live = row0 + g < num_rows
++            r = row_ids[g]
++            # Scalar conditions go into the bounds, not into the lane masks.
++            ok = pos < tl.where(blk_ok, row_lens[g], 0)
++            page = tl.load(block_tables_ptr + r * stride_bt_row + blk)
++            page = tl.where((page >= 0) & (page < num_blocks), page, 0)
++            if page != page0:
++                # Another request's row (a group that straddles two): its own
++                # page. The same physical page is the same keys.
++                base = kv_ptr + page.to(tl.int64) * stride_kvblk * KV_ALIGN
++                packed = tl.load(
++                    base + pos_in_blk[:, None] * PACKED + val_col[None, :],
++                    mask=ok[:, None],
++                    other=0,
++                )
++                codes = tl.load(
++                    base
++                    + BLOCK_SIZE * PACKED
++                    + pos_in_blk[:, None] * SCALES
++                    + scale_col[None, :],
++                    mask=ok[:, None],
++                    other=127,
++                )
++            else:
++                packed = packed0
++                codes = codes0
++            s = tl.dot_scaled(packed, codes, "e2m1", tl.trans(row_qs[g]), None, "e4m3")
++            s = tl.maximum(s, 0.0) * row_ws[g][None, :]
++            s = tl.sum(s, axis=1)  # [BLOCK_KV]
++            tl.store(
++                logits_ptr + r * stride_logits_row + pos,
++                tl.where(ok, s, -float("inf")),
++                mask=pos < tl.where(live, width, 0),
++            )
++        kv_start += step
++
++
++_CANDIDATE_SCALARS = [
++    "stride_w_row",
++    "stride_kvblk",
++    "stride_bt_row",
++    "stride_cand_row",
++    "stride_cand_col",
++    "stride_out_row",
++    "num_blocks",
++    "max_blocks",
++]
++_CANDIDATE_POINTERS = [
++    "weights_ptr",
++    "lens_ptr",
++    "row_req_ptr",
++    "block_tables_ptr",
++    "candidates_ptr",
++    "out_ptr",
++]
++
++
++@triton.jit(
++    do_not_specialize=_CANDIDATE_SCALARS,
++    do_not_specialize_on_alignment=_CANDIDATE_POINTERS,
++)
++def _mxfp4_candidate_logits_kernel(
++    q_ptr,  # uint8: the e4m3 bytes of a contiguous [rows, H, D]
++    kv_ptr,  # uint8 [num_blocks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
++    weights_ptr,  # fp32 [rows, H]
++    lens_ptr,  # int32 [rows]: the keys each row sees
++    row_req_ptr,  # int32 [rows]: each row's block-table row (HAS_REQ)
++    block_tables_ptr,  # int32 [reqs or rows, max_blocks]
++    candidates_ptr,  # int32 [rows, NUM_TILES * BLOCK_KV / CAND_BLOCK], -1 padded
++    out_ptr,  # fp32 [rows, NUM_TILES * BLOCK_KV]
++    stride_w_row,
++    stride_kvblk,  # the cache's block stride, in KV_ALIGN bytes
++    stride_bt_row,
++    stride_cand_row,
++    stride_cand_col,
++    stride_out_row,
++    num_blocks,
++    max_blocks,
++    NUM_HEADS: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    GROUP: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,  # keys of a cache block
++    BLOCK_KV: tl.constexpr,  # keys of a tile
++    CAND_BLOCK: tl.constexpr,  # keys of a candidate block; divides BLOCK_KV
++    NUM_TILES: tl.constexpr,
++    HAS_REQ: tl.constexpr,
++    KV_ALIGN: tl.constexpr,  # bytes every block's offset is a multiple of
++):
++    PACKED: tl.constexpr = HEAD_SIZE // 2
++    SCALES: tl.constexpr = HEAD_SIZE // GROUP
++    row = tl.program_id(0).to(tl.int64)
++    n = tl.maximum(tl.load(lens_ptr + row), 0)
++    if HAS_REQ:
++        bt_row = tl.load(row_req_ptr + row).to(tl.int64)
++    else:
++        bt_row = row
++
++    h = tl.arange(0, NUM_HEADS)
++    d = tl.arange(0, HEAD_SIZE)
++    # [H, D]: the query's e4m3 bytes, already the WMMA's operand format.
++    q = tl.load(
++        q_ptr + row * (NUM_HEADS * HEAD_SIZE) + h[:, None] * HEAD_SIZE + d[None, :]
++    )
++    w = tl.load(weights_ptr + row * stride_w_row + h)
++
++    slot = tl.arange(0, BLOCK_KV)
++    val_col = tl.arange(0, PACKED)
++    scale_col = tl.arange(0, SCALES)
++    tile = tl.program_id(1)
++    while tile < NUM_TILES:
++        # Slot j of the row's compact logits: key j % CAND_BLOCK of its
++        # candidate block j // CAND_BLOCK.
++        cand = tl.load(
++            candidates_ptr
++            + row * stride_cand_row
++            + (tile * (BLOCK_KV // CAND_BLOCK) + slot // CAND_BLOCK) * stride_cand_col
++        )
++        pos = cand * CAND_BLOCK + slot % CAND_BLOCK
++        ok = (cand >= 0) & (pos < n)
++        pos = tl.where(ok, pos, 0)
++        logical_blk = pos // BLOCK_SIZE
++        ok = ok & (logical_blk < max_blocks)
++        logits = tl.full((BLOCK_KV,), -float("inf"), tl.float32)
++        # Past the row's candidates (the -1 tail of a short context) a tile
++        # has no key: nothing to load or score.
++        if tl.max(ok.to(tl.int32), axis=0) > 0:
++            page = tl.load(
++                block_tables_ptr + bt_row * stride_bt_row + logical_blk,
++                mask=ok,
++                other=0,
++            )
++            ok = ok & (page >= 0) & (page < num_blocks)
++            page = tl.where(ok, page, 0).to(tl.int64)
++            pos_in_blk = pos - logical_blk * BLOCK_SIZE
++            base = kv_ptr + page * stride_kvblk * KV_ALIGN
++            packed = tl.load(
++                base[:, None] + pos_in_blk[:, None] * PACKED + val_col[None, :],
++                mask=ok[:, None],
++                other=0,
++            )  # [BLOCK_KV, PACKED]
++            codes = tl.load(
++                base[:, None]
++                + BLOCK_SIZE * PACKED
++                + pos_in_blk[:, None] * SCALES
++                + scale_col[None, :],
++                mask=ok[:, None],
++                other=127,
++            )  # [BLOCK_KV, SCALES]
++            s = tl.dot_scaled(packed, codes, "e2m1", tl.trans(q), None, "e4m3")
++            s = tl.maximum(s, 0.0) * w[None, :]
++            logits = tl.where(ok, tl.sum(s, axis=1), -float("inf"))
++        tl.store(out_ptr + row * stride_out_row + tile * BLOCK_KV + slot, logits)
++        tile += tl.num_programs(1)
++
++
++@triton.jit(
++    do_not_specialize=[
++        "stride_idx_row",
++        "stride_cand_row",
++        "stride_cand_col",
++    ],
++    do_not_specialize_on_alignment=["idx_ptr", "candidates_ptr", "lens_ptr"],
++)
++def _remap_candidate_topk_kernel(
++    idx_ptr,  # int32 [rows, K]: compact slots in, context positions out
++    candidates_ptr,  # int32 [rows, candidates]
++    lens_ptr,  # int32 [rows]
++    stride_idx_row,
++    stride_cand_row,
++    stride_cand_col,
++    K: tl.constexpr,
++    PADDED_K: tl.constexpr,
++    CAND_BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    n = tl.load(lens_ptr + row)
++    cols = tl.arange(0, PADDED_K)
++    live = cols < K
++    slot = tl.load(idx_ptr + row * stride_idx_row + cols, mask=live, other=-1)
++    hit = live & (slot >= 0)
++    slot = tl.where(hit, slot, 0)
++    cand = tl.load(
++        candidates_ptr + row * stride_cand_row + (slot // CAND_BLOCK) * stride_cand_col,
++        mask=hit,
++        other=-1,
++    )
++    pos = cand * CAND_BLOCK + slot % CAND_BLOCK
++    # A slot the top-k took from the -inf ones (a row with fewer than K keys)
++    # names no key.
++    hit = hit & (cand >= 0) & (pos < n)
++    tl.store(idx_ptr + row * stride_idx_row + cols, tl.where(hit, pos, -1), mask=live)
++
++
++# -- launches -----------------------------------------------------------------
++def _cache_blocks(kv_cache: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, int]:
++    """The cache as [num_blocks, bytes a block] (its row stride the pool's)
++    and the keys of a block."""
++    num_blocks, block_keys = kv_cache.shape[:2]
++    # view() so a cache that is not contiguous within a block raises instead
++    # of being copied on every call.
++    blocks = kv_cache.view(num_blocks, -1)
++    key_bytes = head_dim // 2 + head_dim // _MXFP4_GROUP
++    if blocks.dtype != torch.uint8 or blocks.shape[1] != block_keys * key_bytes:
++        raise ValueError(
++            f"an MXFP4 indexer K cache of {head_dim}-dim keys holds {key_bytes} "
++            f"uint8 a key, got {tuple(kv_cache.shape)} {kv_cache.dtype}"
++        )
++    return blocks, block_keys
++
++
++def _block_stride(blocks: torch.Tensor) -> tuple[int, int]:
++    """The cache's block stride as (units, bytes a unit), a unit the largest
++    power of two up to 16 that divides it. vLLM pads every page of a block to
++    a multiple of 512 bytes or more, so the unit is 16 there, and the kernels
++    load a key in 16-byte words; any other stride is read as correctly, in
++    smaller words."""
++    stride = blocks.stride(0)
++    align = math.gcd(stride, 16) if stride else 16
++    return stride // align, align
++
++
++def _check_q(
++    q_fp8: torch.Tensor, weights: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
++    """The queries and weights as the kernels read them (contiguous: a copy
++    only if they are not), and (rows, heads, head dim)."""
++    if q_fp8.dim() != 3 or q_fp8.dtype != torch.float8_e4m3fn:
++        raise NotImplementedError(
++            "the MXFP4 indexer K cache is scored with e4m3fn queries [rows, H, D], "
++            f"got {tuple(q_fp8.shape)} {q_fp8.dtype}"
++        )
++    rows, num_heads, head_dim = q_fp8.shape
++    if head_dim != _HEAD_DIM or num_heads % 16:
++        raise ValueError(
++            f"{_HEAD_DIM}-dim queries with a multiple of 16 heads, got "
++            f"{tuple(q_fp8.shape)}"
++        )
++    if (
++        weights.dtype != torch.float32
++        or weights.dim() != 2
++        or weights.shape[0] < rows
++        or weights.shape[1] != num_heads
++    ):
++        raise ValueError(
++            f"fp32 weights [>= {rows}, {num_heads}], got {weights.dtype} "
++            f"{tuple(weights.shape)}"
++        )
++    return q_fp8.contiguous(), weights.contiguous(), rows, num_heads, head_dim
++
++
++def native_paged_logits(
++    q_fp8: torch.Tensor,  # e4m3fn [rows, H, D]
++    kv_cache: torch.Tensor,  # uint8 [num_blocks, block_keys, ..., D/2 + D/32]
++    weights: torch.Tensor,  # fp32 [rows, H]
++    lens: torch.Tensor,  # int32 [rows]
++    block_tables: torch.Tensor,  # int32 [rows, max_blocks]
++    out: torch.Tensor,  # fp32 [rows, width]
++    *,
++    group: int,
++    cus: int,
++) -> torch.Tensor:
++    """Logits of every key each row sees, into `out[r, :lens[r]]`; -inf from
++    there through the 64-key tile that holds the longest length of the row's
++    group (at least column `lens[r]`), nothing past it."""
++    q_fp8, weights, rows, num_heads, head_dim = _check_q(q_fp8, weights)
++    blocks, block_keys = _cache_blocks(kv_cache, head_dim)
++    tile = dense_tile_keys(block_keys)
++    if not tile:
++        raise ValueError(
++            f"MXFP4 indexer K cache blocks of {block_keys} keys: a multiple of "
++            f"{_TILE_KEYS}, or 16 or 32"
++        )
++    if rows == 0:
++        return out
++    assert lens.dtype == torch.int32 and lens.numel() >= rows
++    assert block_tables.dtype == torch.int32 and block_tables.shape[0] >= rows
++    assert block_tables.stride(1) == 1 and out.stride(1) == 1
++    width = out.shape[1]
++    stride, align = _block_stride(blocks)
++    q_bytes = q_fp8.view(torch.uint8)
++    _mxfp4_native_paged_logits_kernel[dense_grid(rows, group, width, tile, cus)](
++        q_bytes,
++        blocks,
++        weights,
++        lens,
++        block_tables,
++        out,
++        weights.stride(0),
++        stride,
++        block_tables.stride(0),
++        out.stride(0),
++        rows,
++        blocks.shape[0],
++        block_tables.shape[1],
++        width,
++        NUM_HEADS=num_heads,
++        HEAD_SIZE=head_dim,
++        GROUP=_MXFP4_GROUP,
++        BLOCK_SIZE=block_keys,
++        BLOCK_KV=tile,
++        ROWS=group,
++        KV_ALIGN=align,
++        num_warps=4,
++        num_stages=2,
++    )
++    return out
++
++
++def candidate_logits(
++    q_fp8: torch.Tensor,  # e4m3fn [rows, H, D]
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,  # fp32 [rows, H]
++    lens: torch.Tensor,  # int32 [rows]
++    block_tables: torch.Tensor,  # int32 [rows, max_blocks], or [reqs, ...] with row_req
++    candidates: torch.Tensor,  # int32 [rows, num_candidates], -1 padded
++    candidate_block_size: int,
++    out: torch.Tensor,  # fp32 [rows, num_candidates * candidate_block_size]
++    row_req: torch.Tensor | None = None,  # int32 [rows]
++) -> torch.Tensor:
++    """Compact logits: `out[r, j]` scores key `j % candidate_block_size` of
++    row r's candidate block `j // candidate_block_size`, -inf where that is
++    no key the row sees. Every column is written."""
++    q_fp8, weights, rows, num_heads, head_dim = _check_q(q_fp8, weights)
++    blocks, block_keys = _cache_blocks(kv_cache, head_dim)
++    num_candidates = candidates.shape[1]
++    why = candidate_shape_error(num_candidates, candidate_block_size, block_keys)
++    if why:
++        raise ValueError(why)
++    if rows == 0:
++        return out
++    num_tiles = num_candidates * candidate_block_size // _TILE_KEYS
++    assert candidates.dtype == torch.int32 and candidates.shape[0] >= rows
++    assert lens.dtype == torch.int32 and lens.numel() >= rows
++    assert block_tables.dtype == torch.int32 and block_tables.stride(1) == 1
++    assert out.shape[1] == num_tiles * _TILE_KEYS and out.stride(1) == 1
++    assert row_req is None or (row_req.dtype == torch.int32 and row_req.numel() >= rows)
++    stride, align = _block_stride(blocks)
++    q_bytes = q_fp8.view(torch.uint8)
++    _mxfp4_candidate_logits_kernel[candidate_grid(rows, num_tiles)](
++        q_bytes,
++        blocks,
++        weights,
++        lens,
++        lens if row_req is None else row_req,
++        block_tables,
++        candidates,
++        out,
++        weights.stride(0),
++        stride,
++        block_tables.stride(0),
++        candidates.stride(0),
++        candidates.stride(1),
++        out.stride(0),
++        blocks.shape[0],
++        block_tables.shape[1],
++        NUM_HEADS=num_heads,
++        HEAD_SIZE=head_dim,
++        GROUP=_MXFP4_GROUP,
++        BLOCK_SIZE=block_keys,
++        BLOCK_KV=_TILE_KEYS,
++        CAND_BLOCK=candidate_block_size,
++        NUM_TILES=num_tiles,
++        HAS_REQ=row_req is not None,
++        KV_ALIGN=align,
++        num_warps=4,
++        num_stages=2,
++    )
++    return out
++
++
++def remap_candidate_topk(
++    indices: torch.Tensor,  # int32 [rows, k]
++    candidates: torch.Tensor,
++    lens: torch.Tensor,
++    candidate_block_size: int,
++) -> None:
++    """Compact slots to context positions, in place; -1 for a slot that is no
++    key of the row."""
++    rows, k = indices.shape
++    if rows == 0:
++        return
++    assert indices.dtype == torch.int32 and indices.stride(1) == 1
++    _remap_candidate_topk_kernel[(rows,)](
++        indices,
++        candidates,
++        lens,
++        indices.stride(0),
++        candidates.stride(0),
++        candidates.stride(1),
++        K=k,
++        PADDED_K=triton.next_power_of_2(k),
++        CAND_BLOCK=candidate_block_size,
++        num_warps=4,
++    )
++
++
++# -- the op's side ------------------------------------------------------------
++def _top_k_rows(
++    logits: torch.Tensor, lens: torch.Tensor, out: torch.Tensor, k: int
++) -> None:
++    """vLLM's per-row top-k over `[0, lens[row])`, -1 for a row shorter than k."""
++    torch.ops._C.top_k_per_row_decode(
++        logits, 1, lens, out, logits.shape[0], logits.stride(0), logits.stride(1), k
++    )
++
++
++def _decode_workspace(rows: int, width: int) -> torch.Tensor:
++    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _decode_logits_workspace
++
++    return _decode_logits_workspace(rows, width)
++
++
++def _cus() -> int:
++    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _decode_cu_count
++
++    return _decode_cu_count()
++
++
++def _group_rows() -> int:
++    return _GROUP_ROWS
++
++
++# Every compact row is as wide as the candidate pool: one length for all rows.
++# The tensors are kept for the process's life (a captured graph holds their
++# addresses).
++_FULL_LENS: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
++_FULL_LENS_MIN_ROWS = 1 << 16
++
++
++def _full_lens(device: torch.device, rows: int, width: int) -> torch.Tensor:
++    held = _FULL_LENS.setdefault((device, width), [])
++    if not held or held[-1].numel() < rows:
++        held.append(
++            torch.full(
++                (max(rows, _FULL_LENS_MIN_ROWS),),
++                width,
++                dtype=torch.int32,
++                device=device,
++            )
++        )
++    return held[-1][:rows]
++
++
++def _candidate_topk(
++    q_fp8: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    lens: torch.Tensor,
++    block_tables: torch.Tensor,
++    candidates: torch.Tensor,
++    candidate_block_size: int,
++    compact: torch.Tensor,
++    topk_indices: torch.Tensor,
++    row_req: torch.Tensor | None = None,
++) -> None:
++    rows, width = compact.shape
++    candidate_logits(
++        q_fp8,
++        kv_cache,
++        weights,
++        lens,
++        block_tables,
++        candidates,
++        candidate_block_size,
++        compact,
++        row_req,
++    )
++    k = topk_indices.shape[1]
++    _top_k_rows(compact, _full_lens(compact.device, rows, width), topk_indices, k)
++    remap_candidate_topk(topk_indices, candidates, lens, candidate_block_size)
++
++
++def decode_rows(
++    q_fp8: torch.Tensor,
++    kv_cache: torch.Tensor,  # [num_blocks, block_keys, D/2 + D/32]
++    weights: torch.Tensor,
++    decode_metadata: Any,  # DeepSeekV32IndexerDecodeMetadata
++    num_decode_tokens: int,
++    topk_indices_buffer: torch.Tensor,
++    topk_tokens: int,
++    logits_width: int,
++    candidate_blocks: torch.Tensor | None,
++    candidate_block_size: int,
++    candidate_write: bool,
++) -> bool:
++    """A layer's decode rows on the kernels above. False: the rows are left
++    to the regular path (this layer is not switched on, or the step's rows are
++    not one row a block-table row)."""
++    consumer = candidate_blocks is not None and not candidate_write
++    if not (CANDIDATES and consumer) and not NATIVE:
++        return False
++    # The flattened decode path: a row a decode token, its length [rows, 1]
++    # (or [rows]) and its own copy of its request's block-table row.
++    lens = decode_metadata.seq_lens
++    block_table = decode_metadata.block_table
++    rows = num_decode_tokens
++    if (
++        decode_metadata.requires_padding
++        or lens.numel() != rows
++        or block_table.shape[0] != rows
++        or decode_metadata.decode_lens.shape[0] != rows
++    ):
++        logger.warning_once(
++            "gfx1250 MXFP4 indexer: decode rows are not flattened to one row a "
++            "block-table row; %s is not applied to them.",
++            _switches(),
++        )
++        return False
++    if rows == 0:
++        return True
++    lens = lens.reshape(-1)
++    q_fp8 = q_fp8[:rows]
++    weights = weights[:rows]
++    topk_indices = topk_indices_buffer[:rows, :topk_tokens]
++
++    if CANDIDATES and consumer:
++        assert candidate_blocks is not None
++        candidates = candidate_blocks[:rows]
++        compact = _decode_workspace(
++            rows, candidates.shape[1] * candidate_block_size
++        )
++        _candidate_topk(
++            q_fp8,
++            kv_cache,
++            weights,
++            lens,
++            block_table,
++            candidates,
++            candidate_block_size,
++            compact,
++            topk_indices,
++        )
++        return True
++
++    logits = _decode_workspace(rows, logits_width)
++    native_paged_logits(
++        q_fp8,
++        kv_cache,
++        weights,
++        lens,
++        block_table,
++        logits,
++        group=_group_rows(),
++        cus=_cus(),
++    )
++    if candidate_blocks is not None:
++        candidates = candidate_blocks[:rows]
++        if candidate_write:
++            from vllm.model_executor.layers.sparse_attn_indexer import (
++                _select_candidate_blocks,
++            )
++
++            _select_candidate_blocks(
++                logits,
++                None,
++                lens,
++                candidates.shape[1],
++                candidate_block_size,
++                candidates,
++                1,
++            )
++        else:
++            from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
++                _apply_candidate_mask_strided,
++            )
++
++            _apply_candidate_mask_strided(
++                logits, None, lens, candidates, candidate_block_size, 1
++            )
++    _top_k_rows(logits, lens, topk_indices, topk_tokens)
++    return True
++
++
++def prefill_candidates(
++    prefill_metadata: Any,  # DeepseekV32IndexerPrefillMetadata
++    candidate_blocks: torch.Tensor | None,
++    candidate_write: bool,
++) -> bool:
++    """Whether this layer's prefill chunks may take `prefill_candidate_chunk`:
++    a candidate consumer with the switch on, and chunks whose rows are plain
++    rows of their requests."""
++    if not CANDIDATES or candidate_blocks is None or candidate_write:
++        return False
++    # The caller has ruled out context parallelism (a chunk's row bounds are
++    # then its requests' own, in whole keys of the context).
++    if prefill_metadata.shardq_gather_indices is not None or any(
++        chunk.pcp_deinterleave_idx is not None for chunk in prefill_metadata.chunks
++    ):
++        logger.warning_once(
++            "gfx1250 MXFP4 indexer: %s=1 does not serve ShardQ or context-parallel "
++            "prefill chunks; they take the regular path.",
++            CANDIDATES_ENV,
++        )
++        return False
++    return True
++
++
++def prefill_candidate_chunk(
++    q_fp8: torch.Tensor,
++    kv_cache: torch.Tensor,
++    weights: torch.Tensor,
++    chunk: Any,  # DeepseekV32IndexerPrefillChunkMetadata
++    topk_indices_buffer: torch.Tensor,
++    topk_tokens: int,
++    candidate_blocks: torch.Tensor,
++    candidate_block_size: int,
++    max_logits_bytes: int,
++) -> bool:
++    """A candidate consumer's rows of one prefill chunk (`prefill_candidates`
++    holds): each row's candidate keys, read from the paged cache, no K gather.
++    False: the chunk's contexts are short enough that the regular path, which
++    gathers the keys once for all rows, is left to score them."""
++    # Every sub-chunk of a request has the request's `max_seqlen_k`, so the
++    # sub-chunks that share one K gather go the same way.
++    if chunk.max_seqlen_k < PREFILL_MIN_KEYS:
++        return False
++    if chunk.token_end <= chunk.token_start:
++        return True
++    width = candidate_blocks.shape[1] * candidate_block_size
++    max_rows = max(1, max_logits_bytes // (4 * width))
++    # A row's keys start at its request's offset in the (here unused) gathered
++    # K buffer: that offset names the request.
++    starts = chunk.cu_seqlen_ks
++    if chunk.num_reqs > 1:
++        # Requests before the row's: those that end at or before its start (a
++        # request without keys has no row that reads one).
++        ends = chunk.cu_seq_lens[1 : chunk.num_reqs].to(torch.int64)
++        row_req = torch.searchsorted(ends, starts.to(torch.int64), right=True).to(
++            torch.int32
++        )
++    else:
++        row_req = torch.zeros_like(starts, dtype=torch.int32)
++    lens = (chunk.cu_seqlen_ke - starts).to(torch.int32)
++    for lo in range(chunk.token_start, chunk.token_end, max_rows):
++        hi = min(lo + max_rows, chunk.token_end)
++        a, b = lo - chunk.token_start, hi - chunk.token_start
++        compact = torch.empty(
++            (hi - lo, width), dtype=torch.float32, device=q_fp8.device
++        )
++        _candidate_topk(
++            q_fp8[lo:hi],
++            kv_cache,
++            weights[lo:hi],
++            lens[a:b],
++            chunk.block_table,
++            candidate_blocks[lo:hi],
++            candidate_block_size,
++            compact,
++            topk_indices_buffer[lo:hi, :topk_tokens],
++            row_req[a:b],
++        )
++    return True
+-- 
+2.53.0
+

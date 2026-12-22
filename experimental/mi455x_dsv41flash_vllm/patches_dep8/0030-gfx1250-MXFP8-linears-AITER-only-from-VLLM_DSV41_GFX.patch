@@ -1,0 +1,212 @@
+From 3b4386ada82b1c0224979dec48614313f599ed0b Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 23:35:14 +0000
+Subject: [PATCH 30/31] gfx1250 MXFP8 linears: AITER only from
+ VLLM_DSV41_GFX1250_AITER_LINEAR_MIN_M rows (256)
+
+Measured on MI455X with the switch on (29/29 correct, graph replay bit-equal):
+AITER's gfx1250 GEMMs take about 33-35 us at M = 1 and 32 where the Triton
+block32 GEMM takes about 23 us, are mixed at M = 192 (0.66x to 3.8x) and are
+1.4x to 3.9x faster at M = 4096. So with VLLM_DSV41_GFX1250_AITER_LINEAR=1 a
+call runs AITER on the preshuffled copy only when it has at least
+VLLM_DSV41_GFX1250_AITER_LINEAR_MIN_M rows (default 256, 0 = every call);
+below that it runs the Triton GEMM on the row-major weight, as today.
+
+The choice is made in apply_weights from the input's row count, which is
+fixed within a captured CUDA graph. A value that is not an integer >= 0 is
+refused when the kernel is built; the variable is not read with the switch off.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../amd/test_gfx1250_aiter_linear.py          | 44 +++++++++++++++++--
+ .../kernels/linear/mxfp8/rocm_native.py       | 42 +++++++++++++++---
+ 2 files changed, 77 insertions(+), 9 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_aiter_linear.py b/tests/models/deepseek_v41/amd/test_gfx1250_aiter_linear.py
+index fa4b111..d917065 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_aiter_linear.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_aiter_linear.py
+@@ -30,6 +30,7 @@ from vllm.model_executor.kernels.linear.mxfp8 import (  # noqa: E402
+ )
+ 
+ ENV = RN.GFX1250_AITER_LINEAR_ENV
++MIN_M = RN.GFX1250_AITER_LINEAR_MIN_M_ENV
+ # DeepSeek-V4.1-Flash at TP1 (hidden 5120, q rank 1280, 64 heads x 512, o rank
+ # 8 x 1024, shared expert 2304): the dense MXFP8 linears' (N, K).
+ MODEL_SHAPES = {
+@@ -71,6 +72,7 @@ def unshuffle(w):
+ @pytest.fixture(autouse=True)
+ def _clean(monkeypatch):
+     monkeypatch.delenv(ENV, raising=False)
++    monkeypatch.delenv(MIN_M, raising=False)
+     monkeypatch.setattr(torch, "get_default_dtype", lambda: torch.bfloat16)
+     RN._gfx1250_aiter_linear_enabled.cache_clear()
+     RN.gfx1250_block32_gemm_tuned.cache_clear()
+@@ -128,7 +130,7 @@ def test_off_by_default_nothing_changes(gfx1250, monkeypatch, value):
+     assert layer.weight_preshuffled is None
+     assert torch.equal(layer.weight.data.view(torch.uint8), before.view(torch.uint8))
+     assert tuple(layer.weight_scale.shape) == (1792 // 32, 5120 // 32)
+-    assert kern._preshuffled(layer, torch.bfloat16) is None
++    assert kern._preshuffled(layer, torch.bfloat16, 4096) is None
+ 
+ 
+ def test_on_keeps_the_weight_and_adds_a_preshuffled_copy(gfx1250, monkeypatch):
+@@ -151,8 +153,10 @@ def test_on_keeps_the_weight_and_adds_a_preshuffled_copy(gfx1250, monkeypatch):
+         shuffle_weight(before, layout=(16, 16)).view(torch.uint8),
+         shuffled.view(torch.uint8),
+     )
+-    assert kern._preshuffled(layer, torch.bfloat16) is shuffled
+-    assert kern._preshuffled(layer, torch.float16) is None
++    assert kern.gfx1250_min_m == 256
++    assert kern._preshuffled(layer, torch.bfloat16, 256) is shuffled
++    assert kern._preshuffled(layer, torch.bfloat16, 255) is None
++    assert kern._preshuffled(layer, torch.float16, 4096) is None
+ 
+ 
+ def test_the_step_kernel_still_reads_a_switched_layer(gfx1250, monkeypatch):
+@@ -251,9 +255,43 @@ def test_a_broken_table_keeps_triton(gfx1250, monkeypatch):
+ # --- the forward -------------------------------------------------------------
+ 
+ 
++@pytest.mark.parametrize("min_m,rows,aiter", [(None, 255, False), (None, 256, True),
++                                               ("0", 1, True), ("64", 63, False), ("64", 64, True)])
++def test_the_row_threshold_picks_the_gemm_per_call(gfx1250, monkeypatch, min_m, rows, aiter):
++    monkeypatch.setenv(ENV, "1")
++    if min_m is not None:
++        monkeypatch.setenv(MIN_M, min_m)
++    kern, layer, _ = processed(1792, 5120)
++    seen = []
++
++    def gemm_quant(x, w, w_scale, dtype, shuffled=None):
++        seen.append((w, shuffled))
++        return torch.zeros(x.shape[0], w.shape[0], dtype=dtype)
++
++    monkeypatch.setattr(RN, "rocm_mxfp8_block32_gemm_quant", gemm_quant)
++    kern.apply_weights(layer, torch.zeros(rows, 5120, dtype=torch.bfloat16))
++    w, shuffled = seen[0]
++    assert w is layer.weight  # the row-major weight, whichever GEMM runs
++    assert (shuffled is layer.weight_preshuffled) if aiter else (shuffled is None)
++
++
++@pytest.mark.parametrize("bad", ["-1", "many", "1.5"])
++def test_a_bad_threshold_is_refused(gfx1250, monkeypatch, bad):
++    monkeypatch.setenv(ENV, "1")
++    monkeypatch.setenv(MIN_M, bad)
++    with pytest.raises(ValueError, match=MIN_M):
++        kernel(1792, 5120)
++
++
++def test_the_threshold_is_not_read_with_the_switch_off(gfx1250, monkeypatch):
++    monkeypatch.setenv(MIN_M, "many")
++    assert kernel(1792, 5120).gfx1250_min_m == 0
++
++
+ @pytest.mark.parametrize("switch", ["0", "1"])
+ def test_apply_hands_the_copy_to_the_block32_ops(gfx1250, monkeypatch, switch):
+     monkeypatch.setenv(ENV, switch)
++    monkeypatch.setenv(MIN_M, "0")
+     kern, layer, _ = processed(1792, 5120)
+     seen = {}
+ 
+diff --git a/vllm/model_executor/kernels/linear/mxfp8/rocm_native.py b/vllm/model_executor/kernels/linear/mxfp8/rocm_native.py
+index 3eaf34c..0347b69 100644
+--- a/vllm/model_executor/kernels/linear/mxfp8/rocm_native.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/rocm_native.py
+@@ -467,6 +467,11 @@ def _as_block32_scale(weight_scale: torch.Tensor) -> torch.Tensor | None:
+ 
+ 
+ GFX1250_AITER_LINEAR_ENV = "VLLM_DSV41_GFX1250_AITER_LINEAR"
++# A call runs AITER only at this many rows or more: measured on MI455X, AITER's
++# GEMMs are slower than the Triton GEMM at decode sizes (M = 1, 32), mixed at
++# 192 and 1.4x to 3.9x faster at 4096. 0 runs AITER at every M.
++GFX1250_AITER_LINEAR_MIN_M_ENV = "VLLM_DSV41_GFX1250_AITER_LINEAR_MIN_M"
++_GFX1250_AITER_LINEAR_MIN_M_DEFAULT = 256
+ # The M a (N, K) is looked up at: every DeepSeek-V4.1 row group of AITER's
+ # gfx1250 tables holds these exactly, so the answer needs no padded-M walk.
+ _GFX1250_TUNED_PROBE_M = (1, 32, 1024)
+@@ -476,6 +481,23 @@ def gfx1250_aiter_linear_requested() -> bool:
+     return os.environ.get(GFX1250_AITER_LINEAR_ENV, "0") == "1"
+ 
+ 
++def gfx1250_aiter_linear_min_m() -> int:
++    """The row count from which a call runs AITER's GEMM; refuses a value that
++    is not a non-negative integer."""
++    raw = os.environ.get(GFX1250_AITER_LINEAR_MIN_M_ENV)
++    if raw is None or raw == "":
++        return _GFX1250_AITER_LINEAR_MIN_M_DEFAULT
++    try:
++        value = int(raw)
++    except ValueError:
++        value = -1
++    if value < 0:
++        raise ValueError(
++            f"{GFX1250_AITER_LINEAR_MIN_M_ENV}={raw!r}: expected an integer >= 0"
++        )
++    return value
++
++
+ def _monokernel_enabled() -> bool:
+     from vllm.config import get_current_vllm_config_or_none
+ 
+@@ -519,8 +541,11 @@ def _gfx1250_aiter_linear_enabled(default_dtype: torch.dtype, monokernel: bool)
+     if why is None:
+         logger.info(
+             "%s=1: 32x32 block-scaled MXFP8 linears with AITER tuned rows run "
+-            "AITER's gfx1250 FlyDSL GEMMs on a preshuffled copy of the weight.",
++            "AITER's gfx1250 FlyDSL GEMMs on a preshuffled copy of the weight "
++            "for calls of %d rows or more (%s), the Triton GEMM below that.",
+             GFX1250_AITER_LINEAR_ENV,
++            gfx1250_aiter_linear_min_m(),
++            GFX1250_AITER_LINEAR_MIN_M_ENV,
+         )
+     else:
+         logger.warning(
+@@ -572,6 +597,7 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
+                 torch.get_default_dtype(), _monokernel_enabled()
+             )
+         )
++        self.gfx1250_min_m = gfx1250_aiter_linear_min_m() if self.gfx1250_flydsl else 0
+ 
+     @staticmethod
+     def _gfx1250_flydsl_fallback(layer: torch.nn.Module) -> str | None:
+@@ -674,12 +700,16 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
+             layer.weight_preshuffled = shuffled
+ 
+     def _preshuffled(
+-        self, layer: torch.nn.Module, out_dtype: torch.dtype
++        self, layer: torch.nn.Module, out_dtype: torch.dtype, num_rows: int
+     ) -> torch.Tensor | None:
+         """The preshuffled weight AITER's GEMMs read for this call, if any."""
+         shuffled = getattr(layer, "weight_preshuffled", None)
+-        if self.gfx1250_flydsl and out_dtype != torch.bfloat16:
+-            # AITER's gfx1250 GEMMs write bf16; the Triton GEMM takes the rest.
++        if self.gfx1250_flydsl and (
++            out_dtype != torch.bfloat16 or num_rows < self.gfx1250_min_m
++        ):
++            # AITER's gfx1250 GEMMs write bf16 and pay off from gfx1250_min_m
++            # rows; the Triton GEMM on the row-major weight takes the rest.
++            # The row count is fixed within a captured CUDA graph.
+             return None
+         return shuffled
+ 
+@@ -730,7 +760,7 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
+                     layer.weight,
+                     layer.weight_scale,
+                     out_dtype,
+-                    self._preshuffled(layer, out_dtype),
++                    self._preshuffled(layer, out_dtype, x_q.shape[0]),
+                 )
+             else:
+                 # The op quantizes the activation itself: at tiny M (the
+@@ -746,7 +776,7 @@ class RocmDotScaledMxfp8LinearKernel(Mxfp8LinearKernel):
+                     layer.weight,
+                     layer.weight_scale,
+                     out_dtype,
+-                    self._preshuffled(layer, out_dtype),
++                    self._preshuffled(layer, out_dtype, x2d.shape[0]),
+                 )
+         elif qa is not None:
+             out = _mxfp8_dot_scaled_gemm(
+-- 
+2.53.0
+

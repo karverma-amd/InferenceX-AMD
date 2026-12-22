@@ -1,0 +1,743 @@
+From 9eb5443e24972cbb042bfd288b8c2ed510a2dab2 Mon Sep 17 00:00:00 2001
+From: rbrugaro-amd <rita.brugarolasbrufau@amd.com>
+Date: Mon, 21 Dec 2026 21:35:03 +0000
+Subject: [PATCH 28/28] AITER MegaMoE on gfx1250: MegaMoEGfx1250 behind
+ --moe-backend aiter_mega_moe
+
+DeepSeek V4's MegaMoE experts build AITER's gfx1250 MegaMoE (the compact
+dispatch plan, the grouped MXFP4 GEMMs, the GEMM2-fused combine) on a CCO
+arena of the EP group's MoRI EPv2 manager, where gfx950 builds MegaMoEV2 on
+EPv1's shmem heap. One instance serves every layer of a model; the weights
+are shuffled as AiterFlydslMxfp4Experts shuffles them.
+
+The recipe is read from the environment and has to be the same on every EP
+rank: VLLM_MEGA_MOE_STAGE1_FUSED, VLLM_MEGA_MOE_STAGE2_FUSED,
+MEGA_DISPATCH_WIRE (fp4 by default), VLLM_MEGA_MOE_RECV_BOUND. EPLB and a
+fused shared expert are refused on gfx1250.
+
+Host-only tests: tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../deepseek_v4/amd/test_mega_moe_gfx1250.py  | 166 ++++++++++++
+ vllm/config/parallel.py                       |  10 +-
+ .../device_communicators/all2all.py           |  13 +
+ vllm/models/deepseek_v4/amd/mega_moe.py       |  94 ++++++-
+ .../deepseek_v4/amd/mega_moe_gfx1250.py       | 248 ++++++++++++++++++
+ vllm/models/deepseek_v4/amd/model.py          |  14 +-
+ vllm/platforms/rocm.py                        |   1 +
+ 7 files changed, 537 insertions(+), 9 deletions(-)
+ create mode 100644 tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+ create mode 100644 vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+
+diff --git a/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+new file mode 100644
+index 0000000..5ec7467
+--- /dev/null
++++ b/tests/models/deepseek_v4/amd/test_mega_moe_gfx1250.py
+@@ -0,0 +1,166 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Host-only tests of the gfx1250 MegaMoE seam (no GPU)."""
++
++import os
++
++import pytest
++import torch
++
++from vllm.models.deepseek_v4.amd import mega_moe_gfx1250 as mm
++
++_ENV = (
++    "MEGA_DISPATCH_WIRE",
++    "VLLM_MEGA_MOE_STAGE1_FUSED",
++    "VLLM_MEGA_MOE_STAGE2_FUSED",
++    "VLLM_MEGA_MOE_RECV_BOUND",
++)
++
++
++@pytest.fixture(autouse=True)
++def _clean_env(monkeypatch):
++    for name in _ENV:
++        monkeypatch.delenv(name, raising=False)
++
++
++@pytest.fixture
++def aiter_on_gfx1250(monkeypatch, tmp_path):
++    """AITER asks rocminfo for the GPU when it is imported; answer for it on a
++    host without one."""
++    tool = tmp_path / "rocminfo"
++    tool.write_text("#!/bin/sh\necho '  Name:                    gfx1250'\n")
++    tool.chmod(0o755)
++    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
++    pytest.importorskip("aiter")
++
++
++def test_default_settings_are_the_compact_fp4_recipe():
++    assert mm.MegaMoESettings.from_env() == mm.MegaMoESettings(
++        stage1_fused=True, stage2_fused=True, dispatch_wire="fp4", recv_bound=True
++    )
++
++
++@pytest.mark.parametrize(
++    "env",
++    [
++        {"MEGA_DISPATCH_WIRE": "bf16"},
++        {"VLLM_MEGA_MOE_STAGE2_FUSED": "0"},
++        {"MEGA_DISPATCH_WIRE": "int8", "VLLM_MEGA_MOE_STAGE1_FUSED": "0"},
++    ],
++)
++def test_settings_that_cannot_run_are_refused(monkeypatch, env):
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    with pytest.raises(ValueError):
++        mm.MegaMoESettings.from_env()
++
++
++def test_mori_dispatch_takes_any_wire(monkeypatch):
++    monkeypatch.setenv("VLLM_MEGA_MOE_STAGE1_FUSED", "0")
++    monkeypatch.setenv("MEGA_DISPATCH_WIRE", "bf16")
++    settings = mm.MegaMoESettings.from_env()
++    assert (settings.stage1_fused, settings.dispatch_wire) == (False, "bf16")
++
++
++def test_ranks_with_different_settings_are_refused():
++    a = mm.MegaMoESettings(True, True, "fp4", True)
++    b = mm.MegaMoESettings(True, True, "fp8", True)
++    mm.check_settings_agree([a, a, a])
++    with pytest.raises(RuntimeError, match="same on every EP rank"):
++        mm.check_settings_agree([a, b, a])
++
++
++def test_recv_bound_is_the_groups_tokens():
++    arena = 8 * 32768
++    # the same on every rank, whatever its own batch
++    for rank, own in enumerate([3, 100, 0, 7]):
++        assert mm.recv_token_bound([3, 100, 0, 7], rank, own, 1, arena) == 110
++    assert mm.recv_token_bound([4, 4], 0, 4, 2, arena) == 16
++    assert mm.recv_token_bound([0, 0], 1, 0, 1, arena) == 1
++
++
++def test_recv_bound_never_exceeds_the_arena_and_needs_counts():
++    assert mm.recv_token_bound(None, 0, 5, 1, 1024) is None
++    assert mm.recv_token_bound([512, 512], 0, 512, 1, 1024) is None
++    assert mm.recv_token_bound([512, 511], 0, 512, 1, 1024) == 1023
++
++
++def test_counts_that_do_not_cover_the_batch_are_refused():
++    with pytest.raises(RuntimeError, match="not covered"):
++        mm.recv_token_bound([4, 4], 0, 5, 1, 1024)
++    with pytest.raises(RuntimeError, match="not covered"):
++        mm.recv_token_bound([4, 4], 2, 1, 1, 1024)
++
++
++def test_shuffle_matches_the_flydsl_experts_and_keeps_expert_major_shapes(
++    aiter_on_gfx1250,
++):
++    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
++
++    n, inter, hidden = 3, 64, 128
++    g = torch.Generator().manual_seed(0)
++
++    def rand(*shape):
++        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
++
++    w13, w13_scale = rand(n, 2 * inter, hidden // 2), rand(n, 2 * inter, hidden // 32)
++    w2, w2_scale = rand(n, hidden, inter // 2), rand(n, hidden, inter // 32)
++    out13, out13_scale, out2, out2_scale = mm.shuffle_weights(
++        w13.clone(), w13_scale.clone(), w2.clone(), w2_scale.clone()
++    )
++    assert out13.shape == w13.shape and out2.shape == w2.shape
++    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
++    ref13 = moe_shuffle_weight(w13.view(fp4), n, is_guinterleave=True, gate_up=True)
++    ref2 = moe_shuffle_weight(w2.view(fp4), n, is_guinterleave=False, gate_up=False)
++    ref13_scale = moe_shuffle_scale(
++        w13_scale.view(e8m0).view(-1, hidden // 32), n, True, True
++    )
++    ref2_scale = moe_shuffle_scale(
++        w2_scale.view(e8m0).view(-1, inter // 32), n, False, False
++    )
++    for out, ref in (
++        (out13, ref13),
++        (out2, ref2),
++        (out13_scale, ref13_scale),
++        (out2_scale, ref2_scale),
++    ):
++        assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
++    # an expert's bytes stay its own: changing one expert changes only its slice
++    w13b = w13.clone()
++    w13b[1] ^= 0xFF
++    out13b = mm.shuffle_weights(w13b, w13_scale.clone(), w2.clone(), w2_scale.clone())[0]
++    changed = (out13b.view(torch.uint8) != out13.view(torch.uint8)).flatten(1).any(1)
++    assert changed.tolist() == [False, True, False]
++
++
++def test_the_recipes_are_ones_aiter_builds(aiter_on_gfx1250):
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
++        CombineKind,
++        DispatchKind,
++        MegaMoEGeometry,
++        MegaMoERecipe,
++    )
++
++    for stage1, stage2, wire in (
++        (True, True, "fp4"),
++        (True, True, "fp8"),
++        (False, True, "bf16"),
++        (False, False, "bf16"),
++    ):
++        MegaMoERecipe(
++            dispatch=DispatchKind.COMPACT if stage1 else DispatchKind.MORI,
++            combine=CombineKind.FUSED_SCATTER if stage2 else CombineKind.MORI,
++            dispatch_wire=wire,
++        )
++    # DeepSeek-V4.1-Flash over 8 ranks: the target's experts and the draft's
++    for experts, topk in ((384, 6), (128, 3)):
++        geometry = MegaMoEGeometry(
++            rank=0,
++            world_size=8,
++            model_dim=5120,
++            inter_dim=2304,
++            experts=experts,
++            topk=topk,
++            max_tokens_per_rank=32768,
++        )
++        assert geometry.experts_per_rank * 8 == experts
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index 7d1306c..29be2a2 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -1514,6 +1514,7 @@ def resolve_mori_all2all(
+     lsa_spans_hosts: bool = False,
+     sdma_picks_epv1: bool = True,
+     validated_arch: bool = True,
++    mega_moe_on_epv1: bool = True,
+ ) -> None:
+     """Resolve whether the "mori" all2all backend runs MoRI EPv2 or EPv1.
+ 
+@@ -1522,7 +1523,8 @@ def resolve_mori_all2all(
+     EPv1. `lsa_spans_hosts` says whether a CCO-LSA team can span hosts (e.g.
+     gfx1250's UALink vPOD). `sdma_picks_epv1` says whether `MORI_ENABLE_SDMA=1`
+     selects EPv1; gfx1250 keeps EPv2 under SDMA. `validated_arch` says whether
+-    EPv2 is validated on this GPU.
++    EPv2 is validated on this GPU. `mega_moe_on_epv1` says whether AITER
++    MegaMoE runs on EPv1's shmem heap; gfx1250's runs on a CCO arena of EPv2.
+     """
+     if parallel_config.all2all_backend != "mori":
+         return
+@@ -1534,6 +1536,7 @@ def resolve_mori_all2all(
+             lsa_spans_hosts,
+             sdma_picks_epv1,
+             validated_arch,
++            mega_moe_on_epv1,
+         )
+     logger.info_once("MoRI all2all: EP%s", "v2" if parallel_config.mori_ep_v2 else "v1")
+ 
+@@ -1545,6 +1548,7 @@ def _resolve_mori_ep_v2(
+     lsa_spans_hosts: bool,
+     sdma_picks_epv1: bool,
+     validated_arch: bool,
++    mega_moe_on_epv1: bool = True,
+ ) -> bool:
+     if envs.VLLM_MORI_EP_V2 is False:
+         return False
+@@ -1555,6 +1559,7 @@ def _resolve_mori_ep_v2(
+         lsa_spans_hosts,
+         sdma_picks_epv1,
+         validated_arch,
++        mega_moe_on_epv1,
+     )
+     if reason is None:
+         return True
+@@ -1596,6 +1601,7 @@ def _mori_epv2_unsupported_reason(
+     lsa_spans_hosts: bool,
+     sdma_picks_epv1: bool,
+     validated_arch: bool,
++    mega_moe_on_epv1: bool = True,
+ ) -> str | None:
+     from vllm.utils.import_utils import mori_epv2_unavailable_reason
+ 
+@@ -1616,7 +1622,7 @@ def _mori_epv2_unsupported_reason(
+     sdma = os.environ.get("MORI_ENABLE_SDMA", "0").lower() in ("1", "true")
+     if sdma and sdma_picks_epv1:
+         return "MORI_ENABLE_SDMA=1 (SDMA is EPv1-only)"
+-    if moe_backend == "aiter_mega_moe":
++    if moe_backend == "aiter_mega_moe" and mega_moe_on_epv1:
+         return "moe_backend=aiter_mega_moe (MegaMoE runs on MoRI EPv1 shmem)"
+     if model_config is not None and model_config.dtype != torch.bfloat16:
+         return f"dtype={model_config.dtype} (EPv2 requires bfloat16)"
+diff --git a/vllm/distributed/device_communicators/all2all.py b/vllm/distributed/device_communicators/all2all.py
+index 76d9143..6d7f4f9 100644
+--- a/vllm/distributed/device_communicators/all2all.py
++++ b/vllm/distributed/device_communicators/all2all.py
+@@ -1248,6 +1248,19 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
+     def get_handle(self, kwargs):
+         return self.handle_cache.get_or_create(kwargs, self._make_handle)
+ 
++    def open_arena_window(self, nbytes: int):
++        """A CCO communicator with at least `nbytes` of address space a rank,
++        for an op that allocates its own arena in it (AITER's gfx1250
++        MegaMoE). Collective. MORI EPv2 ops never share this window."""
++        window = self._open_window(round_up(nbytes, _MORI_EPV2_WINDOW_ALIGN))
++        window.free_bytes = 0
++        return window.comm
++
++    def adopt_op(self, op: Any) -> None:
++        """Close `op` (its arena lives in a window) when the manager is
++        destroyed, before the windows."""
++        self._ops.append(op)
++
+     def destroy(self):
+         # Each op's arena lives in a cco window, so free the ops first.
+         with self.handle_cache._lock:
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe.py b/vllm/models/deepseek_v4/amd/mega_moe.py
+index c717653..817de38 100644
+--- a/vllm/models/deepseek_v4/amd/mega_moe.py
++++ b/vllm/models/deepseek_v4/amd/mega_moe.py
+@@ -1,6 +1,10 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4."""
++"""AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4.
++
++gfx950 runs AITER's MegaMoEV2 on MoRI EPv1's shmem heap; gfx1250 runs AITER's
++MegaMoEGfx1250 on a CCO arena of MoRI EPv2 (`mega_moe_gfx1250`).
++"""
+ 
+ import dataclasses
+ from typing import Any
+@@ -12,7 +16,7 @@ import torch.nn as nn
+ import vllm.envs as envs
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.config import VllmConfig
+-from vllm.distributed import get_ep_group
++from vllm.distributed import get_dp_group, get_ep_group
+ from vllm.distributed.eplb.eplb_state import EplbLayerState
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.logger import init_logger
+@@ -27,6 +31,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+ )
+ from vllm.model_executor.models.utils import extract_layer_index
+ from vllm.model_executor.utils import set_weight_attrs
++from vllm.models.deepseek_v4.amd import mega_moe_gfx1250
++from vllm.platforms.rocm import on_gfx1250
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
+ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+@@ -226,8 +232,24 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+         self.prefix = prefix
+         self.eplb_state = EplbLayerState()
+         self.phys2log = phys2log
++        self.gfx1250 = on_gfx1250()
++        # (MegaMoEGfx1250, its settings) once the weights are finalized.
++        self._gfx1250_runtime: tuple[Any, Any] | None = None
++        if self.gfx1250 and fuse_shared_expert:
++            raise NotImplementedError(
++                "AITER MegaMoE on gfx1250 keeps the shared expert a separate "
++                "MLP; do not requantize it to MXFP4."
++            )
++        if self.gfx1250 and num_experts != self.num_logical_experts:
++            raise NotImplementedError(
++                "AITER MegaMoE on gfx1250 has no EPLB replica slots; set "
++                "num_redundant_experts to 0."
++            )
+         # Keyed on the slots AITER sees, the fused shared expert's included.
+-        if self.num_local_experts != self.num_logical_experts // self.ep_size:
++        if (
++            not self.gfx1250
++            and self.num_local_experts != self.num_logical_experts // self.ep_size
++        ):
+             _register_aiter_profile(
+                 self.num_local_experts, hidden_size, intermediate_size
+             )
+@@ -301,6 +323,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+             weight_scale.data[slot].copy_(scale.view(torch.uint8))
+ 
+     def finalize_weights(self) -> None:
++        if self.gfx1250:
++            self._finalize_weights_gfx1250()
++            return
+         if self._runtimes:
+             return
+         n = self.num_local_experts
+@@ -331,6 +356,65 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+             capacities.insert(0, fixed_slot_max_tokens)
+         self._runtimes = [(c, self.get_runtime(c)) for c in capacities]
+ 
++    def _finalize_weights_gfx1250(self) -> None:
++        if self._gfx1250_runtime is not None:
++            return
++        w13_shape, w2_shape = self.w13_weight.shape, self.w2_weight.shape
++        (
++            self.w13_weight.data,
++            self.w13_weight_scale.data,
++            self.w2_weight.data,
++            self.w2_weight_scale.data,
++        ) = mega_moe_gfx1250.shuffle_weights(
++            self.w13_weight.data,
++            self.w13_weight_scale.data,
++            self.w2_weight.data,
++            self.w2_weight_scale.data,
++        )
++        assert self.w13_weight.shape == w13_shape, self.w13_weight.shape
++        assert self.w2_weight.shape == w2_shape, self.w2_weight.shape
++        self._gfx1250_runtime = mega_moe_gfx1250.get_runtime(
++            ep_rank=self.ep_rank,
++            ep_size=self.ep_size,
++            hidden_size=self.hidden_size,
++            intermediate_size=self.intermediate_size,
++            num_experts=self.num_experts,
++            top_k=self.top_k,
++            max_tokens_per_rank=self.max_num_tokens,
++            swiglu_limit=self.swiglu_limit,
++        )
++
++    def _forward_gfx1250(
++        self,
++        hidden_states: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++    ) -> torch.Tensor:
++        assert self._gfx1250_runtime is not None
++        runtime, settings = self._gfx1250_runtime
++        bound = None
++        if settings.recv_bound and is_forward_context_available():
++            dp_metadata = get_forward_context().dp_metadata
++            if dp_metadata is not None:
++                tokens = dp_metadata.num_tokens_across_dp_cpu.tolist()
++                bound = mega_moe_gfx1250.recv_token_bound(
++                    tokens,
++                    get_dp_group().rank_in_group,
++                    hidden_states.shape[0],
++                    self.ep_size // len(tokens),
++                    self.ep_size * self.max_num_tokens,
++                )
++        return runtime(
++            hidden_states.contiguous(),
++            topk_weights.to(torch.float32).contiguous(),
++            topk_ids.to(torch.int32).contiguous(),
++            w1=self.w13_weight,
++            w2=self.w2_weight,
++            w1_scale=self.w13_weight_scale,
++            w2_scale=self.w2_weight_scale,
++            recv_token_bound=bound,
++        )
++
+     def _uses_fixed_slot(self, max_tok_per_rank: int) -> bool:
+         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+             build_mega_moe_bundle_plan,
+@@ -513,11 +597,13 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
+         topk_ids: torch.Tensor,
+         x_quant: QuantizedActivation | None = None,
+     ) -> torch.Tensor:
+-        assert self._runtimes
+         if self._count_experts:
+             from vllm.models.deepseek_v41.amd import expert_counts
+ 
+             expert_counts.count(self.prefix, self.num_logical_experts, topk_ids)
++        if self.gfx1250:
++            return self._forward_gfx1250(hidden_states, topk_weights, topk_ids)
++        assert self._runtimes
+         if self.eplb_state.logical_to_physical_map is not None:
+             topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
+         elif self.fuse_shared_expert:
+diff --git a/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+new file mode 100644
+index 0000000..ad0d3d7
+--- /dev/null
++++ b/vllm/models/deepseek_v4/amd/mega_moe_gfx1250.py
+@@ -0,0 +1,248 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""AITER's gfx1250 MegaMoE (`MegaMoEGfx1250`) behind `--moe-backend
++aiter_mega_moe`: dispatch, the grouped MXFP4 expert GEMMs and combine as one
++object over a CCO arena of the EP group's MoRI EPv2 manager.
++
++One instance serves every MoE layer of a model (the weights are forward
++arguments). What it runs is read from the environment, the same on every EP
++rank:
++
++  VLLM_MEGA_MOE_STAGE1_FUSED  1: AITER's compact dispatch plan (the rows arrive
++                              grouped by expert). 0: MoRI's dispatch.
++  VLLM_MEGA_MOE_STAGE2_FUSED  1: GEMM2 scatters its rows into the peers' slots.
++                              0: MoRI's combine.
++  MEGA_DISPATCH_WIRE          bf16 | fp8 | fp4, AITER's own variable (default
++                              here: fp4). It must match the expert GEMM's
++                              activation format: fp4 unless AITER_FORCE_A8W4=1.
++  VLLM_MEGA_MOE_RECV_BOUND    1: each step tells MegaMoE how many rows the
++                              group sent, so its GEMM grids follow the step and
++                              not the arena. 0: the full arena.
++"""
++
++import os
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_DISPATCH_WIRES = ("bf16", "fp8", "fp4")
++
++
++def _flag(name: str, default: str) -> bool:
++    return os.environ.get(name, default) == "1"
++
++
++@dataclass(frozen=True)
++class MegaMoESettings:
++    """What every EP rank reads from its own environment."""
++
++    stage1_fused: bool
++    stage2_fused: bool
++    dispatch_wire: str
++    recv_bound: bool
++
++    @classmethod
++    def from_env(cls) -> "MegaMoESettings":
++        wire = os.environ.get("MEGA_DISPATCH_WIRE") or "fp4"
++        if wire not in _DISPATCH_WIRES:
++            raise ValueError(
++                f"MEGA_DISPATCH_WIRE must be one of {_DISPATCH_WIRES}, got {wire!r}"
++            )
++        stage2 = _flag("VLLM_MEGA_MOE_STAGE2_FUSED", "1")
++        stage1 = _flag("VLLM_MEGA_MOE_STAGE1_FUSED", "1")
++        if stage1 and not (stage2 and wire in ("fp8", "fp4")):
++            raise ValueError(
++                "VLLM_MEGA_MOE_STAGE1_FUSED=1 (the compact dispatch) needs "
++                "VLLM_MEGA_MOE_STAGE2_FUSED=1 and an fp8 or fp4 "
++                f"MEGA_DISPATCH_WIRE, got stage2={int(stage2)} wire={wire}"
++            )
++        return cls(
++            stage1_fused=stage1,
++            stage2_fused=stage2,
++            dispatch_wire=wire,
++            recv_bound=_flag("VLLM_MEGA_MOE_RECV_BOUND", "1"),
++        )
++
++
++def check_settings_agree(per_rank: list) -> None:
++    """Refuse EP ranks whose settings differ: MegaMoE's peers read each
++    other's rows in the format each one picked."""
++    if any(settings != per_rank[0] for settings in per_rank):
++        raise RuntimeError(
++            "VLLM_MEGA_MOE_STAGE1_FUSED, VLLM_MEGA_MOE_STAGE2_FUSED, "
++            "MEGA_DISPATCH_WIRE and VLLM_MEGA_MOE_RECV_BOUND must be the same on "
++            f"every EP rank; per rank: {per_rank}"
++        )
++
++
++def recv_token_bound(
++    tokens_across_dp: list[int] | None,
++    dp_rank: int,
++    num_tokens: int,
++    dispatchers_per_dp_rank: int,
++    arena_rows: int,
++) -> int | None:
++    """The rows the group sends this step, or None for the full arena.
++
++    MegaMoE receives a token at most once a rank, so no rank receives more
++    than the group's tokens. Every rank has to pass the same bound (the
++    compact dispatch lays its rows out by it), so it is taken only from the
++    counts the DP group agreed on; counts that do not cover this rank's own
++    batch would give ranks different bounds, and are refused.
++    """
++    if tokens_across_dp is None:
++        return None
++    if dp_rank >= len(tokens_across_dp) or num_tokens > tokens_across_dp[dp_rank]:
++        raise RuntimeError(
++            f"MegaMoE: this rank's batch ({num_tokens} tokens, DP rank {dp_rank}) "
++            f"is not covered by the DP group's counts {tokens_across_dp}"
++        )
++    bound = max(1, dispatchers_per_dp_rank * sum(tokens_across_dp))
++    return bound if bound < arena_rows else None
++
++
++def shuffle_weights(
++    w13: torch.Tensor,
++    w13_scale: torch.Tensor,
++    w2: torch.Tensor,
++    w2_scale: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """The checkpoint's MXFP4 experts ([experts, rows, packed columns] bytes,
++    gate rows then up rows in w13) in the layout gfx1250's grouped GEMM reads:
++    the shuffle of `AiterFlydslMxfp4Experts`, gate and up rows interleaved."""
++    from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
++
++    n = w13.shape[0]
++    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
++    w13_scale = w13_scale.view(e8m0).view(-1, w13_scale.shape[-1])
++    w2_scale = w2_scale.view(e8m0).view(-1, w2_scale.shape[-1])
++    return (
++        moe_shuffle_weight(w13.view(fp4), n, is_guinterleave=True, gate_up=True),
++        moe_shuffle_scale(w13_scale, n, is_guinterleave=True, gate_up=True),
++        moe_shuffle_weight(w2.view(fp4), n, is_guinterleave=False, gate_up=False),
++        moe_shuffle_scale(w2_scale, n, is_guinterleave=False, gate_up=False),
++    )
++
++
++# One MegaMoE per (EP group, device, recipe, geometry): the layers of a model
++# share it and its arena.
++_RUNTIMES: dict[tuple, Any] = {}
++_SETTINGS: MegaMoESettings | None = None
++
++
++def _agreed_settings() -> MegaMoESettings:
++    """This launch's settings, checked once to be every EP rank's. Collective."""
++    global _SETTINGS
++    if _SETTINGS is None:
++        import torch.distributed as dist
++
++        from vllm.distributed import get_ep_group
++
++        ep_group = get_ep_group()
++        settings = MegaMoESettings.from_env()
++        per_rank: list = [None] * ep_group.world_size
++        dist.all_gather_object(per_rank, settings, group=ep_group.cpu_group)
++        check_settings_agree(per_rank)
++        _SETTINGS = settings
++    return _SETTINGS
++
++
++def get_runtime(
++    *,
++    ep_rank: int,
++    ep_size: int,
++    hidden_size: int,
++    intermediate_size: int,
++    num_experts: int,
++    top_k: int,
++    max_tokens_per_rank: int,
++    swiglu_limit: float,
++) -> tuple[Any, MegaMoESettings]:
++    """The MegaMoE of this shape, built on first use. Collective: every EP
++    rank builds it at the same point (after the weights load)."""
++    from aiter import ActivationType, QuantType
++    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
++        CombineKind,
++        DispatchKind,
++        ExpertComputeConfig,
++        MegaMoEGeometry,
++        MegaMoEGfx1250,
++        MegaMoERecipe,
++    )
++    from aiter.ops.flydsl.moe_common import GateMode
++
++    from vllm.distributed import get_ep_group
++    from vllm.model_executor.layers.fused_moe.all2all_utils import (
++        get_ep_all2all_manager,
++    )
++
++    settings = _agreed_settings()
++    recipe = MegaMoERecipe(
++        dispatch=(
++            DispatchKind.COMPACT if settings.stage1_fused else DispatchKind.MORI
++        ),
++        combine=(
++            CombineKind.FUSED_SCATTER if settings.stage2_fused else CombineKind.MORI
++        ),
++        dispatch_wire=settings.dispatch_wire,
++        combine_wires=("bf16",),
++        compute=ExpertComputeConfig(
++            activation=ActivationType.Silu,
++            gate_mode=GateMode.INTERLEAVE.value,
++            quant_type=QuantType.per_1x32,
++            swiglu_limit=swiglu_limit,
++        ),
++    )
++    geometry = MegaMoEGeometry(
++        rank=ep_rank,
++        world_size=ep_size,
++        model_dim=hidden_size,
++        inter_dim=intermediate_size,
++        experts=num_experts,
++        topk=top_k,
++        max_tokens_per_rank=max_tokens_per_rank,
++    )
++    key = (
++        id(get_ep_group().cpu_group),
++        torch.accelerator.current_device_index(),
++        recipe,
++        geometry,
++    )
++    runtime = _RUNTIMES.get(key)
++    if runtime is None:
++        manager = get_ep_all2all_manager()
++        if not hasattr(manager, "open_arena_window"):
++            raise RuntimeError(
++                "AITER MegaMoE on gfx1250 runs on MoRI EPv2 (--all2all-backend "
++                f"mori, VLLM_MORI_EP_V2 unset or 1); got {type(manager).__name__}"
++            )
++        arena = MegaMoEGfx1250.required_vmm_bytes(recipe, geometry)
++        comm = manager.open_arena_window(arena)
++        runtime = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=comm)
++        manager.adopt_op(runtime)
++        comm.barrier()
++        _RUNTIMES[key] = runtime
++        logger.info(
++            "MegaMoE gfx1250: ep_rank=%d ep_size=%d hidden=%d inter=%d experts=%d "
++            "topk=%d max_tokens_per_rank=%d dispatch=%s wire=%s combine=%s "
++            "swiglu_limit=%s recv_bound=%d arena=%.2f GiB",
++            ep_rank,
++            ep_size,
++            hidden_size,
++            intermediate_size,
++            num_experts,
++            top_k,
++            max_tokens_per_rank,
++            recipe.dispatch.value,
++            recipe.dispatch_wire,
++            recipe.combine.value,
++            swiglu_limit,
++            settings.recv_bound,
++            arena / (1 << 30),
++        )
++    return runtime, settings
+diff --git a/vllm/models/deepseek_v4/amd/model.py b/vllm/models/deepseek_v4/amd/model.py
+index 1fd139e..1e353f1 100644
+--- a/vllm/models/deepseek_v4/amd/model.py
++++ b/vllm/models/deepseek_v4/amd/model.py
+@@ -641,8 +641,8 @@ def _validate_aiter_mega_moe_config(
+             "--moe-backend aiter_mega_moe requires VLLM_ROCM_USE_AITER=1 "
+             " and VLLM_ROCM_USE_AITER_MOE=1."
+         )
+-    if not on_gfx950():
+-        raise NotImplementedError("AITER MegaMoE requires gfx950.")
++    if not (on_gfx950() or on_gfx1250()):
++        raise NotImplementedError("AITER MegaMoE requires gfx950 or gfx1250.")
+     if (
+         not parallel_config.enable_expert_parallel
+         or parallel_config.tensor_parallel_size != 1
+@@ -653,7 +653,15 @@ def _validate_aiter_mega_moe_config(
+             "parallel MoE: --data-parallel-size N --enable-expert-parallel "
+             "with TP=1 and PP=1."
+         )
+-    if parallel_config.all2all_backend not in (
++    if on_gfx1250():
++        if parallel_config.all2all_backend != "mori" or not parallel_config.mori_ep_v2:
++            raise ValueError(
++                "AITER MegaMoE on gfx1250 runs on MoRI EPv2; add --all2all-backend "
++                "mori (without VLLM_MORI_EP_V2=0)."
++            )
++        if parallel_config.enable_eplb:
++            raise NotImplementedError("AITER MegaMoE on gfx1250 has no EPLB.")
++    elif parallel_config.all2all_backend not in (
+         "mori_high_throughput",
+         "mori_low_latency",
+         "mori",
+diff --git a/vllm/platforms/rocm.py b/vllm/platforms/rocm.py
+index 58d8e97..4f08e2f 100644
+--- a/vllm/platforms/rocm.py
++++ b/vllm/platforms/rocm.py
+@@ -1222,6 +1222,7 @@ class RocmPlatform(Platform):
+                 lsa_spans_hosts=on_gfx1250(),
+                 sdma_picks_epv1=not on_gfx1250(),
+                 validated_arch=on_gfx950() or on_gfx1250(),
++                mega_moe_on_epv1=not on_gfx1250(),
+             )
+ 
+     @classmethod
+-- 
+2.53.0
+
