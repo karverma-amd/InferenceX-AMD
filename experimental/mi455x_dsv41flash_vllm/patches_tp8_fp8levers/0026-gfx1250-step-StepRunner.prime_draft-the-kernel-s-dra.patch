@@ -1,7 +1,7 @@
 From e25f92178f5cb890b165e5169fff82d63f399801 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:00:29 +0000
-Subject: [PATCH 26/29] gfx1250 step: StepRunner.prime_draft (the kernel's
+Subject: [PATCH 26/32] gfx1250 step: StepRunner.prime_draft (the kernel's
  draft launch for a request's first round)
 
 Co-authored-by: Grok Build <cursoragent@cursor.com>

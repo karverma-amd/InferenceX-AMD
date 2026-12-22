@@ -1,7 +1,7 @@
 From e53568962dac006347c3f881bc26779ae133bfef Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 01:47:35 +0000
-Subject: [PATCH 28/29] gfx1250 step: router_fast (VLLM_DSV41_MONO_ROUTER_FAST)
+Subject: [PATCH 28/32] gfx1250 step: router_fast (VLLM_DSV41_MONO_ROUTER_FAST)
  - the c1 FFN Sinkhorn CTA sums all NL1 mix_l1 blocks itself (mix_l1_all) off
  the shared UG; the 72 tiles over the other 15 shared CTAs (shared_ug shn)
 

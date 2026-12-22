@@ -1,0 +1,63 @@
+From f628052cc5fd6614538773bcf1ed4f80494cde1a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:50:36 +0000
+Subject: [PATCH 32/32] gfx1250 step: prime_anchor (first-round prep inputs) +
+ prime active log; index_ab front_prime arm (ROUND=2)
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 24 +++++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     |  2 ++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index e8820a0..546e4f9 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -1168,6 +1168,30 @@ class StepRunner:
+         aux[0].copy_(taps)
+         return aux
+ 
++    def prime_anchor(self, input_batch):
++        """(prime_draft) the draft launch's prep inputs for a request's first round: row 0 the anchor (the request's
++        last position, its KV in cache), the verify rows after it. `input_ids` / `positions` from the batch; `lookback`
++        `[ROWS_PER_REQ, depth]` row 0 the `depth` tokens ending at the anchor. Returns (input_ids, positions, lookback)
++        or (None, None, None).
++
++        TODO(gpu): the anchor row, the verify-row positions and the lookback window content are contract points to
++        confirm with recall / GSM8K (the prep overwrites most of these on the round's own step)."""
++        n = int(input_batch.num_tokens)
++        if n < 1 or not hasattr(input_batch, "input_ids") or not hasattr(input_batch, "positions"):
++            return None, None, None
++        anchor = n - 1
++        dev = input_batch.input_ids.device
++        ids_b, pos_b = input_batch.input_ids, input_batch.positions
++        depth = int(self.tables.lookup["depth"])
++        input_ids = ids_b[anchor].to(torch.int32).repeat(ROWS_PER_REQ).contiguous()
++        p0 = int(pos_b[anchor].item())
++        positions = torch.arange(p0, p0 + ROWS_PER_REQ, dtype=pos_b.dtype, device=dev)
++        lookback = torch.zeros(ROWS_PER_REQ, depth, dtype=torch.int32, device=dev)
++        lo = max(0, anchor - depth + 1)
++        win = ids_b[lo : anchor + 1].to(torch.int32)
++        lookback[0, depth - win.numel():].copy_(win)
++        return input_ids, positions, lookback
++
+     def _prime_aux(self, aux: torch.Tensor) -> None:
+         """Write the anchor's draft context taps into the draft launch's input
+         (`aux8` the MXFP8 values, `auxs` the UE8M0 codes), the layout
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index c4d8084..a6cd4f3 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -594,6 +594,8 @@ class StepSeam:
+                 input_batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx], aux, bonus,
+                 seeds=[int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
+             )
++            self.primed = getattr(self, "primed", 0) + 1
++            logger.info_once("gfx1250 step: prime_draft active (a request's first-round drafts drawn by the kernel)")
+             return self.runner.draft_ids(num_reqs)
+         except Exception as err:   # never break the eager path
+             logger.warning("gfx1250 step: prime_draft fell back to the eager DSpark proposal: %s", err)
+-- 
+2.43.0
+

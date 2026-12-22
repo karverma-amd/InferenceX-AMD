@@ -1,0 +1,78 @@
+From 4371396ace08370dfecb87d3afa49ebef925eb4a Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:40:23 +0000
+Subject: [PATCH 31/32] gfx1250 step: prime_aux_from (anchor taps from
+ aux_hidden_states) + fix prime table mapping to
+ BlockTables.input_block_tables; diag dumps input_batch fields
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../deepseek_v41/amd/mono/gfx1250/runner.py     | 17 +++++++++++++++++
+ .../deepseek_v41/amd/mono/gfx1250/seam.py       | 14 +++++++++-----
+ 2 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 28b7c1f..e8820a0 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -1151,6 +1151,23 @@ class StepRunner:
+         self._launch(DRAFT, args)
+         self.sampling.launched()
+ 
++    def prime_aux_from(self, aux_hidden_states, input_batch) -> "torch.Tensor | None":
++        """(prime_draft) the anchor's draft context taps from the regular path's aux hidden states: the three CTX_TAPS
++        layers' row for the request's last (anchor) position, concatenated to `[3 * HID]`. Returns `[ROWS_PER_REQ,
++        3 * HID]` fp32 (row 0 the anchor, the rest 0) for `_prime_aux`, or None if the shapes are not the three taps.
++
++        TODO(gpu): the semantic contract -- whether vLLM's `aux_hidden_state_layers` are the same 3-tap input residual
++        the served step taps (`draft_ctx.stage_tap`), and the anchor row -- must be confirmed with recall / GSM8K."""
++        if aux_hidden_states is None or len(aux_hidden_states) != 3:
++            return None
++        anchor = aux_hidden_states[0].shape[0] - 1   # the request's last row (the anchor position)
++        taps = torch.cat([a[anchor].to(torch.float32).reshape(-1) for a in aux_hidden_states])
++        if taps.numel() != 3 * D.HID:
++            return None
++        aux = torch.zeros(ROWS_PER_REQ, 3 * D.HID, dtype=torch.float32, device=taps.device)
++        aux[0].copy_(taps)
++        return aux
++
+     def _prime_aux(self, aux: torch.Tensor) -> None:
+         """Write the anchor's draft context taps into the draft launch's input
+         (`aux8` the MXFP8 values, `auxs` the UE8M0 codes), the layout
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 1a38f1f..c4d8084 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -557,12 +557,15 @@ class StepSeam:
+                 if isinstance(x, (list, tuple)):
+                     return f"[{len(x)}] " + (", ".join(_shape(e) for e in x[:2]) + (" ..." if len(x) > 2 else ""))
+                 return f"{tuple(x.shape)}:{x.dtype}" if hasattr(x, "shape") else type(x).__name__
++            fields = {a: _shape(getattr(input_batch, a, None)) for a in
++                      ("input_ids", "positions", "seq_lens", "seq_lens_cpu_upper_bound", "query_start_loc",
++                       "lookback_token_ids", "num_tokens") if hasattr(input_batch, a)}
++            bt = {a: _shape(getattr(block_tables, a, None)) for a in ("input_block_tables", "block_sizes") if hasattr(block_tables, a)}
+             logger.info(
+-                "gfx1250 prime diag %d: num_reqs=%s num_tokens=%s idx=%s req_ids=%s seq_lens=%s | aux=%s block_tables=%s attn_groups=%s last_sampled=%s",
++                "gfx1250 prime diag %d: num_reqs=%s num_tokens=%s idx=%s | aux=%s last_sampled=%s | input_batch: %s | block_tables: %s | attrs=%s",
+                 self._prime_diag, input_batch.num_reqs, input_batch.num_tokens,
+-                getattr(input_batch, "idx_mapping_np", None), getattr(input_batch, "req_ids", None),
+-                _shape(getattr(input_batch, "seq_lens_cpu_upper_bound", None)),
+-                _shape(aux_hidden_states), type(block_tables).__name__, type(attn_groups).__name__, _shape(last_sampled),
++                getattr(input_batch, "idx_mapping_np", None), _shape(aux_hidden_states), _shape(last_sampled),
++                fields, bt, [a for a in dir(input_batch) if not a.startswith("_")][:40],
+             )
+         try:
+             num_reqs = input_batch.num_reqs
+@@ -571,7 +574,8 @@ class StepSeam:
+             idx = input_batch.idx_mapping_np
+             if not self.req_ok[idx].all():
+                 return None
+-            got = self._inputs(input_batch, block_tables, slot_mappings=None, attn_groups=attn_groups)
++            bt = getattr(block_tables, "input_block_tables", block_tables)   # BlockTables: its per-group tables are .input_block_tables[gid]
++            got = self._inputs(input_batch, bt, slot_mappings=None, attn_groups=attn_groups)
+             if isinstance(got, str) or got is None:
+                 return None   # the first-decode tables are not what the kernel addresses yet
+             windows, compressed, states, table_rows = got
+-- 
+2.43.0
+

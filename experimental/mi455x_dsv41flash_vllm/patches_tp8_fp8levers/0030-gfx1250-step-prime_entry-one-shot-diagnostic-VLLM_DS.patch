@@ -1,0 +1,49 @@
+From f72a3feb60f12dc4c2e82a0e2aa8092d503a7aa5 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:19:24 +0000
+Subject: [PATCH 30/32] gfx1250 step: prime_entry one-shot diagnostic
+ (VLLM_DSV41_MONO_PRIME_DIAG) to capture the proposer's args for the
+ aux/anchor helpers
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../models/deepseek_v41/amd/mono/gfx1250/seam.py | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index fc5fe02..1a38f1f 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -189,6 +189,7 @@ class StepSeam:
+         self.regular_decode = 0  # the decode batches (no prefill in them) of `fallbacks`
+         self.marks: dict[str, float] = {}  # host times on the way to the next step (the runner's timeline)
+         self.check_rows = self.check_same = self.check_first = 0
++        self._prime_diag = 0  # (prime diag) one-shot dumps of what the proposer passes prime_entry
+         self._aux: list[torch.Tensor] = []
+         _seam = self
+ 
+@@ -548,6 +549,21 @@ class StepSeam:
+         Any exception -> None (the eager path serves)."""
+         if self.runner is None or not self.prime or input_batch is None or self.off is not None:
+             return None
++        if os.environ.get("VLLM_DSV41_MONO_PRIME_DIAG") == "1" and self.runner.rank == 0 and self._prime_diag < 4:
++            self._prime_diag += 1
++            def _shape(x):
++                if x is None:
++                    return "None"
++                if isinstance(x, (list, tuple)):
++                    return f"[{len(x)}] " + (", ".join(_shape(e) for e in x[:2]) + (" ..." if len(x) > 2 else ""))
++                return f"{tuple(x.shape)}:{x.dtype}" if hasattr(x, "shape") else type(x).__name__
++            logger.info(
++                "gfx1250 prime diag %d: num_reqs=%s num_tokens=%s idx=%s req_ids=%s seq_lens=%s | aux=%s block_tables=%s attn_groups=%s last_sampled=%s",
++                self._prime_diag, input_batch.num_reqs, input_batch.num_tokens,
++                getattr(input_batch, "idx_mapping_np", None), getattr(input_batch, "req_ids", None),
++                _shape(getattr(input_batch, "seq_lens_cpu_upper_bound", None)),
++                _shape(aux_hidden_states), type(block_tables).__name__, type(attn_groups).__name__, _shape(last_sampled),
++            )
+         try:
+             num_reqs = input_batch.num_reqs
+             if num_reqs != self.C.MAX_REQUESTS or input_batch.num_tokens < 1:
+-- 
+2.43.0
+
