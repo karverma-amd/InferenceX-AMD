@@ -1,0 +1,109 @@
+From 8ec0f8e9814c9ad134170159d788add7eb46ee13 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:09:57 +0000
+Subject: [PATCH 34/34] gfx1250 step: prime table mapping from attn_metadata
+ (target per-layer kernel tables) not the draft speculator's block_tables
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../deepseek_v41/amd/mono/gfx1250/seam.py     | 47 ++++++++++++++-----
+ .../gpu/spec_decode/dspark/speculator.py      |  6 +--
+ 2 files changed, 38 insertions(+), 15 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index 40c5f2c..7056aef 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -535,7 +535,35 @@ class StepSeam:
+         self.marks["drafts"] = time.perf_counter()
+         return self.runner.draft_ids(input_batch.num_reqs)
+ 
+-    def prime_entry(self, input_batch, block_tables, attn_groups, aux_hidden_states, last_sampled):
++    def _prime_tables(self, md):
++        """(prime_draft) the step's kernel block tables built from vLLM's attention metadata `md` (prefix ->
++        metadata with `.block_table` / `.slot_mapping`, the kernel-form tables `_check_inputs` compares against), for a
++        request's first round. Returns (windows, compressed, states, table_rows) or None if a cache is not in `md`."""
++        t = self.runner.tables
++
++        def bt(prefix):
++            m = md.get(prefix) if md is not None else None
++            return None if m is None or getattr(m, "block_table", None) is None else m.block_table
++
++        windows = [bt(layer.attn.swa_cache_layer.prefix) for layer in t.layers + t.dlayers]
++        if any(w is None for w in windows):
++            return None
++        compressed, states = {}, {}
++        for i in t.owners:
++            attn = t.layers[i].attn
++            main, index = bt(attn.compressed_cache_prefix), bt(attn.indexer.k_cache.prefix)
++            if main is None or index is None:
++                return None
++            compressed[i] = main
++            if i in t.caches["state"]:
++                m = md.get(attn.compressor.state_cache.prefix)
++                if m is None or getattr(m, "slot_mapping", None) is None:
++                    return None
++                blk = int(m.slot_mapping[0]) // self.C.D.RING
++                states[i] = torch.tensor([[blk]], dtype=torch.int32, device=self._table_rows.device)
++        return windows, compressed, states, self._table_rows
++
++    def prime_entry(self, input_batch, attn_metadata, aux_hidden_states, last_sampled):
+         """(ROUND 2) A request's first decode round, in place of the eager DSpark proposal: the kernel's draft launch
+         (`runner.prime_draft`) draws the first drafts, so the ~2.5 ms eager proposal does not run beside the first
+         target step (the slow first step). Returns the drafts `[reqs, SPEC]` (int32) when it primed, else None -- then
+@@ -557,15 +585,13 @@ class StepSeam:
+                 if isinstance(x, (list, tuple)):
+                     return f"[{len(x)}] " + (", ".join(_shape(e) for e in x[:2]) + (" ..." if len(x) > 2 else ""))
+                 return f"{tuple(x.shape)}:{x.dtype}" if hasattr(x, "shape") else type(x).__name__
+-            fields = {a: _shape(getattr(input_batch, a, None)) for a in
+-                      ("input_ids", "positions", "seq_lens", "seq_lens_cpu_upper_bound", "query_start_loc",
+-                       "lookback_token_ids", "num_tokens") if hasattr(input_batch, a)}
+-            bt = {a: _shape(getattr(block_tables, a, None)) for a in ("input_block_tables", "block_sizes") if hasattr(block_tables, a)}
++            md = attn_metadata if isinstance(attn_metadata, dict) else {}
++            prefixes = list(md.keys())[:4]
+             logger.info(
+-                "gfx1250 prime diag %d: num_reqs=%s num_tokens=%s idx=%s | aux=%s last_sampled=%s | input_batch: %s | block_tables: %s | attrs=%s",
++                "gfx1250 prime diag %d: num_reqs=%s num_tokens=%s idx=%s | aux=%s last_sampled=%s | attn_metadata: %d prefixes %s",
+                 self._prime_diag, input_batch.num_reqs, input_batch.num_tokens,
+                 getattr(input_batch, "idx_mapping_np", None), _shape(aux_hidden_states), _shape(last_sampled),
+-                fields, bt, [a for a in dir(input_batch) if not a.startswith("_")][:40],
++                len(md), prefixes,
+             )
+         def skip(why):   # (prime diag) one-shot: why prime_entry did not prime (it falls back to the eager proposal)
+             if self.runner.rank == 0:
+@@ -578,10 +604,9 @@ class StepSeam:
+             idx = input_batch.idx_mapping_np
+             if not self.req_ok[idx].all():
+                 return skip("a request's sampling the kernel does not hold")
+-            bt = getattr(block_tables, "input_block_tables", block_tables)   # BlockTables: its per-group tables are .input_block_tables[gid]
+-            got = self._inputs(input_batch, bt, slot_mappings=None, attn_groups=attn_groups)
+-            if isinstance(got, str) or got is None:
+-                return skip(f"the first-decode tables: {got}")
++            got = self._prime_tables(attn_metadata)   # the target's per-layer kernel tables from vLLM's attn metadata
++            if got is None:
++                return skip("the first-decode tables are not all in the attention metadata")
+             windows, compressed, states, table_rows = got
+             states_np = self.sampler.sampling_states
+             # the anchor's draft context from the prefill's aux hidden states (row 0 = the request's last position)
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+index 3440503..35319f5 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -100,12 +100,10 @@ class DSparkSpeculator(DFlashSpeculator):
+             # drafts instead of this eager proposal (prime_draft). Returns None unless it primed -> the eager path below.
+             step_prime = getattr(self.model, "step_prime", None)
+             if step_prime is not None:
++                attn_metadata = args[0] if len(args) > 0 else kwargs.get("attn_metadata")
+                 aux_hidden_states = args[3] if len(args) > 3 else kwargs.get("aux_hidden_states")
+                 last_sampled = args[6] if len(args) > 6 else kwargs.get("last_sampled")
+-                drafts = step_prime(
+-                    input_batch, getattr(self, "block_tables", None), getattr(self, "attn_groups", None),
+-                    aux_hidden_states, last_sampled,
+-                )
++                drafts = step_prime(input_batch, attn_metadata, aux_hidden_states, last_sampled)
+         if drafts is None:
+             return super().propose(input_batch, *args, **kwargs)
+         num_reqs = input_batch.num_reqs
+-- 
+2.43.0
+

@@ -1,0 +1,56 @@
+From 5c41f3df39fdf34cca7b4174f14eb7c364b63ecf Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:59:30 +0000
+Subject: [PATCH 33/34] gfx1250 step: prime_entry logs why it did not prime
+ (diagnostic for the wiring)
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+index a6cd4f3..40c5f2c 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/seam.py
+@@ -567,28 +567,32 @@ class StepSeam:
+                 getattr(input_batch, "idx_mapping_np", None), _shape(aux_hidden_states), _shape(last_sampled),
+                 fields, bt, [a for a in dir(input_batch) if not a.startswith("_")][:40],
+             )
++        def skip(why):   # (prime diag) one-shot: why prime_entry did not prime (it falls back to the eager proposal)
++            if self.runner.rank == 0:
++                logger.info_once("gfx1250 step: prime_draft did not prime (eager proposal): %s", why)
++            return None
+         try:
+             num_reqs = input_batch.num_reqs
+             if num_reqs != self.C.MAX_REQUESTS or input_batch.num_tokens < 1:
+-                return None   # one request's rows, a batch the kernel will serve decode for
++                return skip(f"num_reqs {num_reqs} / num_tokens {input_batch.num_tokens}")
+             idx = input_batch.idx_mapping_np
+             if not self.req_ok[idx].all():
+-                return None
++                return skip("a request's sampling the kernel does not hold")
+             bt = getattr(block_tables, "input_block_tables", block_tables)   # BlockTables: its per-group tables are .input_block_tables[gid]
+             got = self._inputs(input_batch, bt, slot_mappings=None, attn_groups=attn_groups)
+             if isinstance(got, str) or got is None:
+-                return None   # the first-decode tables are not what the kernel addresses yet
++                return skip(f"the first-decode tables: {got}")
+             windows, compressed, states, table_rows = got
+             states_np = self.sampler.sampling_states
+             # the anchor's draft context from the prefill's aux hidden states (row 0 = the request's last position)
+             # TODO(gpu): confirm the aux orientation / hc-mean and the anchor row / bonus slot against recall.
+             aux = self.runner.prime_aux_from(aux_hidden_states, input_batch) if hasattr(self.runner, "prime_aux_from") else None
+             if aux is None:
+-                return None
++                return skip("prime_aux_from returned None (aux shapes)")
+             bonus = last_sampled[idx]
+             input_ids, positions, lookback = self.runner.prime_anchor(input_batch) if hasattr(self.runner, "prime_anchor") else (None, None, None)
+             if input_ids is None:
+-                return None
++                return skip("prime_anchor returned None")
+             self.runner.prime_draft(
+                 input_ids, positions, table_rows, windows, compressed, states, lookback,
+                 input_batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx], aux, bonus,
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From 4371396ace08370dfecb87d3afa49ebef925eb4a Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 15:40:23 +0000
-Subject: [PATCH 31/32] gfx1250 step: prime_aux_from (anchor taps from
+Subject: [PATCH 31/34] gfx1250 step: prime_aux_from (anchor taps from
  aux_hidden_states) + fix prime table mapping to
  BlockTables.input_block_tables; diag dumps input_batch fields
 
