@@ -1,0 +1,46 @@
+From 89e6aa01f5fd727fdeb8162e923a40dbd77d03f4 Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:45:27 +0000
+Subject: [PATCH 35/36] gfx1250 step: prime vs eager draft comparison
+ (VLLM_DSV41_MONO_PRIME_CMP) to tune the aux/anchor contract
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../v1/worker/gpu/spec_decode/dspark/speculator.py | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+index 35319f5..d3024d9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -27,6 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
+ (the same owners as verification), see `_sample_sequential_sharded`.
+ """
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -104,6 +105,19 @@ class DSparkSpeculator(DFlashSpeculator):
+                 aux_hidden_states = args[3] if len(args) > 3 else kwargs.get("aux_hidden_states")
+                 last_sampled = args[6] if len(args) > 6 else kwargs.get("last_sampled")
+                 drafts = step_prime(input_batch, attn_metadata, aux_hidden_states, last_sampled)
++                if drafts is not None and os.environ.get("VLLM_DSV41_MONO_PRIME_CMP") == "1":
++                    # (prime tuning) compare the kernel's first-round drafts against the eager proposal's: a match means
++                    # prime is bit-correct; a mismatch's count / first differing column pinpoints the aux/anchor contract.
++                    try:
++                        eager = super().propose(input_batch, *args, **kwargs)
++                        nr = input_batch.num_reqs
++                        a, b = drafts[:nr].to(torch.int64), eager[:nr].to(torch.int64)
++                        same = int((a == b).sum()); tot = a.numel()
++                        col = int((a != b).any(0).float().argmax()) if same < tot else -1
++                        logger.info("gfx1250 prime cmp: drafts match eager on %d/%d (first differing col %s); kernel %s eager %s",
++                                    same, tot, col, a[0].tolist(), b[0].tolist())
++                    except Exception as err:
++                        logger.warning("gfx1250 prime cmp failed: %s", err)
+         if drafts is None:
+             return super().propose(input_batch, *args, **kwargs)
+         num_reqs = input_batch.num_reqs
+-- 
+2.43.0
+

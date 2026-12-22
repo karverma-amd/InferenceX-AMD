@@ -1,7 +1,7 @@
 From 648149da5c2fdd4228a709a5e028e53469c2b690 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:34:27 +0000
-Subject: [PATCH 27/34] gfx1250 step: x8_row (VLLM_DSV41_MONO_X8_ROW) - the c1
+Subject: [PATCH 27/36] gfx1250 step: x8_row (VLLM_DSV41_MONO_X8_ROW) - the c1
  target's x8_self issues iteration 0's loads with the rstd partials, one round
  trip past the owners' flags
 

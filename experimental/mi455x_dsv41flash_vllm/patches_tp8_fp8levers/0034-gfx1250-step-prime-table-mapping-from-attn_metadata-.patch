@@ -1,7 +1,7 @@
 From 8ec0f8e9814c9ad134170159d788add7eb46ee13 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 16:09:57 +0000
-Subject: [PATCH 34/34] gfx1250 step: prime table mapping from attn_metadata
+Subject: [PATCH 34/36] gfx1250 step: prime table mapping from attn_metadata
  (target per-layer kernel tables) not the draft speculator's block_tables
 
 Co-authored-by: Grok Build <cursoragent@cursor.com>

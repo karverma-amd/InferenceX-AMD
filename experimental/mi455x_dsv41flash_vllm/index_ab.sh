@@ -71,13 +71,15 @@ for arm in $ARMS; do
                ifront2) sw="$SW VLLM_DSV41_MONO_INDEX_FRONT=2" ;;
              esac
              pdir="$AB/patches_front"; mkdir -p "$pdir"; cp "$HERE"/patches_tp8/*.patch "$HERE"/patches_tp8_next/*.patch "$HERE"/patches_tp8_front/*.patch "$pdir"/ ;;
-    front_x8row|front_rfast|front_all|front_prime)  # front + the fp8 levers (patches_tp8_fp8levers): bit-identical reorders, recall must stay 20/20
+    front_x8row|front_rfast|front_all|front_prime|front_shug|front_x8row_shug)  # front + the fp8 levers (patches_tp8_fp8levers): bit-identical reorders, recall must stay 20/20
              index=mxfp4
              case $arm in
                front_x8row) lev="VLLM_DSV41_MONO_X8_ROW=1" ;;
                front_rfast) lev="VLLM_DSV41_MONO_ROUTER_FAST=1" ;;
                front_all)   lev="VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_ROUTER_FAST=1" ;;
                front_prime) lev="VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_ROUTER_FAST=1 VLLM_DSV41_MONO_ROUND=2" ;;  # ROUND=2 primes the first round (overrides SW's ROUND=1)
+               front_shug)  lev="VLLM_DSV41_MONO_SHUG_SPLIT=1" ;;
+               front_x8row_shug) lev="VLLM_DSV41_MONO_X8_ROW=1 VLLM_DSV41_MONO_SHUG_SPLIT=1" ;;  # the winning x8_row + the new shug_split
              esac
              sw="$SW VLLM_DSV41_MONO_WQKV_EARLY=1 VLLM_DSV41_MONO_INDEX_FRONT=2 $lev"
              pdir="$AB/patches_$arm"; mkdir -p "$pdir"; cp "$HERE"/patches_tp8/*.patch "$HERE"/patches_tp8_next/*.patch "$HERE"/patches_tp8_front/*.patch "$HERE"/patches_tp8_fp8levers/*.patch "$pdir"/ ;;

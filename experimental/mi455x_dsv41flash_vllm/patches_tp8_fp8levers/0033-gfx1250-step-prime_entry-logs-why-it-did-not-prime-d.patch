@@ -1,7 +1,7 @@
 From 5c41f3df39fdf34cca7b4174f14eb7c364b63ecf Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 15:59:30 +0000
-Subject: [PATCH 33/34] gfx1250 step: prime_entry logs why it did not prime
+Subject: [PATCH 33/36] gfx1250 step: prime_entry logs why it did not prime
  (diagnostic for the wiring)
 
 Co-authored-by: Grok Build <cursoragent@cursor.com>

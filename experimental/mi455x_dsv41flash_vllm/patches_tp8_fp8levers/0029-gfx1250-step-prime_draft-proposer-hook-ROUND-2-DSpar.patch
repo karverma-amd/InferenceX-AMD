@@ -1,7 +1,7 @@
 From 9a70428a19d73625df66675e3fc8cfbe7823a694 Mon Sep 17 00:00:00 2001
 From: karverma-amd <karverma-amd@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 03:02:13 +0000
-Subject: [PATCH 29/34] gfx1250 step: prime_draft proposer hook (ROUND=2) -
+Subject: [PATCH 29/36] gfx1250 step: prime_draft proposer hook (ROUND=2) -
  DSpark calls seam.prime_entry on a request's first round, hard fallback to
  the eager proposal; the aux/anchor contract points delegated to runner
  helpers for the GPU pass

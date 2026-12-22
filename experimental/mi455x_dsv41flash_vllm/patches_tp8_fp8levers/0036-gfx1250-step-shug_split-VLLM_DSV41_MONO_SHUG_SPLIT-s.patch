@@ -1,0 +1,298 @@
+From 7bdbbd5a8d8e54355fde2f005d410537600844cb Mon Sep 17 00:00:00 2001
+From: karverma-amd <karverma-amd@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:10:30 +0000
+Subject: [PATCH 36/36] gfx1250 step: shug_split (VLLM_DSV41_MONO_SHUG_SPLIT) -
+ shared UG tiles over SHUG_NW=18 workers (16 shared + last routed CTAs),
+ routed UG over CTAS_R-NRW; host tests 55 pass
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../amd/test_gfx1250_step_build.py            |  6 ++--
+ .../amd/test_gfx1250_step_runner.py           | 13 +++----
+ .../amd/mono/gfx1250/kernels/moe.py           | 25 +++++++------
+ .../amd/mono/gfx1250/kernels/step.py          | 35 +++++++++++++++----
+ .../deepseek_v41/amd/mono/gfx1250/runner.py   | 21 +++++++----
+ 5 files changed, 67 insertions(+), 33 deletions(-)
+
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+index 13ccfaa..5cb07d9 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_build.py
+@@ -184,14 +184,16 @@ def test_the_two_layer_orderings_are_builds_of_their_launches():
+     fronts = [elf("target", index_front=mode) for mode in (1, 2)]
+     x8 = elf("target", x8_row=True)   # the one-request target's shared CTAs' x8_self load order
+     rf = elf("target", router_fast=True)   # the one-request target's FFN Sinkhorn CTA off the shared UG
+-    assert len({target, early["target"], *fronts, x8, rf}) == 6 and early["draft"] != draft
+-    for code in (early["target"], *fronts, x8, rf):
++    shug = elf("target", shug_split=True)   # the shared UG over 18 workers, the routed UG over the rest
++    assert len({target, early["target"], *fronts, x8, rf, shug}) == 7 and early["draft"] != draft
++    for code in (early["target"], *fronts, x8, rf, shug):
+         assert Q.code_object_target(code) == (C.ARCH, 32)
+         assert Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
+     assert Q.scratch_bytes(early["draft"]) <= SCRATCH_BOUND["draft"]
+     assert elf("draft", index_front=2) == draft
+     assert elf("draft", x8_row=True) == draft   # the draft launch is unchanged
+     assert elf("draft", router_fast=True) == draft
++    assert elf("draft", shug_split=True) == draft
+     assert elf("target") == target
+     with pytest.raises(AssertionError):
+         step.build(C.ROWS_PER_REQ, 0, part="target", sources="test", kv_rec="fp8", index_front=3)
+diff --git a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+index ba734fc..70a2827 100644
+--- a/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
++++ b/tests/models/deepseek_v41/amd/test_gfx1250_step_runner.py
+@@ -316,13 +316,14 @@ class FakeHip:
+ 
+ 
+ def test_the_layer_orderings_are_read_from_the_environment():
+-    assert R.layer_orderings({}) == (False, 0, False, False)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2, False, False)
+-    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1, False, False)
+-    assert R.layer_orderings({R.X8_ROW_ENV: "1"}) == (False, 0, True, False)
+-    assert R.layer_orderings({R.ROUTER_FAST_ENV: "1"}) == (False, 0, False, True)
++    assert R.layer_orderings({}) == (False, 0, False, False, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2, False, False, False)
++    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1, False, False, False)
++    assert R.layer_orderings({R.X8_ROW_ENV: "1"}) == (False, 0, True, False, False)
++    assert R.layer_orderings({R.ROUTER_FAST_ENV: "1"}) == (False, 0, False, True, False)
++    assert R.layer_orderings({R.SHUG_SPLIT_ENV: "1"}) == (False, 0, False, False, True)
+     for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"},
+-                {R.X8_ROW_ENV: "2"}, {R.ROUTER_FAST_ENV: "2"}):
++                {R.X8_ROW_ENV: "2"}, {R.ROUTER_FAST_ENV: "2"}, {R.SHUG_SPLIT_ENV: "2"}):
+         with pytest.raises(R.MonoUnsupported):
+             R.layer_orderings(bad)
+ 
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+index 22710f1..2a33317 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/moe.py
+@@ -1289,6 +1289,7 @@ def _rv_wmax(v):   # (the router's wave max: front imports moe, so a call-time i
+ NRC, NSC, SC0 = 40, 16, 144        # routed CTAs a row, shared CTAs, the first shared CTA
+ NG = TOPK * NUG                    # 108 UG groups a row
+ CTAS_R = 240                       # routed CTAs
++SHUG_NW = 18                       # (shug_split) the shared UG's workers: the 16 shared CTAs + the last routed CTAs (SHT / SHUG_NW tiles each: 2 at TP8); SHT % SHUG_NW == 0
+ DRED = 254000                      # LDS: the down's 7 x 128 f32 partials, then 64 packed words
+ SHDL = 110000                      # LDS: this CTA's shared-expert down slice (8 tiles x 5 K steps x UNIT8 = 87040 B)
+ NSHD = 8 * DNU * UNIT8 // 16       # its 16-byte chunks
+@@ -1609,7 +1610,7 @@ def shared_ug(c, j, TR):
+     rowx = fx.min(tl, I32(TR - 1))
+     D1 = c.get("ktop", TOPK) != TOPK   # (S5 h24) draft: 72 workers, one tile each (t0 = j)
+     RW = "s5rw" in c                   # a routed worker (its ring in its UG slot, B from the global x8)
+-    SMX = 1 if D1 else SHT_MAX
++    SMX = 1 if D1 else -(-SHT // c.get("shn", NSC))   # tiles a CTA at most: SHT over NSC, NSC-1 (router_fast), or SHUG_NW (shug_split)
+     NBX = 7 if RW else SHA_NB
+     if fx.const_expr(D1):
+         t0 = j
+@@ -1910,13 +1911,14 @@ def ug_union(c, i, TR):
+         hx.bar()
+         nuni = ufl(hx.lload(sm + O_NUNI, I32))
+         U = dn_nuni(c, nuni) * NUG
++    ugn = c.get("ugn", CTAS_R)   # (shug_split) the routed UG's groups over CTAS_R - NRW CTAs (the last NRW ran shared tiles); default CTAS_R. Main and helpers must agree.
+     if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+-        pkd = U <= I32(CTAS_R)
+-        u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
+-        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
++        pkd = U <= I32(ugn)
++        u0 = pkd.select(fx.min(i, U), (U * i) // (ugn))
++        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (ugn))
+     else:
+-        u0 = (U * i) // (CTAS_R)
+-        u1 = (U * (i + 1)) // (CTAS_R)
++        u0 = (U * i) // (ugn)
++        u1 = (U * (i + 1)) // (ugn)
+     if fx.const_expr(UD):
+         wq = ufl(w // 4)
+     for rd in range_constexpr(1 if U16 else 2):
+@@ -2001,13 +2003,14 @@ def ug_union_help(c, i, TR):
+     for pc in pcs:
+         nr = nr + pc
+     U = nr * NUG
++    ugn = c.get("ugn", CTAS_R)   # (shug_split) the routed UG's groups over CTAS_R - NRW CTAs (the last NRW ran shared tiles); default CTAS_R. Main and helpers must agree.
+     if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+-        pkd = U <= I32(CTAS_R)
+-        u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
+-        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
++        pkd = U <= I32(ugn)
++        u0 = pkd.select(fx.min(i, U), (U * i) // (ugn))
++        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (ugn))
+     else:
+-        u0 = (U * i) // (CTAS_R)
+-        u1 = (U * (i + 1)) // (CTAS_R)
++        u0 = (U * i) // (ugn)
++        u1 = (U * (i + 1)) // (ugn)
+     G = u0 + 2 + hw // 4
+     if hx.unlikely(G < u1):
+         ui = G // NUG
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+index 33505b4..6017169 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/kernels/step.py
+@@ -307,7 +307,7 @@ def index_front_lds(TR, mode):
+ 
+ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
+           index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
+-          wqkv_early=False, index_front=0, x8_row=False, router_fast=False):
++          wqkv_early=False, index_front=0, x8_row=False, router_fast=False, shug_split=False):
+     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
+     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
+     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
+@@ -372,6 +372,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+         router_fast = False
+     if router_fast:
+         keyed = keyed + (("router_fast", True),)
++    # shug_split: the one-request target's shared UG tiles spread over SHUG_NW = 18 workers (16 shared CTAs + the last
++    # NRW routed CTAs), SHT / 18 each instead of up to SHT / 16; the routed UG's groups over the other CTAS_R - NRW
++    # CTAs. Same tiles / groups / math (bit-identical); off by default.
++    shug_split = bool(shug_split)
++    if part == "draft" or TR != D.ROWS_PER_REQ:
++        shug_split = False
++    if shug_split:
++        keyed = keyed + (("shug_split", True),)
+     L = smem_layout(TR)
+     TPG = TR * 10 // 3
+     stx = hx.stx_dev
+@@ -518,7 +526,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
+                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
+                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
+                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
+-                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front, x8r=x8_row, rf=router_fast), Ly)
++                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front, x8r=x8_row, rf=router_fast, shug=shug_split), Ly)
+         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
+             if wv < 8:
+                 t = hx.opaque_v(fx.thread_idx.x)
+@@ -773,6 +781,12 @@ def layer_part(E, Ly, part):
+               recv=(lambda: [S.atab(fp, f"recv{o}")() + i64(tep & 1) * S.RECV_HALF for o in range(D.TP)]))
+     lz.update({k: ltab(fp, Ly, k) for k in "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink rcos rsin".split()})
+     Lx = smem_layout(TR)
++    # (the one-request target's layer orderings, computed once: part 0 needs NRW for the helpers' routed-UG ugn, the FFN below for the rest)
++    _c1 = (not DRS and Lx["MT"] == 1)
++    RF = bool(E.get("rf", False)) if _c1 else False      # (router_fast)
++    X8R = bool(E.get("x8r", False)) if _c1 else False    # (x8_row)
++    SHUG = bool(E.get("shug", False)) if _c1 else False  # (shug_split)
++    NRW = (MS.SHUG_NW - (MS.NSC - 1 if RF else MS.NSC)) if SHUG else 0   # the last routed CTAs that run shared UG tiles (0: off)
+     c = S.LazyC(lz, **dict(Lx, t=t, b=b, w=w, l=l, sm=sm, scale=E["scale"], stx=hx.stx_dev, rank=rank, xcpol=0, ifp4=E["ifp4"],
+                                 kvfp4=E.get("kvfp4", False), kvrec=E.get("kvrec", False)))
+     c["rpos"] = fptr(fp, "rpos" + DSUF)
+@@ -809,6 +823,8 @@ def layer_part(E, Ly, part):
+                    mid8=fptr(fp, "mid8"), midc=fptr(fp, "midc"), NP=TR * RTOPK, topk=RTOPK, h16=1)
+         if fx.const_expr(moe_ids == "ids" and MS.udir_ok(TR, TR * RTOPK)):
+             cdn = dict(cdn, udir=1, rne=RNE)
++            if fx.const_expr(NRW > 0):   # (shug_split) the helpers' routed UG over the same CTAS_R - NRW CTAs as the main waves
++                cdn = dict(cdn, ugn=MS.CTAS_R - NRW)
+         if fx.const_expr(part == 1):
+             if fx.const_expr("udir" in cdn):
+                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (hx.wave_s() >= 8):   # (udir) the helpers: the UG's second round
+@@ -1405,8 +1421,6 @@ def layer_part(E, Ly, part):
+               NP=TR * RTOPK, topk=RTOPK, wts=fptr(fp, "wts"), wts_lds=True, x8=fptr(fp, "fx8"), xs=fptr(fp, "fxs"),
+               xflag=plog(V3F0 + F_X[0]) + i64(par) * 4096, xtag=hx.epoch32(tep, Ly, F_X[1]), **fpf)
+     S.iprefetch(16, nl=31)
+-    X8R = bool(E.get("x8r", False)) if (not DRS and Lx["MT"] == 1) else False   # (x8_row) the one-request target only
+-    RF = bool(E.get("rf", False)) if (not DRS and Lx["MT"] == 1) else False   # (router_fast) the one-request target only
+     shc, rr_, ss_ = MS.rslot(b)
+     if shc:   # the shared expert's UG (all rows), then (6 of them) the FFN mix sums + Sinkhorn
+         SKB = MS.SC0 + 6 + FS.NL1 - 1   # the Sinkhorn CTA
+@@ -1419,14 +1433,14 @@ def layer_part(E, Ly, part):
+                 FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
+                                 norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
+                 jrf = (b - MS.SC0) - (b > SKB).select(fx.Int32(1), fx.Int32(0))
+-                MS.shared_ug(dict(cr, shn=MS.NSC - 1), jrf, TR)
++                MS.shared_ug(dict(cr, shn=MS.SHUG_NW if NRW > 0 else MS.NSC - 1), jrf, TR)   # (shug_split) the 72 tiles over SHUG_NW workers, else NSC-1
+             else:   # SKB: every mix_l1 block itself (one drain, one count of NL1), then the Sinkhorn -- off the shared UG
+                 FS.mix_l1_all(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1), TR=TR))
+                 FS.sinkhorn2(sink)
+         else:
+             FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
+                             norm_eps=D.RMS_EPS, **({"x8row": 1} if X8R else {}), **fpf), TR)
+-            MS.shared_ug(cr, b - MS.SC0, TR)
++            MS.shared_ug(dict(cr, shn=MS.SHUG_NW) if NRW > 0 else cr, b - MS.SC0, TR)   # (shug_split) the 72 tiles over SHUG_NW workers
+             if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
+                 FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1)),
+                           b - (MS.SC0 + 6))
+@@ -1490,9 +1504,16 @@ def layer_part(E, Ly, part):
+             MS.moe_union(crr, moe_ids == "ids")
+             MS.ug_union(crr, rr_ * MS.NRC + ss_, TR)
+         else:   # (udir) the helpers out for the UG's second round (ug_union_help, part 1); the first round here
++            if fx.const_expr(NRW > 0):   # (shug_split) the last NRW routed CTAs run a shared UG tile (worker SHUG_NW-NRW+k) before their helpers wake; no routed UG group (ugn below)
++                if rr_ * MS.NRC + ss_ >= MS.CTAS_R - NRW:
++                    if t < 32:   # the x8 rows are rewritten every layer at the same addresses: the WGP$ dropped before the tiles' B reads
++                        hx.acquire_se()
++                    hx.bar()
++                    MS.shared_ug(dict(crr, s5rw=1, shn=MS.SHUG_NW), MS.SHUG_NW - NRW + (rr_ * MS.NRC + ss_ - (MS.CTAS_R - NRW)), TR)
++                    hx.bar()
+             if hx.wave_s() == 0:
+                 hx.nb_wake(E["HWOFF"], Ly - E["L0"] + 1)
+-            MS.ug_union(dict(crr, u16=1), rr_ * MS.NRC + ss_, TR)
++            MS.ug_union(dict(crr, u16=1, **({"ugn": MS.CTAS_R - NRW} if NRW > 0 else {})), rr_ * MS.NRC + ss_, TR)
+             if fx.const_expr(RTOPK != FS.TOPK):   # (S5 h24) draft: routed CTAs 184..239 each run one shared UG tile (the tiles past the shared CTAs': SHT - NSC of them, the last CTAS_R)
+                 if rr_ * MS.NRC + ss_ >= MS.CTAS_R - (MS.SHT - MS.NSC):
+                     MS.shared_ug(dict(crr, s5rw=1), MS.NSC + (rr_ * MS.NRC + ss_ - (MS.CTAS_R - (MS.SHT - MS.NSC))), TR)
+diff --git a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+index 546e4f9..53908b9 100644
+--- a/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
++++ b/vllm/models/deepseek_v41/amd/mono/gfx1250/runner.py
+@@ -105,6 +105,9 @@ X8_ROW_ENV = "VLLM_DSV41_MONO_X8_ROW"
+ # "1": the one-request target's FFN Sinkhorn CTA runs no shared UG tile and no x8_self; it sums all NL1 mix_l1 blocks
+ # itself then runs the Sinkhorn, and the other 15 shared CTAs take the 72 tiles (`step.build(router_fast=True)`).
+ ROUTER_FAST_ENV = "VLLM_DSV41_MONO_ROUTER_FAST"
++# "1": the one-request target's shared UG tiles spread over 18 workers (16 shared CTAs + the last routed CTAs), SHT/18
++# each; the routed UG over the other CTAS_R - NRW CTAs (`step.build(shug_split=True)`).
++SHUG_SPLIT_ENV = "VLLM_DSV41_MONO_SHUG_SPLIT"
+ # A file prefix: every CTA stamps up to eight points of each layer (`step.build(layer_stamps=True)`), and one step
+ # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+ # layer. A measurement build: both launches' code differs, so their times are this build's.
+@@ -226,9 +229,9 @@ def rotation_mode(value: str | None) -> str | int | None:
+     raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+ 
+ 
+-def layer_orderings(environ=os.environ) -> tuple[bool, int, bool, bool]:
+-    """`WQKV_EARLY_ENV`, `INDEX_FRONT_ENV`, `X8_ROW_ENV`, `ROUTER_FAST_ENV`:
+-    (wqkv_early, index_front, x8_row, router_fast) of `step.build`."""
++def layer_orderings(environ=os.environ) -> tuple[bool, int, bool, bool, bool]:
++    """`WQKV_EARLY_ENV`, `INDEX_FRONT_ENV`, `X8_ROW_ENV`, `ROUTER_FAST_ENV`, `SHUG_SPLIT_ENV`:
++    (wqkv_early, index_front, x8_row, router_fast, shug_split) of `step.build`."""
+     early = environ.get(WQKV_EARLY_ENV) or "0"
+     if early not in ("0", "1"):
+         raise MonoUnsupported(f"{WQKV_EARLY_ENV}={early!r}: 0 or 1")
+@@ -241,7 +244,10 @@ def layer_orderings(environ=os.environ) -> tuple[bool, int, bool, bool]:
+     rf = environ.get(ROUTER_FAST_ENV) or "0"
+     if rf not in ("0", "1"):
+         raise MonoUnsupported(f"{ROUTER_FAST_ENV}={rf!r}: 0 or 1")
+-    return early == "1", int(front), x8 == "1", rf == "1"
++    shug = environ.get(SHUG_SPLIT_ENV) or "0"
++    if shug not in ("0", "1"):
++        raise MonoUnsupported(f"{SHUG_SPLIT_ENV}={shug!r}: 0 or 1")
++    return early == "1", int(front), x8 == "1", rf == "1", shug == "1"
+ 
+ 
+ def rotation_class(stamps: np.ndarray) -> int | None:
+@@ -524,7 +530,7 @@ class StepRunner:
+             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+         self._ug_fp4 = ug_act == "fp4"
+         self._gap = os.environ.get(GAP_ENV, "0") == "1"
+-        self._wqkv_early, self._index_front, self._x8_row, self._router_fast = layer_orderings()
++        self._wqkv_early, self._index_front, self._x8_row, self._router_fast, self._shug_split = layer_orderings()
+         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+         self._stop_wait = 0.0
+         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+@@ -602,7 +608,8 @@ class StepRunner:
+             + (", the next layer's stage-A weights prefetched early" if self._wqkv_early else "")
+             + (f", index front before stage C (mode {self._index_front})" if self._index_front else "")
+             + (", x8 rows one round trip past the flags" if self._x8_row else "")
+-            + (", router fast (the Sinkhorn CTA off the shared UG)" if self._router_fast else ""), self.rank,
++            + (", router fast (the Sinkhorn CTA off the shared UG)" if self._router_fast else "")
++            + (", shug split (the shared UG over 18 workers)" if self._shug_split else ""), self.rank,
+         )
+ 
+     # ------------------------------------------------------------ builds
+@@ -620,7 +627,7 @@ class StepRunner:
+                     sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
+                     draft_stamps=self._gap, layer_stamps=self._layer_stamps, wqkv_early=self._wqkv_early,
+                     index_front=self._index_front if part == "target" else 0, x8_row=self._x8_row,
+-                    router_fast=self._router_fast)
++                    router_fast=self._router_fast, shug_split=self._shug_split)
+             for part in ("target", "draft")
+         ]
+         look, S = self.tables.lookup, self.scratch
+-- 
+2.43.0
+
